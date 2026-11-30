@@ -2279,6 +2279,24 @@ fn window_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result {
     install_panic_hook();
+    // On WSLg, winit's Wayland backend can drop the compositor socket during rapid surface
+    // resize events ("Io error: Broken pipe (os error 32)"), terminating the window. Route
+    // through X11/XWayland instead, which handles resizing cleanly. Only override when the
+    // user has not already pinned the Unix backend via WINIT_UNIX_BACKEND.
+    #[cfg(target_os = "linux")]
+    {
+        let wsl = std::env::var_os("WSL_DISTRO_NAME").is_some()
+            || std::fs::read_to_string("/proc/version")
+                .ok()
+                .map(|v| v.to_ascii_lowercase())
+                .is_some_and(|v| v.contains("microsoft") || v.contains("wsl"));
+        if wsl && std::env::var("WINIT_UNIX_BACKEND").is_err() {
+            unsafe {
+                std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+                std::env::remove_var("WAYLAND_DISPLAY");
+            }
+        }
+    }
     let args: Vec<String> = std::env::args().collect();
     // Headless CLI mode: any known CLI flag bypasses GUI initialization and runs the
     // queue against the attached console (Windows).
