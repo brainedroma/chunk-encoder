@@ -2286,5 +2286,12 @@ fn main() -> eframe::Result {
     if let Some(icon) = window_icon() {
         native_options.viewport = native_options.viewport.with_icon(icon);
     }
+    // On Linux (including WSLg and virtualized GPUs) the wgpu backend can panic with
+    // "The surface isn't supported by this adapter". Fall back to the OpenGL-based glow
+    // renderer, which uses software rendering (llvmpipe) when needed.
+    #[cfg(target_os = "linux")]
+    {
+        native_options.renderer = eframe::Renderer::Glow;
+    }
     eframe::run_native("ChunkEncoder", native_options, Box::new(|cc| Ok(Box::new(Av1App::new(cc)))))
 }
