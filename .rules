@@ -1,0 +1,1162 @@
+
+
+# Toolchain: C:\Users\brained\.cargo\bin. PATH: $env:PATH = 'C:\Users\brained\.cargo\bin;' + $env:PATH
+# rustc/cargo 1.100.0
+
+## Cargo.toml (copy-paste ready)
+[package] name=av1-analyzer version=0.1.0 edition=2024
+[dependencies]
+  serde = { version = "1", features = ["derive"] }
+  serde_json = "1"
+  syn = "3.0.10"
+  windows = { version = "0.62.2", features = ["Win32_Foundation","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_UI_Controls","Win32_UI_Controls_Dialogs","Win32_UI_Shell","Win32_System_LibraryLoader"] }
+[profile.release] opt-level=2 lto=false strip=all codegen-units=4
+
+## Offline cache (all deps verified present in registry src)
+- serde 1.0.229, serde_core, serde_derive, serde_json 1.0.154, syn 3.0.10 (+syn-2.0.119), windows 0.62.2 + subcrates (windows-sys 0.61.2 etc.)
+- also cached: egui-0.37.0, hashbrown, indexmap, toml, winapi-0.3.9, find-msvc-tools, vswhom, cc, cfg-if, proc-macro2, quote, rustc_version, semver, shlex
+- registry root: C:\Users\brained\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f
+## Windows Crate API (windows 0.62.2 / sys 0.61.2) â€” EXACT SIGS VERIFIED AGAINST SOURCE
+
+### Strings (windows-strings-0.5.1)
+- w!(literal) -> PCWSTR; s!(literal) -> PCSTR
+- PCWSTR(pub *const u16): .null(), .from_raw(ptr); PWSTR(pub *mut u16): .from_raw(ptr)
+- Runtime wide: static STR_BUFFERS: Mutex<Vec<Vec<u16>>>; wstr(s)->PCWSTR { push; PCWSTR(buf.last().as_ptr()) }
+- Runtime path buf: static FILE_BUF: Mutex<[u16;260]>; PWSTR::from_raw(buf[..].as_mut_ptr())
+
+### Foundation (Win32_Foundation)
+- types: HINSTANCE, HWND, WPARAM, LPARAM, LRESULT, HMODULE, HICON, HCURSOR, POINT, FALSE, TRUE
+- NOTE: BOOL is in windows::core; FALSE/TRUE consts are in Win32::Foundation
+- GetModuleHandleW<P0>(lpmodulename: P0) -> Result<HMODULE>, P0: Param<PCWSTR>
+  - usage: GetModuleHandleW(PCWSTR::null()).unwrap().as_ptr() as HINSTANCE (null = current module; wstr("app") fails 0x8007007E)
+
+### WindowsAndMessaging â€” EXACT SIGNATURES (all unsafe, from facade)
+- WNDCLASSEXW fields (x86_64 order): cbSize:u32, style:WNDCLASS_STYLES(=u32), lpfnWndProc:WNDPROC, cbClsExtra:i32, cbWndExtra:i32, hInstance:HINSTANCE, hIcon:HICON, hCursor:HCURSOR, hbrBackground:HBRUSH(Gdi!), lpszMenuName:PCWSTR, lpszClassName:PCWSTR, hIconSm:HICON
+- WNDPROC = Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>
+  - ASSIGNMENT: wc.lpfnWndProc = Some(winproc as _); (field is Option at runtime despite struct def showing WNDPROC)
+- MSG { hwnd:HWND, message:u32, wParam:WPARAM, lParam:LPARAM, time:u32, pt:POINT } (public; Default)
+- consts: WM_CLOSE=16, WM_COMMAND=273, WM_DESTROY=2
+- SW_SHOW: TOP-LEVEL const of type SHOW_WINDOW_CMD (=5); use ShowWindow(hwnd, SW_SHOW)
+- WINDOW_STYLE/WINDOW_EX_STYLE are **NEWTYPE WRAPPERS** (constructor functions), NOT type aliases. Must wrap raw u32 before passing to CreateWindowExW:
+  - `windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0)` for exstyle
+  - `windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x010029)` for window style
+  - WS_BORDER=8388608u32, WS_CAPTION=12582912u32, WS_CHILD=1073741824u32 â€” OR them together then wrap: WINDOW_STYLE(WS_CHILD | WS_VISIBLE)
+- WINDOW_LONG_PTR_INDEX is a TYPE ALIAS (=i32), NOT a struct
+- CreateWindowExW<P1,P2>(dwexstyle:WINDOW_EX_STYLE, lpclassname:P1, lpwindowname:P2, dwstyle:WINDOW_STYLE, x:i32,y:i32,nwidth:i32,nheight:i32, hwndparent:Option<HWND>, hmenu:Option<HMENU>, hinstance:Option<HINSTANCE>, lpparam:Option<*const c_void>) -> Result<HWND>   (P1/P2: Param<PCWSTR>)
+- RegisterClassExW(param0: *const WNDCLASSEXW) -> u16  (NOT Result)
+- GetMessageW(lpmsg: *mut MSG, hwnd: Option<HWND>, wmin:u32, wmax:u32) -> BOOL   (hwnd is OPTION; returns BOOL newtype, NOT Result)
+- TranslateMessage(lpmsg: *const MSG) -> BOOL
+- DispatchMessageW(lpmsg: *const MSG) -> LRESULT   (NOT Result!)
+- ShowWindow(hwnd: HWND, ncmdshow: SHOW_WINDOW_CMD) -> BOOL
+- SetWindowTextW<P1>(hwnd: HWND, lpstring: P1) -> Result<()>   (P1: Param<PCWSTR>)
+- SendMessageW(hwnd, msg:u32, Option<WPARAM>, Option<LPARAM>) -> LRESULT
+- DestroyWindow(hwnd) -> Result<()>
+- SetWindowLongW(hwnd, nindex:i32(WINDOW_LONG_PTR_INDEX), dwnewlong:i32) -> i32   (NOT Result); GWL_STYLE=-16, GWL_WNDPROC=-4, GWL_USERDATA=-21, GWL_EXSTYLE=-20
+- MessageBoxW<P1,P2>(hwnd: Option<HWND>, lptext, lpcaption, utype: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT
+- NOTE: HBRUSH is in Win32::Graphics::Gdi (NOT Foundation)
+
+### Controls/Dialogs
+- OPENFILENAMEW x86_64 EXACT ORDER (NOTE: has Flags field between title and offsets â€” earlier notes missed it):
+  lStructSize:u32, hwndOwner:HWND, hInstance:HINSTANCE, lpstrFilter:PCWSTR, lpstrCustomFilter:PWSTR, nMaxCustFilter:u32, nFilterIndex:u32, lpstrFile:PWSTR, nMaxFile:u32, lpstrFileTitle:PWSTR, nMaxFileTitle:u32, lpstrInitialDir:PCWSTR, lpstrTitle:PCWSTR, Flags:OPEN_FILENAME_FLAGS(=u32), nFileOffset:u16, nFileExtension:u16, lpstrDefExt:PCWSTR, lCustData:LPARAM, lpfnHook:LPOFNHOOKPROC, lpTemplateName:PCWSTR, pvReserved:*mut c_void, dwReserved:u32, FlagsEx:OPEN_FILENAME_FLAGS_EX(=u32)
+- GetOpenFileNameW(param0: *mut OPENFILENAMEW) -> BOOL  (comdlg32.dll, NOT Result!)
+- OFN_FILEMUSTEXIST=4096u32, OFN_PATHMUSTEXIST=2048u32, OFN_READONLY=1u32, OFN_EX_NONE=0u32 (type OPEN_FILENAME_FLAGS_EX)
+
+### Timer (user32.dll)
+- SetTimer(hwnd: Option<HWND>, nidevent: usize, uelapse: u32, lptimerfunc: TIMERPROC) -> usize  (NOT Result!)
+- TIMERPROC = unsafe extern "system" fn(HWND, _, usize, u32) -> ()  (DIFFERENT from WNDPROC return type LRESULT)
+- Use: unsafe { SetTimer(Some(hwnd), 1, 250, Some(timer_proc)); }
+
+### Compile fixes (23/11/2026, GUI rewrite)
+- `#[derive(Clone, Debug)]` on `Segment` (analyze.rs), `QualityMetrics` (quality.rs); `#[derive(Clone)]` on `EngineResult` (engine.rs).
+- `#[derive(Clone, Debug)]` on `PassRecord` (engine.rs).
+- `Box<dyn FnMut(&PassRecord)>` â†’ `Box<dyn FnMut(&PassRecord) + Send>` (Send trait for thread safety).
+- `on_pass` parameter: `mut on_pass: Option<&mut (dyn FnMut(&PassRecord) + Send)>`.
+- `best_quality = q.clone()` (avoid move in while loop).
+- `wide()` helper in main.rs: compute `let ptr = v.as_ptr()` BEFORE the `(ptr, len)` tuple to avoid "borrow of moved value" in `unsafe` blocks.
+- `GetOpenFileNameW` / `GetSaveFileNameW` wrapped in `unsafe { }` blocks (file dialog path reading).
+- `*self.result.lock().unwrap() = None` (dereference before assign for `Arc<Mutex<Option<EngineResult>>>`).
+- `if let Some(e) = err` (err is `Option<String>`, not `String`).
+
+### Edition 2024 Statics (rustc 1.100.0)
+- static mut cannot take refs; use interior mutability:
+  - static STR_BUFFERS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+  - static FILE_BUF: Mutex<[u16;260]> = Mutex::new([0;260]);
+  - static G_APP: *mut App = std::ptr::null_mut(); (use &mut *G_APP)
+- Box::new() const-stable in 1.100.0
+
+### LRESULT / WPARAM / LPARAM (NEWTYPE STRUCTS)
+- LRESULT is a newtype struct wrapping i64: `windows::Win32::Foundation::LRESULT(0)`
+- Cannot use `.unwrap_or()` on it; return directly from winproc or destructure
+- WPARAM and LPARAM are newtype structs wrapping usize/i64
+- Extract value: `wparam.0.try_into().unwrap()` gives the underlying integer (usize)
+- Cast to u32 when needed: `(cmd_id as u32)`
+
+### MSG zeroed
+- `let mut msg: MSG = unsafe { std::mem::zeroed() };` may require unsafe block in some contexts
+
+## Rust Pitfalls
+- serde_json Value: use as_u64() (NOT as_u32())
+- f64 cannot sort with .sort() â€” use sort_by(|a,b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+- Command::args takes &[String] â€” build Vec<String>
+- Command::output() requires &mut Command
+- ffprobe -of json: packet pts_time/dts_time/size are STRINGS ("0.033333","19"); stream bit_rate is NUMBER; r_frame_rate is fraction string "30/1"
+- ffmpeg logs to stderr, not stdout â€” capture .stderr()/.stdout() separately
+
+## Project Source Layout (src/) â€” WRITTEN AND COMPILED
+- main.rs: GUI entry (eframe/egui 0.37, App::ui, CentralPanel, TextEdit, Run/Reset buttons, background thread, chart with 40px max bar width, single-segment text label, ComboBox for encoder, quality threshold Frame with ComboBox+Slider, realtime log with color-coded status, auto_output_path helper for auto-generating output filename from source + quality)
+- engine.rs: run_workflow(input,output,encoder_in,quality_threshold:f64,on_pass)->EngineResult; BINARY SEARCH (not linear); PassRecord struct; on_pass: Option<&mut (dyn FnMut(&PassRecord) + Send)>
+- ffmpeg.rs: FFmpeg, locate_ffmpeg(), ffprobe_stream_info()
+- encode.rs: encode_av1(), select_encoder()
+- config.rs: Encoder { name,kind,label } with &'static str fields + encoders() function (NOT const/static)
+- quality.rs: QualityMetrics, match_bitrate()
+- analyze.rs: analyze_bitrate_distribution(), BitrateDistribution
+- report.rs: Report, generate_report()
+- embed.rs: include_bytes!("../vendor/ffmpeg.exe") + ffprobe.exe â€” extract to %TEMP% at runtime
+
+## Engine API
+pub fn run_workflow(input:&str, output:&str, encoder_in:&str, quality_threshold:f64, on_pass:Option<&mut (dyn FnMut(&PassRecord) + Send)>) -> EngineResult
+EngineResult { input, output, encoder, source:StreamInfo, distribution:BitrateDistribution, final_requested_bps:f64, final_actual_bps:f64, quality:QualityMetrics, num_passes:u32, report_path:PathBuf, error:Option<String> }
+PassRecord { pass:u32, target_bps:f64, ssim:Option<f64>, psnr:Option<f64>, accepted:bool }
+
+## FFmpeg Build + AV1 Encoders (verified 22/11/2026)
+- LOC: G:\av1test\cline-av1-3\ffmpeg\bin\ffmpeg.exe (170MB) + ffprobe.exe (169MB)
+- AV1 ENCODERS: SOFTWARE = libaom-av1, librav1e, libsvtav1; GPU = av1_nvenc, av1_qsv, av1_amf, av1_d3d12va, av1_mf, av1_vaapi, av1_vulkan
+- SAMPLE VIDEO: G:\av1test\cline-av1\test_av1.mp4 (9KB; 320x240 yuv420p AV1, 30fps, 1.0s, bit_rate=64896, nb_frames=30)
+
+## PowerShell Commands (non-interactive)
+- Set PATH: $env:PATH = 'C:\Users\brained\.cargo\bin;' + $env:PATH
+- Build: cmd /c "set PATH=C:\Users\brained\.cargo\bin;%PATH% && cargo build --offline > build_out.txt 2>&1"
+- Check build: Get-Content build_out.txt | Select-Object -Last 40
+- Crate source search: Select-String -Path $w -Pattern 'name' | Select-Object LineNumber, Line
+- List files: Get-ChildItem path -Recurse -File | Select FullName, Length | Out-String -Width 200
+- Create empty file: $p='path'; $c=[IO.File]::Create($p); $c.Close()
+- Delete file: Remove-Item path -Force
+
+## PowerShell Pitfalls (learned 22/11/2026)
+- run_commands array elements do NOT share variable scope â€” redefine $w/$f/$r in EVERY element or put all in one element
+- Select-Object -Line does not exist; use Select-String / Where-Object
+- Locale is Italian: "In riga:N car:M" = line/column, "Impossibile trovare il percorso" = path not found
+- '<' operator RESERVED for future use â€” avoid stdin redirects in PS5; run ffmpeg via Rust Command instead
+- Native exe non-zero exit shows weird NativeCommandException with caret display; capture stderr to file for debugging
+
+## Key Learnings (updated 22/11/2026)
+- windows-rs: PCWSTR/PWSTR wide strings; literals via w!() macro
+- WNDCLASSEXW fields public; WNDPROC as Option<unsafe extern "system"> â€” assign with `Some(winproc as _)`
+- MSG fields public; GetMessageW takes *mut MSG, hwnd is Option<HWND>, returns BOOL (not Result)
+- File dialog path read from FILE_BUF (static [u16;260]) via String::from_utf16
+- GUI: CreateWindowExW for BUTTON/STATIC controls; WM_COMMAND for button clicks
+- Offline crates only: cargo build --offline
+- Build takes ~5-10 min (embeds 340MB ffmpeg.exe+ffprobe.exe)
+- **WINDOW_STYLE/WINDOW_EX_STYLE are newtype wrappers, not type aliases** â€” must wrap raw u32 before passing to CreateWindowExW
+- **SetTimer takes Option<HWND> and TIMERPROC (not WNDPROC)** â€” use `unsafe { SetTimer(Some(hwnd), 1, 250, Some(timer_proc)); }`
+- **LRESULT is a newtype struct** â€” return directly from winproc, no `.unwrap_or(0)`
+- **WPARAM/LPARAM require `.0.try_into().unwrap()` to extract the integer value**
+
+## VENDOR PATH
+- embed.rs include_bytes!("vendor/ffmpeg.exe") -> WRONG. Must be "../vendor/ffmpeg.exe" (vendor at project root, not src/). Same for ffprobe.exe. Copy from ffmpeg\bin\.
+## Work 23/11/2026 (this session)
+
+### Project path
+- Current project root: G:\av1test\kilo-av1-2 (older notes reference kilo-av1-1).
+- ffmpeg now at G:\av1test\kilo-av1-2\ffmpeg\bin\ffmpeg.exe (N-129000, 170MB) + ffprobe.exe.
+- vendor/ffmpeg.exe + vendor/ffprobe.exe at project root; embed.rs extracts to %TEMP%\av1_analyzer\.
+
+### run_cmd args bug (root cause of all-zero probes)
+- ffmpeg.rs::run_cmd was passing ONLY args[0] (the executable) to Command::new; the other args were dropped, so ffprobe/ffmpeg ran with NO input. Every probe returned 0/empty.
+- FIX: build the Command, then `.args(&args[1..])` (all remaining args).
+
+### ffprobe JSON numeric strings
+- ffprobe -of json emits FORMAT-level fields as QUOTED STRINGS: "duration":"1.000000", "avg_bitrate":"72912", "size":"9114", "bit_rate":"72912". Stream-level bit_rate is a NUMBER.
+- get_json_num must skip an optional leading quote before reading digits.
+- Pretty-printed JSON puts a SPACE after the colon (e.g. `"width": 1080`). Any numeric parser that reads digits starting immediately after `"key":` MUST skip leading whitespace first, else it returns 0 (this made probe_stream_info report 0x0 dimensions via parse_u32_field; fixed by skipping ' '/'\t'/'\n'/'\r' before reading digits).
+
+### get_json_str quote-position bug
+- qpos was computed from after.trim_start() but used to index the UNTRIMMED after slice -> quote position shifted by the whitespace width -> empty value returned. FIX: trim consistently before indexing.
+
+### SSIM/PSNR output level + format
+- SSIM/PSNR filter writes metrics at "info" loglevel (NOT "error"). -loglevel error suppresses them -> measure_metric returned None. FIX: use -loglevel info.
+- SSIM output: "[Parsed_ssim_0 @ ...] SSIM Y:... U:... V:..." then NEXT LINE "All:0.998713 (..)" -> overall = "All:".
+- PSNR output: "[Parsed_psnr_0 @ ...] PSNR y:... u:... v:... average:53.64 min:... max:.." -> overall = "average:".
+- quality.rs::measure_metric: two-pass parse â€” first look for the OVERALL value ("All:" for SSIM, "AVERAGE:" for PSNR) across all lines, then fall back to per-channel ("SSIM"/"PSNR").
+
+### Report path bug
+- engine.rs computed the report path by stripping the extension + .join("av1_report.txt") -> treated the output stem as a DIRECTORY (test_out/av1_report.txt). The dir did not exist -> fs::write failed silently (.ok()) -> empty/missing report.
+- FIX: PathBuf::from(output).with_extension("_report.txt") -> test_out_report.txt next to the output.
+
+### Engine constants (engine.rs) â€” UPDATED
+- START_PCT=1.00, STEP_PCT=0.05, FLOOR_PCT=0.10, MAX_PASSES=25, DEFAULT_QUALITY_THRESHOLD=0.995 (SSIM).
+- run_workflow signature: `run_workflow(input, output, encoder_in, quality_threshold: f64, on_pass)` â€” threshold is now a parameter, not a const.
+- run_workflow: BINARY SEARCH (replaced linear search); encodes at (low+high)/2, moves high down if SSIM>=quality_threshold, low up otherwise; converges when high-low < STEP_PCT*src_avg or passes>=MAX_PASSES; final clean encode to output; measures final actual bitrate + quality; generates report.
+- on_pass: Option<&mut (dyn FnMut(&PassRecord) + Send)> â€” live log callback.
+- PassRecord { pass:u32, target_bps:f64, ssim:Option<f64>, psnr:Option<f64>, accepted:bool }
+
+### EngineResult fields (current)
+- input, output, encoder, source:StreamInfo, distribution:BitrateDistribution, final_requested_bps, final_actual_bps, quality:QualityMetrics, num_passes, report_path:PathBuf, error:Option<String>.
+
+### CLI mode added
+- main.rs: if args.len()==4 -> run_cli(input, output, encoder) (headless). Prints probe + result summary to stdout. EXIT 0 on success.
+
+### End-to-end VERIFIED (23/11/2026)
+- Build: cargo build --release --offline -> EXIT 0; exe 324.6 MB (portable, ffmpeg+ffprobe embedded).
+- CLI workflow EXIT 0: probe 320x240 @ 30/1 fps, 1.00s, 72 kbps, codec=av1; SSIM/PSNR now parse (see SSIM/PSNR fix); report populated at test_out_report.txt.
+- **ffmpeg overwrite prompt bug (FIXED)**: encode_av1 lacked `-y`; when output file existed from a prior run, ffmpeg prompted "Overwrite? [y/N]" and with stdin=nulled defaulted to "No" -> exit non-zero -> candidate encode FAILED -> passes stuck at 0. FIX: added `"-y".into()` to the args vec in encode.rs.
+- **CLI E2E VERIFIED (23/11/2026, after -y fix)**: EXIT 0; Passes run: 12 (iterated 47 kbps -> 7 kbps floor); Final requested 7 kbps (35 kbps actual); Quality SSIM=0.991959 (matches); PSNR=42.62 dB; report correct at test_out_report.txt.
+- **Segment size=0B (FIXED, analyze.rs)**: get_video_packets ran ffprobe -show_packets WITHOUT "-of json" (output was key=value, not JSON) and parsed pts_time/size on the SAME line, but pretty-printed JSON puts each packet's fields on SEPARATE lines -> all sizes 0. FIX: added "-of json" to the args and switched to serde_json (from_str -> Value -> "packets" array) to correctly extract pts_time + size (both quoted strings). Removed the now-unused get_num helper. Verified: segment size=8112B, bitrate=64kbps; report min/max/avg=64 kbps.
+### GUI switch: Win32 -> eframe/egui (23/11/2026)
+- User directed: "forgot all about current gui, build it with egui and egui_extras". Replaced raw Win32 GUI with eframe/egui 0.37.
+- Cargo.toml: added `egui = "0.37.0"`, `egui_extras = "0.37.0"`, `eframe = "0.37.0"`. All deps fetched online into cargo cache, now available OFFLINE.
+- main.rs rewritten: eframe::run_native + App::ui; CentralPanel; TextEdit::singleline for input/output/encoder; Run/Reset/Show Report buttons; background thread (Arc<Mutex<Option<EngineResult>>>) for workflow; status scroll area; results (source/SSIM/PSNR/passes/report path); report text display.
+- main.rs now declares all modules: `mod analyze; mod config; mod embed; mod encode; mod engine; mod ffmpeg; mod quality; mod report;` (crate root, no lib.rs).
+- egui 0.37 API notes (verified against source):
+  - `RichText::new(text).strong()` â€” strong() takes 0 args (sets flag internally), NOT strong(true).
+  - `Separator::default()` (no Separator::long()).
+  - `ui.horizontal_wrapped(|ui| { ... })` â€” closure required, not a block.
+  - `egui::TextEdit::singleline(&mut self.input)` â€” no desired_width() setter (it's a getter).
+  - `ui.add(egui::Button::new("Run")).clicked()` â€” use .clicked(), Response not bool via &&.
+  - app_creator closure must return `Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>>`.
+- **egui 0.37 ComboBox** (FIXED): `egui::ComboBox::new("id", "label").selected_text(&val).show_ui(ui, |ui| { ui.add(egui::Checkbox::new(&mut checked, || {}); ui.add(egui::Selectable::new(selected, |ui| { ui.label("x"); }); ui.update_selected(&mut selected); }); })` â€” NOT the old `ui.add(ComboBox::new(...)).selected_text(...).show_list(...)` pattern.
+- **egui 0.37 Frame** (FIXED): `egui::Frame::default().show(ui, |ui| { ... })` â€” replaces `egui::Group` (which doesn't exist in 0.37). Use for visual grouping/boxing.
+- **egui 0.37 Slider** (FIXED): `egui::Slider::new(&mut value, 0.900..=0.999).step_by(0.001)` â€” takes 2 args (value ref, range), no `with_label` method (use `ui.label()` separately), step method is `step_by` not `step`.
+- **egui 0.37 RichText** (FIXED): `RichText` does NOT implement `Widget`. Use `ui.label(rich_text)` or `ui.add(egui::Label::new(rich_text))` to display it. No `push()` method for adding colored spans.
+- **egui 0.37 run_native** (FIXED): `eframe::run_native(...)` returns `Result<(), Box<dyn Error>>` â€” wrap in `let _ = ...; Ok(())` to match the App trait's `fn run(...) -> Result<(), Box<dyn Error + Send + Sync>>`.
+- **Send trait** (FIXED): `Box<dyn FnMut(&PassRecord)>` â†’ `Box<dyn FnMut(&PassRecord) + Send>` for the on_pass callback (used in threads).
+- **`wide()` helper** (FIXED): `v.as_ptr()` must be computed BEFORE the tuple `(ptr, len)` to avoid "borrow of moved value" in `unsafe` blocks.
+
+### STATUS (23/11/2026) â€” UPDATED
+- All issues from this session RESOLVED + E2E verified: run_cmd args, JSON parsing, SSIM/PSNR measure, report path, `-y` overwrite prompt, segment size, AND GUI (egui).
+- **Quality threshold GUI** (main.rs): Added `quality_threshold: f64` to App struct (default 0.995), `log_entries: Arc<Mutex<Vec<(String, Color32)>>>` for realtime log. Quality Group uses `egui::Frame::default().show(ui, |ui| { ... })` with ComboBox (presets 0.990-0.999) + Slider (0.900-0.999, step 0.001). Realtime log uses `egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| { ... })` with color-coded OK/LOW status.
+- **Auto output filename** (main.rs): `auto_output_path(input, quality)` helper generates `<stem>-av1-<quality_num>.mp4` from source filename + quality threshold (e.g., testh264.mp4 + 0.985 â†’ testh264-av1-985.mp4). Called when source is selected (Open button), when quality changes (every frame in ui()), and in `start_run()` before cloning. Quality number = `(quality * 1000.0).round() as u32`.
+- CLI workflow fully functional: ffprobe probe -> scene detect -> BINARY SEARCH AV1 encode (100% start -> 10% floor, 5% step, SSIM threshold 0.995) -> SSIM/PSNR measure -> report. EXIT 0.
+- GUI: `cargo build --release --offline` EXIT 0; GUI window LAUNCHES WITHOUT CRASH (process stayed running past 15s timeout). Input/output/encoder fields, Run button, status + results + report display all present.
+- **Quality threshold GUI** (main.rs): Added `egui::Frame` box with ComboBox (presets 0.990-0.999) + Slider (0.900-0.999, step 0.001) for quality threshold. Realtime log section with color-coded OK (green) / LOW (red) status per pass.
+- **Binary search** (engine.rs): replaced linear loop with binary search between FLOOR_PCT and START_PCT of source bitrate. Convergence when `high - low < STEP_PCT * src_avg` or `passes >= MAX_PASSES`. 5 passes instead of 12-16.
+- **Threshold raised** to 0.98: H.264â†’AV1 now gives 961 kbps (was 415 kbps at 0.92/0.95), SSIM=0.9801, PSNR=45.40 dB.
+- **Chart fix** (main.rs): bar width capped at 40px, chart centered; single-segment case shows text label ("1 segment: 3149 kbps, 61s") instead of a red bar.
+- **egui 0.37 ComboBox**: `egui::ComboBox::new("encoder", "Encoder").selected_text(&self.encoder).show_ui(ui, |ui| { ... })` with `selectable_value` inside. NOT the old `ui.add(...).show_list(...)` pattern.
+- **New test files**:
+  - G:\av1test\Saint Seiya test.mkv (1440Ã—1080, 24000/1001 fps, 104.58s, 4851 kbps, codec=av1)
+  - G:\av1test\testh264.mp4 (640Ã—360, 30/1 fps, 61.05s, 3238 kbps, codec=h264)
+- **Verified runs** (threshold 0.995, binary search):
+  - H.264â†’AV1 (testh264.mp4): optimal=3238698b, actual=3366226b, SSIM=0.988828, PSNR=48.637861dB, 5 passes
+- Minor (non-blocking): "unused dependency serde/syn" manifest warnings. Missing-DLL issue (below) still applies to the portable exe (ffmpeg child process).
+
+## Three-Zone GUI Rewrite (25/11/2026) - BUILD EXIT 0 + GUI BOOTS CLEAN
+- Objective: refactor main.rs into a three-zone desktop tool [controls][action_bar+progress][console expanding]; preserve ffprobe / scene-chunking / multi-encoder / target-quality logic. DONE + verified (release exe stays alive ~7s with no panic and empty stderr).
+- Layout decision: ONE CentralPanel holding three stacked bands. TopBottomPanel was dropped because it is NOT re-exported at crate root in egui 0.37 (use CentralPanel directly instead).
+- Verified working structure: App::ui() calls CentralPanel.show(ui, |c| { draw_controls(c); draw_action_bar(c); draw_console(c); if let Some(r)=cached { draw_results(c,&r); } }); start_encoding / reset_encoding / draw_action_bar take &mut self.
+- Thread model: spawn encode on std::thread; share Arc<Mutex<LiveProgress>> + Arc<Mutex<CmdLog>> with UI; busy flag = AtomicBool; call request_repaint_after_secs(0.15) when busy or dirty so the UI polls worker progress each frame.
+
+### egui 0.37 EXACT SIGS (verified against local cargo registry source; rustc 1.100.0)
+Registry base: C:\Users\brained\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-0.37.0\src
+- containers\combo_box.rs : ComboBox::show_ui(self, ui: &mut Ui, menu_contents: impl FnOnce(&mut Ui) -> R) -> InnerResponse<Option<R>> (~line 237).
+- containers\combo_box.rs : ComboBox::show_index<Text>(self, ui: &mut Ui, selected: &mut usize, len: usize, get: impl Fn(usize) -> Text) -> Response (~line 298). Clean list pattern; doc example passes `ui` directly to it.
+- CRITICAL BORROW gotcha: Ui::horizontal / vertical take a closure whose param is of type &mut Ui (sigs in src\ui.rs ~line 2440/2530: pub fn horizontal<R>(&mut self, add_contents: impl FnOnce(&mut Ui) -> R)). So inside such a block the variable h IS already a &mut Ui -> pass it DIRECTLY as `h` to show_index/show_ui, NOT `&mut h`. Writing `&mut h` gives E0596 "cannot borrow h as mutable". This is what broke three combo boxes in draw_controls.
+- RichText is not a Widget: display via s.label(RichText::new(...)) or ui.add(egui::Label::new(rt)); never .add(rich_text), no push().
+- Expanding bottom log console idiom: egui::ScrollArea::vertical().auto_shrink(Vec2b::FALSE).stick_to_bottom(true).show(s, |c| { ... }).
+
+### Rust arg-count pitfalls on THIS toolchain (rustc 1.100.0) - root cause of last debug round
+- std::sync::atomic::AtomicBool::new(value) REQUIRES an initial bool argument. No-arg AtomicBool::new() fails with E0061 "takes 1 argument but 0 supplied" -> use AtomicBool::new(false).
+- AtomicBool::swap(new_value, ordering) takes TWO arguments in this rustc; compiler help explicitly said "argument #2 of type std::sync::atomic::Ordering is missing". Use l.dirty.swap(false, Ordering::Relaxed). (.store likewise takes value+ordering.) This differs from older std docs that showed swap taking only new_value.
+- Moving out of a field behind a shared ref (e.g. e.msg while iterating entries.iter()) -> E0507 "cannot move out of e.msg behind shared reference". Fix: consume the owned VecDeque via `for e in entries.into_iter()` so e.msg is an owned String you can move into RichText.
+
+### Console / log rendering notes
+- LogStore { entries: VecDeque<LogEntry>, dirty: AtomicBool } + CmdLog = Arc<Mutex<LogStore>>. UI drains pending work via drain_dirty(&log), which does l.dirty.swap(false, Ordering::Relaxed); request_repaint_after_secs(0.15) when busy or dirty to poll the worker flag every frame.
+
+## Missing DLL Debug (22/11/2026)
+
+### Root cause
+- av1-analyzer.exe (340MB) embeds vendor/ffmpeg.exe + ffprobe.exe via include_bytes! in embed.rs.
+- At runtime, ffmpeg.exe is extracted to %TEMP%\av1_analyzer\ and invoked as a child process.
+- ffmpeg.exe dynamically loads libx265.dll / libx265_main*.dll and _drv_video.dll via dlopen (NOT static imports).
+- Neither av1-analyzer.exe (12 static imports) nor ffmpeg.exe (46 static imports) list these DLLs in their import tables.
+- Binary strings in ffmpeg.exe confirm: 'dlopen of %s failed: %s', '_drv_video.dll', 'libx265.dll', 'libx265_main.dll', 'libx265_main10.dll', 'x265_api_get_218'.
+- Missing from System32: libx265.dll, libx265_main.dll, libx265_main10.dll, libx265_main12.dll, _drv_video.dll.
+- Error: 'Impossibile trovare il modulo specificato' (ERROR_MOD_NOT_FOUND) -> ffmpeg.exe exits non-zero -> av1-analyzer.exe reports exit code 1.
+
+### Static import tables (confirmed via pefile)
+- av1-analyzer.exe: 12 entries (kernel32, user32, ntdll, VCRUNTIME140, api-ms-win-crt-* x7).
+- ffmpeg.exe: 46 entries (ADVAPI32, AVRT, bcrypt, CRYPT32, GDI32, KERNEL32, USER32, etc. + api-ms-win-crt-*).
+- Neither table includes libx265.* or _drv_video.dll -> these are loaded at runtime via dlopen/LoadLibrary.
+
+### Fix options
+1. Copy the 5 missing DLLs to %TEMP%\av1_analyzer\ (where ffmpeg.exe is extracted) so dlopen finds them.
+2. Embed the DLLs in av1-analyzer.exe and have embed.rs extract them alongside ffmpeg.exe.
+3. Add the DLL directory to PATH or DLL search path before invoking ffmpeg.
+
+### Files
+- G:\av1test\kilo-av1-2\vendor\ffmpeg.exe (170MB) - dynamically loads the missing DLLs
+- G:\av1test\kilo-av1-2\vendor\ffprobe.exe (169MB)
+- G:\av1test\kilo-av1-2\src\embed.rs - extracts ffmpeg/ffprobe to %TEMP%\av1_analyzer\
+- G:\av1test\kilo-av1-2\src\encode.rs - calls ffmpeg via crate::ffmpeg::run_cmd
+- G:\av1test\kilo-av1-2\src\ffmpeg.rs - run_cmd / probe_stream_info
+- C:\Users\brained\AppData\Local\Temp\av1_analyzer\ - runtime extraction dir (currently empty)
+
+## GPUI-KIT 0.11.0 API REFERENCE (verified against local crate source, 23/11/2026)
+
+### Crate imports
+- gpui_kit::component re-exports full gpui_component crate
+- gpui_kit::base exposes gpui_base (div, h_flex, etc.)
+- Use: use gpui_kit::context::{App, Context}; plus use gpui_kit::prelude::*;
+- Component types from: use gpui_kit::component::select::{SelectState, SelectEvent};
+- SearchableListDelegate / SearchableListItem from: use gpui_kit::component::searchable_list::{SearchableListDelegate, SearchableListItem};
+- IndexPath from gpui_kit::component (re-exported)
+
+### Select dropdown — simplest pattern (Vec<String> as delegate) [CORRECTED]
+```rust
+// Setup/init — must use cx.new() closure, NOT direct .new() call:
+let select_entity = cx.new(|_cx| {
+    let delegate = vec![String::from("svtavav1"), String::from("libaom-av1")];
+    SelectState::<Vec<_>>::new(delegate, None, window, _cx)
+});
+// Store as field: Entity<SelectState<Vec<String>>>
+
+// Render — via IntoElement (NO .render(cx) needed):
+div().flex().justify_center().gap_2()
+    .child(Select::<Vec<_>>::new(&self.encoder_select))
+    .child(Label::new(format!("Selected: {}", current_encoder)))
+```
+
+Key corrections from previous notes:
+- ? `SelectState::new(...).entity()` ? ? `cx.new(|_cx| SelectState::new(...))`
+- ? `.render(cx)` or `.render(window, cx)` on components ? ? just pass directly as `.child()` arg (IntoElement trait handles it)
+- Must import `gpui_kit::init` and call it before creating app/window (initializes Theme state)
+
+### Slider component pattern [NEW]
+```rust
+use gpui_kit::{base::slider::SliderValue, component::slider::{Slider, SliderState}};
+
+// Setup/init:
+let slider_entity = cx.new(|_| {
+    SliderState::new().min(0.9).max(0.999).step(0.001).default_value(SliderValue::Single(0.986))
+});
+// Store as field: Entity<SliderState>
+
+// Render — via IntoElement:
+.child(Slider::new(&self.quality_slider))
+
+// Read value in render or event handlers:
+let quality = self.quality_slider.read(cx).value().start(); // returns f32
+```
+
+### GPUI application initialization [NEW]
+```rust
+fn main() {
+    gpui_kit::application().run(|cx| {
+        gpui_kit::init(&mut *cx);  // REQUIRED — initializes Theme + global state
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let my_app_entity = cx.new(|_cx| MyApp { ... });
+            // my_app_entity must be stored somewhere to keep it alive!
+        }).unwrap();
+    });
+}
+```
+
+### Required imports for Select + Slider (verified working) [NEW]
+```rust
+use gpui_kit::{
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, WindowOptions, div,
+    component::{
+        button::Button, label::Label, select::{Select, SelectState}, slider::{Slider, SliderState},
+    },
+    base::slider::SliderValue,
+};
+// NOTE: RenderOnce is only needed if you call .render(cx) manually (rarely needed with IntoElement)
+```
+
+### SearchableListItem trait (delegate.rs lines 8-62)
+Required for custom types (pre-implemented for String / SharedString / &static str):
+```rust
+pub trait SearchableListItem: Clone {
+    type Value: Clone + PartialEq;
+    fn title(&self) -> SharedString;          // REQUIRED — display text
+    fn value(&self) -> &Self::Value;         // REQUIRED — identifies the item
+    // Optional (have defaults):
+    fn display_title(&self) -> Option<AnyElement>; // default None
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement; // default renders title()
+    fn matches(&self, query: &str) -> bool;  // default case-insensitive substring on title()
+    fn disabled(&self) -> bool;             // default false
+}
+impl SearchableListItem for String { type Value = Self; ... }
+impl SearchableListItem for &static str { type Value = Self; ... }
+```
+
+### SearchableListDelegate trait (delegate.rs lines 65-219)
+For custom delegates. Vec<T> already implements this for any T: SearchableListItem + static.
+```rust
+pub trait SearchableListDelegate: Sized + static {
+    type Item: SearchableListItem;
+    // Required:
+    fn items_count(&self, section: usize) -> usize;
+    fn item(&self, ix: IndexPath) -> Option<&Self::Item>;
+    fn position<V>(&self, value: &V) -> Option<IndexPath>; // V: PartialEq
+    fn on_will_change(&mut self, selection: &mut Vec<(IndexPath, Self::Item)>, changes: &[SearchableListChange]);
+    // Optional (have defaults):
+    fn sections_count(&self, _: &App) -> usize; // default 1
+    fn perform_search(&mut self, _query: &str, _window: &mut Window, _cx: &mut App) -> Task<()>; // default ready()
+    fn render_item(...) -> Option<AnyElement>; // default None (uses auto layout)
+    fn is_item_enabled(...) -> bool; // default !item.disabled()
+    fn is_item_checked(...) -> bool; // default checks selection values
+    fn on_confirm(&mut self, final_selection: &[(IndexPath, Self::Item)]) {} // default empty
+}
+
+// Pre-implemented for Vec<T> where T: SearchableListItem + static (vec.rs lines 47-67)
+impl<T: SearchableListItem + static> SearchableListDelegate for Vec<T> {
+    type Item = T;
+    fn items_count(...) -> usize { self.len() }
+    fn item(...ix.row...) -> Option<&Self::Item> { self.as_slice().get(ix.row) }
+    fn position(...) -> Option<IndexPath> { iter.position(|v| v.value()==value).map(|i| IndexPath::default().row(i)) }
+}
+```
+
+### SelectState (select.rs lines 127-185)
+```rust
+pub struct SelectState<D: SearchableListDelegate + static>
+where <D::Item as SearchableListItem>::Value: PartialEq + Clone {
+    pub(crate) state: SearchableListState<D>,
+    searchable: bool, icon: Option<Icon>, title_prefix: Option<SharedString>, focus_ring_enabled: bool,
+}
+// Constructor:
+SelectState::<Vec<String>>::new(
+    delegate: Vec<String>,
+    selected_index: Option<IndexPath>,   // initial selection
+    window: &mut Window,
+    cx: &mut Context<SelectState<Vec<String>>>,
+) -> Self
+```
+
+### Select element (select.rs lines 692-704)
+```rust
+impl<D> Select<D> where D: SearchableListDelegate + static, <D::Item as SearchableListItem>::Value: PartialEq + Clone {
+    pub fn new(state: &Entity<SelectState<D>>) -> Self {
+        Self { id: ("select", state.entity_id()).into(), state: state.clone(), options: SelectOptions::default(), empty: None }
+    }
+}
+```
+
+### SelectEvent (select.rs line 73-78)
+```rust
+pub enum SelectEvent<D: SearchableListDelegate + static> where <D::Item as SearchableListItem>::Value: PartialEq + Clone {
+    Confirm(Option<<D::Item as SearchableListItem>::Value>),
+}
+// For D=Vec<String>: SelectEvent<Vec<_>>::Confirm(Some(String)) or Confirm(None)
+```
+
+### Key type names at a glance
+| Symbol | Location in crate source |
+|--------|--------------------------|
+| Select / SelectState / SelectEvent | src/select.rs |
+| SearchableListItem trait | src/searchable_list/delegate.rs:8 |
+| SearchableListDelegate trait | src/searchable_list/delegate.rs:65 |
+| SearchableVec<T> (filtering wrapper) | src/searchable_list/vec.rs:72 |
+| IndexPath (section/row index) | re-exported from gpui_base |
+| SearchableListChange (Select/Deselect variants) | src/searchable_list/change.rs |
+| Caret (dropdown arrow icon) | src/select.rs:41-70 |
+
+### docs.rs note
+- Top page works: https://docs.rs/gpui-kit/latest/gpui_kit/
+- Sub-page URLs like /component/index.html 404 — use local crate sources for exact signatures
+- Crate published 23 November 2026, Apache-2.0 license
+- Dependencies: gpui-pre=0.3.14, gpui-base^0.11.0, gpui-component^0.11.0 (optional), gpui-fast^0.1.19 (optional)
+
+## GPUI-KIT 0.11.0 — IMPLEMENTATION FINDINGS (verified by compiling + running, 23/11/2026)
+
+### Import rules (CRITICAL — caused 26 errors initially)
+- `use gpui_kit::*;` brings in items from the **gpui** layer ONLY (Window, Context, div, IntoElement, etc.)
+- Component types require EXPLICIT imports from sub-crates:
+  ```rust
+  use gpui_kit::component::button::{Button, ButtonVariants};
+  use gpui_kit::component::input::{Input, InputState};
+  use gpui_kit::component::label::Label;
+  use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+  use gpui_kit::component::slider::{Slider, SliderState};
+  ```
+- Layout helpers (`h_flex`, `v_flex`) come from **gpui_base**, NOT gpui_kit directly:
+  ```rust
+  use gpui_base::{Disableable, IndexPath, StyledExt, h_flex, v_flex};
+  ```
+  Requires `gpui-base = "0.11.0"` as a direct dependency in Cargo.toml (not just transitive via gpui-kit).
+
+### Element tree construction (verified working pattern)
+```rust
+v_flex()
+    .child(Label::new("Title"))
+    .child(Input::new(&self.source_input))
+    .child(
+        h_flex().gap_1()
+            .child(Label::new("Encoder:"))
+            .child(Select::<Vec<_>>::new(&self.encoder_select_state)),
+    )
+```
+- No `.show(cx)` needed — build the tree with method chaining
+- `h_flex()` / `v_flex()` return ready-to-use Divs for flex layout
+- `.gap_1()` sets spacing between children
+- Component constructors take `&Entity<State>`: `Input::new(&entity)`, `Select<T>::new(&state_entity)`
+
+### Render trait implementation
+```rust
+impl Render for App {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement { ... }
+}
+```
+- `window` is often unused ? prefix `_window` to silence warning
+- Entity state read during render: `self.entity.read(cx).value(...)`
+
+### Button event handling — THE HARD PART (caused 5+ errors)
+**Problem**: `Button::on_click` signature is:
+```rust
+fn on_click(self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self
+```
+The third arg is `&mut App`, NOT `&mut Context<App>`. So you can't directly call methods expecting `&mut Context<Self>` inside. Also, moving `self` into a closure prevents using it later in render().
+
+**Verified solution**: Extract Arc references BEFORE creating buttons; use them in closures instead of self:
+```rust
+let pending_run_ref = Arc::clone(&self.pending_run);
+let stopping_ref = Arc::clone(&self.stopping);
+let running_ref = Arc::clone(&self.running);
+
+// In button closures:
+.on_click(move |_, _, _cx| {
+    pending_run_ref.store(true, Ordering::Relaxed);  // no self needed!
+})
+.on_click(move |_, _, _cx| {
+    stopping_ref.store(true, Ordering::Relaxed);
+    running_ref.store(false, Ordering::Relaxed);
+})
+```
+- Make `running` and `stopping` fields be `Arc<AtomicBool>` (not plain bool/bool) so closures can capture shared refs immutably
+- For "Run" action that needs full context: set a flag (`pending_run`) in the closure, then check it at top of render() where cx IS available:
+  ```rust
+  if self.pending_run.load(Ordering::Relaxed) && !self.running.load(Ordering::Relaxed) {
+      self.start_run(cx);  // now has &mut Context<Self>
+  }
+  ```
+
+### Slider value extraction
+- `.value().start()` returns **f32** — must cast explicitly to f64:
+  ```rust
+  let quality = self.quality_slider.read(cx).value().start() as f64;
+  ```
+- Constructor: `SliderState::new().min(0.9).max(0.999).default_value(0.995).step(0.001)`
+
+### MutexGuard assignment (caused last remaining error E0070)
+Inside thread closures or any non-block scope:
+- WRONG: `result.lock().unwrap() = Some(r);` (MutexGuard is not assignable LHS)
+- RIGHT: `*result.lock().unwrap() = Some(r);` (dereference first)
+- Same pattern for clearing: `*self.result.lock().unwrap() = None;`
+
+### Window creation and app lifecycle (verified working)
+```rust
+fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
+    application()
+        .with_assets(assets::Assets)
+        .run(|cx| {
+            init(cx);
+            let options = WindowOptions::default();
+            open_window(options, cx, |window, cx| {
+                cx.new(move |cx| App::new(window, cx))
+            })
+            .expect("Failed to open window");
+        });
+    Ok(())
+}
+```
+- `init(cx)` must be called before opening windows (sets up platform/windowing)
+- `open_window` takes a factory closure `(window, cx) -> Entity<App>`
+- App constructor signature: `fn new(window: &mut Window, cx: &mut Context<Self>) -> Self`
+
+### Entity construction in App::new
+- Inputs: `let entity = cx.new(|_cx| InputState::new(window, _cx));`
+- Selects: 
+  ```rust
+  let state_entity = cx.new(move |_cx| {
+      SelectState::<Vec<_>>::new(options, Some(IndexPath::default().row(0)), window, _cx)
+  });
+  ```
+  Note: uses `.entity()` in some patterns but direct return works too
+- Sliders: `let slider = cx.new(|_cx| SliderState::new().min(...).max(...).default_value(...).step(...));`
+- All entities stored as fields on the App struct (they are `Entity<T>`, cheap clones)
+
+### Event subscription — NOT yet working with .subscribe()
+- `Entity<SelectState<...>>.subscribe(cx, handler)` does NOT exist (no method found error)
+- Working alternative for now: polling-based approach where selected_encoder is an Arc<Mutex<Option<String>>> initialized to default; proper event integration TBD
+- The Subscribe trait/method may live behind a different import or be part of a higher-level API not yet discovered
+
+### Full verified main.rs structure (318 lines, compiles + runs)
+```
+imports (gpui_kit components + gpui_base + std sync types)
+mod declarations (analyze, config, engine, embed, encode, ffmpeg, quality, report)
+use engine::{EngineResult, PassRecord}; use config::encoders;
+
+struct App { 
+    source_input: Entity<InputState>,
+    output_input: Entity<InputState>,
+    encoder_select_state: Entity<SelectState<Vec<String>>>,
+    selected_encoder: Arc<Mutex<Option<String>>>,
+    quality_slider: Entity<SliderState>,
+    log_entries: Arc<Mutex<Vec<String>>>,
+    result: Arc<Mutex<Option<EngineResult>>>,
+    error: Arc<Mutex<Option<String>>>,
+    running: Arc<AtomicBool>,        // <-- Arc needed for closure capture
+    stopping: Arc<AtomicBool>,       // <-- Arc needed for closure capture
+    pending_run: Arc<AtomicBool>,    // <-- flag pattern for Run button
+    _subscriptions: Vec<Subscription>,
+}
+
+impl App {
+    fn new(window, cx) -> Self { ... }  // Create all entities via cx.new()
+    fn start_run(&mut self, cx: &mut Context<Self>) { ... }  // Called from render when pending_run is set
+    fn stop_run(&mut self, _cx: &mut Context<Self>) { ... }   // (unused by closures, kept for future)
+    fn last_log_entries(&self, n: usize) -> Vec<String> { ... }
+}
+
+impl Render for App {
+    fn render(&mut self, _window, cx) -> impl IntoElement {
+        if self.pending_run.load(...) && !self.running.load(...) { self.start_run(cx); }
+        // read entity values, build v_flex() tree with .child() chaining
+        // Button closures use extracted Arc clones, NOT self
+    }
+}
+
+fn run_gui() -> Result<(), Box<dyn Error>> { application().with_assets(...).run(|cx| {...}) }
+fn run_cli(input, output, encoder) { engine::run_workflow(...) }
+fn auto_output_path(input, quality) -> String { format!("{stem}-av1-{num}.mp4") }
+fn main() { if args >= 4 { run_cli } else { run_gui } }
+```
+
+### Verified CLI result (23/11/2026, after all GUI fixes)
+- `target\release\av1-analyzer.exe test_final.mp4 output_test.mp4 libsvtav1`
+- EXIT 0; 5 passes (binary search): 40757?24083?15747?11578?9494 bps
+- Final: requested=9494.575 bps, actual=41744 bps, SSIM=0.99529, PSNR=45.74 dB, 5 passes
+- GUI mode launches without crash (process runs past timeout with no error output)
+
+## GPUI-KIT 0.11.0 â€” SIMPLE APP DISCOVERY (verified by compiling + running, 23/11/2026)
+
+### EXACT IMPORT PATTERN FOR A MINIMAL WORKING APP (this is THE pattern that works)
+`ust
+use gpui_kit::{
+    AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, WindowOptions, component::{ button::Button, label::Label }, div,
+};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+`
+- **CRITICAL**: Render, IntoElement, Styled, ParentElement, AppContext must ALL be explicitly imported from gpui_kit root
+- div must be explicitly imported from gpui_kit root (NOT just via prelude)
+- Styled trait provides: .size_full(), .flex(), .flex_col(), .p_4(), .gap_2() etc.
+- ParentElement trait provides: .child() method
+- AppContext trait provides: cx.new(|_cx| ...) for entity creation
+- String literals can be used directly as children (no Label needed for static text)
+
+### STRUCT + RENDER TRAIT (correct GPUI app structure)
+`ust
+struct MyApp {
+    result_text: String,      // plain String fields work - render has &mut self access
+    status_text: String,
+    picked_source: String,
+    pending_open: AtomicBool,
+}
+
+impl Render for MyApp {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Poll flags at top of render; do work; call cx.notify() to re-render
+        if self.pending_open.load(Ordering::SeqCst) {
+            self.pending_open.store(false, Ordering::SeqCst);
+            let path = self.do_pick_file(cx, true);
+            if let Some(path) = path {
+                self.picked_source = format!("{}", path.display());
+                cx.notify();  // triggers re-render
+            }
+        }
+        div().size_full().flex().flex_col().p_4().gap_2()
+            .child(Label::new("Title"))
+            .child(self.result_text.clone())
+    }
+}
+`
+- **Cell<String> CAUSES COPY TRAITS ISSUES** â€” use plain String fields instead since render takes &mut self and can modify directly before calling cx.notify()
+- Call cx.notify() after modifying fields to trigger re-render from within render() itself
+
+### BUTTON EVENT HANDLING (simplified pattern vs eframe/egui)
+`ust
+Button::new("id").label("Open")
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.pending_open.store(true, Ordering::SeqCst);  // set flag
+        cx.notify();                                       // trigger re-render
+    }))
+`
+- Button closures take &mut This (the App struct ref), NOT Arc refs like in egui
+- Set an AtomicBool flag; poll it at top of next render(); do FFI work there where cx IS available
+- After work, call cx.notify() for another re-render with updated data
+- This eliminates the Arc<Mutex<>> complexity needed in egui
+
+### WINDOW CREATION AND APP LIFECYCLE
+`ust
+fn main() {
+    gpui_kit::application().run(move |cx| {
+        gpui_kit::init(cx);   // MUST be called BEFORE open_window
+        let _ = gpui_kit::open_window(
+            WindowOptions{..Default::default()},
+            cx,
+            |_window, cx|{
+                cx.new(|_cx| MyApp{ ... })  // creates entity via AppContext trait
+            }
+        );
+    });
+}
+`
+- gpui_kit::init(cx) sets up platform/windowing BEFORE any window creation
+- open_window takes: options, cx, factory closure (window, cx) -> Entity<App>
+- Factory closure signature: |_window, cx| { cx.new(|_cx| MyApp{...}) } â€” note double closure (outer is open_window's, inner is cx.new's)
+- Returns a Result â€” can ignore with let _ = if not handling errors yet
+
+### LABELS (single argument constructor!)
+- Label::new(text) â€” ONE arg only, where text implements Into<SharedString>
+- NOT Label::new(primary, secondary) like some other GUI frameworks
+- For dynamic text: .child(self.my_string.clone()) works directly (String: Into<SharedString>)
+- For static text: just use the string literal as child: .child("Hello") or .child(Label::new("Static"))
+
+### METHOD CHAINING PARSE RULES (CRITICAL!)
+- **NO TRAILING COMMAS** after the last method in a div() chain before closing brace
+- WRONG: .child(last_child()),\n    }  (comma then newline then })
+- RIGHT: .child(last_child())\n    }       (no comma, just newline then })
+- This caused "expected one of . ; ? }, found ," parse errors across the entire file
+
+### WIN32 FFI FOR FILE DIALOGS (comdlg32.dll)
+`ust
+#[repr(C)]
+struct OFN {
+    lStructSize: u32,
+    hwndOwner: usize,
+    hInstance: usize,
+    lpstrFilter: *const u16,
+    lpstrCustomFilter: *const u16,
+    nMaxCustFilter: u32,
+    nFilterIndex: u32,
+    lpstrFile: *mut u16,      // MUTABLE pointer!
+    nMaxFile: u32,
+    // ... (see full layout above at line 59-60 for exact field order)
+    FlagsEx: u32,
+};
+
+#[link(name = "comdlg32")]
+unsafe extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OFN) -> bool;
+    fn GetSaveFileNameW(ofn: *mut OFN) -> bool;
+}
+
+fn do_pick_file(&self, _cx: &mut Context<Self>, is_open: bool) -> Option<PathBuf> {
+    let mut buffer = [0u8; 522];
+    let file_ptr = buffer.as_mut_ptr();
+    let mut ofn: OFN = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OFN>().try_into().unwrap();
+    ofn.lpstrFile = file_ptr as *mut u16;   // MUST be *mut u16, NOT *const u16
+    ofn.nMaxFile = 261;
+    ofn.Flags = if is_open { 4096u32 | 2048u32 } else { 4096u32 };
+    ofn.FlagsEx = 0;
+    // ... set title etc.
+    let result = unsafe {
+        if is_open { GetOpenFileNameW(&mut ofn as *mut _ as *mut OFN) } else { GetSaveFileNameW(...) }
+    };
+    // Read UTF-16 from buffer: (buffer[i*2] as u32 | ((buffer[i*2+1] as u32) << 8))
+    // CAST BEFORE SHIFT to avoid arithmetic overflow error!
+    Some(PathBuf::from(path_str))
+}
+`
+
+### BUILD VERIFICATION (current session's result)
+- cargo build --release --offline ? EXIT 0, 0 errors (only warning: unused dependency syn)
+- GPUI component init required: call `gpui_kit::init(cx)` before creating window/app
+- Release exe: av1-analyzer.exe (~22MB)
+- GUI window launches successfully (process runs for 5+ seconds without panic or error output)
+- Native Win32 file pickers working via GetOpenFileNameW/GetSaveFileNameW FFI
+- Encoder dropdown (Select component) restored using IntoElement pattern
+- Quality slider (Slider component) restored using IntoElement pattern  
+- Both components on ONE centered row with gap_2() between them
+- Gray background styling pending (next iteration)
+## Scene-CRF + Multi-Metric Work (25/11/2026)
+
+- Scene detection threshold: SCORE_THRESHOLD = 4.0 in both probe and candidate floor. Probe filter is scdet=threshold={SCORE_THRESHOLD}, NOT hardcoded to 1.
+- Calibration table (events detected on fixtures): thr=1 -> 108/28, thr=2 -> 4/17, thr=3 -> 0/14, thr=4 -> 0/10. Ground truth: test.m4v = 10 scenes, testh264.mp4 = 1 scene. Per-scene size computed from real compressed-packet bytes via get_video_packets, not raw input frames.
+- VMAF JSON structure confirmed: {version,fps,frames:[{frameNum,metrics:{vmaf:<0..100>}}]}. Score is frames[].metrics.vmaf, ALREADY on 0..100 scale; read per-frame vmaf, not a top-level metrics array.
+- Acceptance rule tightened to require BOTH mean >= target AND p5 >= target (old -3 margin dropped). Applied in two places: engine.rs retry logic and chunk_encode.rs retry loop.
+- Min-bitrate floor added: MIN_BITRATE_FRACTION = 0.6 of source average bitrate. ChunkRange struct gained pub duration_s: f64 field. run_chunked signature now takes source_avg_kbps after target_quality (engine threads src_avg_bps / 1000.0).
+    - Per-chunk kbps measured from REAL output file metadata: (encoded_bytes * 8.0) / (duration_s * 1000.0). A chunk is accepted only when VMAF meets target AND kbps >= min_kbps; otherwise CRF is lowered by RETRY_STEP=2.0. Retry budget: MAX_RETRIES=16 and HARD_CRF_FLOOR=8.0 so CRF can sweep from any start down to 8 before giving up — needed because easy/low-complexity content saturates VMAF quickly and each -2CRF adds little bitrate, so a small retry budget cannot reach the floor on single-scene clips. When retries exhaust without meeting the floor, log a WARNING "[CHUNK x] max retries exhausted — accepted best-effort ... bits=..k (floor ..k)".
+- ffmpeg AV1 container/filter quirks (this specific build): scale with ONE dim fails -> always use two aligned dims trunc(iw/2)*2:trunc(ih/2)*2. Backslashes in filter option values break parsing; prefer relative paths without colons. Absolute paths with a drive-letter colon break filter options (e.g. VMAF log_path) -> use relative log_path. .m4v extension makes ffmpeg pick IPoD muxer which rejects AV1 (exit -22 "Could not write header") -> force -f mp4 for any .m4v output since MP4/M4V share the MOV layout (verified via repro). Subtitles (srt/ass/rip) have no MP4/M4V tag so -c copy fails on header write; MKV accepts them. join_and_remux does graceful degradation video+audio+subtitle -> video+audio -> video-only until one attempt succeeds.
+- Multi-metric normalization: ALL quality metrics are normalized to a common 0..100 perceptual scale BEFORE comparison against the target slider. Non-VMAF metrics (SSIM, XPSNR) raw values are multiplied by *100. Caveat: SSIM/XPSNR use a single aggregate value, so mean == p5 (no true worst-case percentile like VMAF's per-frame distribution). Changing the metric changes the verification backend used by the retry loop.
+- Rust pitfall: format! positional {:.0} requires an argument; mixing named and positional args raises "1 positional argument in format string, but no arguments were given". Use named {var:.0}.
+- GUI combos relabeled to Format / Encoder / Metric showing current selection inside each control box. Container options = mp4/mkv/webm/m4v; metric options = VMAF/XPSNR/SSIM. An explicit typed Output file path overrides the Format dropdown (its extension wins).
+- e2e test run_chunked_end_to_end drives analyze(input,&log) exactly like the GUI path for scene detection, using fixture tA.mp4 at G:\av1test\tA.mp4. All 4 tests pass after rebuild.
+
+## Compile Fixes + Test Infrastructure (26/11/2026)
+
+### Compile fixes (done this session)
+- log_push in ffmpeg.rs takes `msg: String` — every &str literal call site needs `.to_string()` or `format!()`. Fixed all engine.rs sites: line 89 (format!), lines 120/150/179 (.to_string()); `cargo fix --bin av1-analyzer --allow-dirty --allow-no-vcs` also applied several.
+- probe_stream_info returns Option<StreamInfo> — wrap the body with `Some(StreamInfo { ... })`.
+- parse_field (ffmpeg.rs): the old `.or()` chain was buggy; replaced with `rest.find('"').unwrap_or(0)` to locate the value start position.
+- LiveProgress (ffmpeg.rs): ALL fields made pub (total_chunks, completed, total_retries, started_at, current_phase, percent, eta_secs, last_score) — the GUI reads them directly through Arc<Mutex<LiveProgress>>.
+- LogLevel had no label() method although the console renderer uses `e.level.label()` — added:
+  ```rust
+  impl LogLevel {
+      pub fn label(self) -> &'static str {
+          match self {
+              LogLevel::Info => "INFO",
+              LogLevel::Warning => "WARN",
+              LogLevel::Retry => "RETRY",
+              LogLevel::Error => "ERR ",
+              LogLevel::Success => "OK  ",
+          }
+      }
+  }
+  ```
+
+### Test fixture (was missing)
+- All 4 tests in chunk_encode.rs::tests hardcode `G:\av1test\tA.mp4`; the file did not exist. Created it as an 8s H.264 clip of test.m4v via the project's ffmpeg (C:\Users\brained\AppData\Local\Temp\av1_analyzer\ffmpeg.exe): `libx264 -crf 23 -preset veryfast`, aac 96k, `-movflags +faststart`. result: G:\av1test\tA.mp4 (~4.9 MB).
+- Source choice matters: test.m4v has 10 scenes across 23.25s, so an 8s clip contains scene boundaries (required by cut_clip_detects_scene_boundaries); testh264.mp4 is single-scene.
+- Gotchas: `cargo fix` needs `--allow-no-vcs` (project is not a git repo); `cargo test --release` takes ~80s because the end-to-end chunked test encodes the whole fixture.
+
+### Final verified state (26/11/2026)
+- `cargo build --release`: EXIT 0, 0 errors, 24 warnings (unused imports / mut — cleanable with cargo fix).
+- `cargo test --release`: 4 passed, 0 failed (cut_clip_detects_scene_boundaries, whole_file_mk_generation_produces_valid_matroska, reproduce_verify_chunk_paths, run_chunked_end_to_end_produces_score_and_isolates_temp).
+
+## Progress Bar Fix + Windows Console Hide (26/11/2026)
+
+### Progress bar stuck at 100% — root causes and fix
+- TWO root causes: (1) LiveProgress::complete() set percent=100 on EVERY per-chunk completion, so after chunk 1 finished the bar was pinned; (2) draw_progress_bar in main.rs fed p.pct() (0..100) into egui::ProgressBar::new which expects 0..1, so any non-zero value clamped to full.
+- Fix: advance() now increments `completed` only when completed < total_chunks (called once per chunk, on its final accepted attempt in chunk_encode.rs retry loop) and recomputes ETA; finish() is called from the worker thread in main.rs ONLY after engine::run_workflow returns (i.e. when the EngineResult is produced) — it sets completed=total_chunks, eta=0, finished=true, clears phase.
+- GUI (main.rs draw_progress_bar): frac = if finished { 1.0 } else { (completed as f32 / total_chunks.max(1) as f32).clamp(0.0, 0.99) }; status text format: "{:.0}% — Chunk {}/{} (attempt {}) | VMAF {:.1} | Elapsed {}" with args frac*100.0, completed, total, current_attempt, last_score.unwrap_or(0.0), fmt_hm(elapsed).
+- LiveProgress gained fields: finished: bool, current_attempt: u32 (set via set_current_attempt() at the top of the per-chunk retry loop in chunk_encode.rs). set_total() now also resets finished/current_attempt; start_encoding/reset_encoding reset last_score too. The old percent field + pct() method were removed (percent was derived and only read by pct).
+
+### Hide background cmd.exe console on Windows
+- main.rs line 1: #![cfg_attr(windows, windows_subsystem = "windows")] (inner attribute form; outer #[cfg_attr] triggers a crate-level-attribute warning).
+- New helper ffmpeg::spawn_cmd(args, cwd) that builds a Command with stdin null, stdout/stderr piped, optional cwd, and #[cfg(windows)] cmd.creation_flags(0x08000000) (CREATE_NO_WINDOW); all 4 child-process spawn sites now route through it: ffmpeg.rs run_cmd_cancelled, analyze.rs detect_scenes, chunk_encode.rs probe_frames and scdet pass.
+- rustc 1.100 quirk: Command::creation_flags is a trait method — must import std::os::windows::process::CommandExt (in-scope under #[cfg(windows)]) or E0599.
+
+### Final verified state (26/11/2026)
+- cargo build --release: EXIT 0, 0 errors, 11 bin warnings + 1 manifest warning, ALL pre-existing (none introduced by this session).
+- cargo test --release: 4 passed, 0 failed (79.98s).
+
+### temp_dir removal + portable extraction (26/11/2026)
+- Replaced every `std::env::temp_dir()` usage (all were routed through `embed::temp_dir()`): embedded binaries now extract to `<exe_dir>\bin\`, per-job temp folders go next to the output file; OS temp folder untouched.
+- embed.rs rewritten: `exe_dir()` via `current_exe().parent()`; `bin_dir()` = `<exe_dir>/bin` (create_dir_all best-effort); `ensure_binary()` reuses an existing binary only if its size matches the embedded bytes (`m.len() == bytes.len() as u64`), guarded by `static BIN_LOCK: std::sync::Mutex<()>` — without the lock, parallel tests raced on a fresh ~350 MB ffmpeg.exe extract and one test ran a partially written binary (test failure).
+- `ffmpeg_path()` / `ffprobe_path()` extract `vendor/ffmpeg.exe` / `vendor/ffprobe.exe` to `<exe_dir>\bin\`.
+- `job_tmp_dir(output)` ? `<output_parent>/.av1_temp_<pid>_<unix_micros>/` (falls back to `"."` when parent is empty). `chunk_encode::new_workdir(output)` uses it; `WorkDir` Drop still removes the folder on finish/cancel.
+- cwd threading: `ffmpeg::run_cmd_cancelled(args, cancel, .., cwd: Option<&Path>)`; all spawns go through `spawn_cmd()` (CREATE_NO_WINDOW). quality.rs: `verify_chunk` / `measure_pair_metric` / `run_vmaf_compare` now take `cwd: &Path`; VMAF JSON stays relative (`vmaf_{seq}.json`) and is resolved against cwd by the parent — absolute drive-letter paths break this ffmpeg build's filter-graph parsing — child spawned with `Some(cwd)`.
+- chunk_encode.rs: `run_chunked` / `encode_whole_file` pass `output` to `new_workdir`; worker passes `&wd` to `verify_chunk`; other `run_cmd_cancelled` calls pass `None`. engine.rs: whole-file verify passes output parent (fallback `"."`) as cwd.
+- Verified: `cargo build --release` EXIT 0 (only pre-existing warnings); `grep temp_dir` in src ? 0 matches; `cargo test --release` 4 passed, 0 failed (80.82s); smoke test with binary copied to a scratch folder created `bin\ffmpeg.exe` next to the exe, size matching vendor (170074624 bytes).
+- Test environment quirk: `cargo test --release` builds the test binary at `target\release\build\av1-analyzer\3c8dc4d3659da6b0\out\av1_analyzer-3c8dc4d3659da6b0.exe` (no `target/release/deps` dir for this cargo version); `current_exe()` inside tests returns that path, so test extraction lands in `...\out\bin\`. Release binary: `target\release\av1-analyzer.exe` (~354 MB, ffmpeg/ffprobe embedded).
+
+## UI Refactor: wrapped control rows + Grid source/output + progress text + bottom action bar (26/11/2026)
+
+### Objective (user 4-point spec)
+1. `viewport.with_min_inner_size([740.0, 500.0])`; two `horizontal_wrapped` control rows — Row 1 (Format/Encoder/Preset combos + Workers drag 1..=8 + Film grain checkbox), Row 2 (Metric combo + Target slider+box + Floor slider+box + Floor ON/OFF toggle); labels before widgets.
+2. Source video / Output file / Browse buttons in a single `egui::Grid`, aligned on the right edge; Auto-name checkbox next to the Output row.
+3. `ProgressBar::new(frac).text(...)` states: idle `0% (0/0 chunks)`; analyzing `Analyzing scenes...`; encoding `{:.0}% — {completed}/{total} chunks (Last VMAF: {:.1} | Elapsed: {})`; finished `100% — {total}/{total} chunks completed`.
+4. Bottom action bar: Start Encode prominent (accented fill, min size 150x36), Cancel (enabled only while busy), Reset; right-aligned group = Open Output Folder (enabled when output exists) + compact source-info label (res @ fps · duration). Theme toggle moved to console toolbar (right side).
+
+### Changes (main.rs + ffmpeg.rs)
+- main.rs: added fields `source_info: Option<StreamInfo>` + `probed_source_path: String` (init None / String::new() in new()); `ui()` probes source once on path change via `crate::ffmpeg::probe_stream_info` (only when non-empty path + metadata ok); `draw_controls` rewritten as Grid(source/output) + two horizontal_wrapped rows; `draw_progress_bar` rewritten with the 4-state `.text()` logic; `draw_bottom_buttons` rewritten as `egui::Grid(num_columns=2)` with the right group via `Layout::right_to_left(Align::TOP)`; `draw_console` signature changed to `&mut self`, toolbar rewritten as Grid with theme toggle on the right; new `source_info_label()` helper + free fn `open_folder(path)` (explorer / xdg-open).
+- main.rs imports: `use eframe::egui::{self, Align, CentralPanel, Color32, Layout, Panel, RichText, Ui, Vec2}; use crate::ffmpeg::{CmdLog, LogLevel, LiveProgress, StreamInfo};`.
+- main(): `native_options.viewport = native_options.viewport.with_min_inner_size([740.0, 500.0]);`.
+- ffmpeg.rs: added `parse_fraction_field(s, key) -> (u32, u32)`; `probe_stream_info` now populates `fps_num`/`fps_den` from `r_frame_rate` (was hardcoded 0,1).
+
+### egui 0.37 API notes (this refactor)
+- `egui::Grid::new("id").num_columns(n).show(s, |g| {...})`; inside use `g.horizontal(...)`, `g.label`, `g.button`, `g.checkbox`, `g.end_row()`. `num_columns` makes the last column expand to fill width.
+- `egui::DragValue::new(&mut v).range(a..=b)` works for f32 and usize; `.fixed_decimals(1)` for one-decimal numeric boxes.
+- `Button::new(...).fill(Color32::from_rgb(r,g,b)).min_size(Vec2::new(w,h))`; there is NO `.disabled()` method — gate with `h.add_enabled(cond, btn)`.
+- `ProgressBar::new(frac).text(impl Into<WidgetText>)` overrides the percentage display; `From<&String>` exists.
+- `Layout::right_to_left(Align::TOP)` is a valid group layout.
+
+### Compile fixes (this session)
+- `ViewportBuilder::with_min_inner_size(mut self, size: impl Into<Vec2>) -> Self` takes self BY VALUE — calling `native_options.viewport.with_min_inner_size(...)` partially moves `native_options` (E0382) because `ViewportBuilder` is not `Copy`. Fix: reassign the field — `native_options.viewport = native_options.viewport.with_min_inner_size([740.0, 500.0]);` (requires `mut native_options`).
+- The egui root import list must explicitly list every crate-root type used (`Color32`, `Align`, `Layout`, `Vec2`, `Panel`, `RichText`, `Ui`, `CentralPanel`, `self`) — dropping one produces E0433 "cannot find type ... in this scope" at every call site (dropping `Color32` broke 8 usages).
+
+### Verified (26/11/2026)
+- cargo build --release: EXIT 0, 0 errors; 12 bin warnings + 1 manifest warning, all pre-existing baseline (none reference the new source_info / probed_source_path / open_folder / source_info_label / parse_fraction_field symbols).
+- Smoke test: release exe launches and stays alive past a 9s timeout with empty stderr (no panic in the new Grid / ProgressBar / source-probe paths).
+
+## Console color false-positive + ComboBox label position + serde_json stream parser (26/11/2026)
+
+### Console: ffmpeg.exe/ffprobe.exe command lines were falsely red (Light theme)
+- Root cause: `log_line_color` (main.rs) Light branch used `upper.contains("ERROR")`, which matched "-loglevel error" inside the command line that ffmpeg.rs logs — `run_cmd_cancelled` logs `args.join(" ")`, a string that always starts with the embedded binary path ending in `ffmpeg.exe`/`ffprobe.exe`.
+- Fix (main.rs `log_line_color`): detect command lines FIRST via `msg.to_lowercase()` and return neutral slate gray (Light `55,65,81`; Dark `185,195,210`) before any keyword check. Red is now reserved for real error markers: `[error]`, `error:`, `failed`, `max retries exhausted`. `[phase]`/`[setup]` ? blue (29,78,216); `accepted` ? green (21,128,61); `retry`/warning ? amber (180,83,9). Single `to_lowercase()` reused for all checks (avoids double allocation).
+
+### egui 0.37 ComboBox: label-on-left pattern
+- `ComboBox::from_label("X")` renders the label to the RIGHT of the dropdown — combo_box.rs:419 emits `(Atom::widget(button), label)` (button first, label second).
+- To place the label on the LEFT (matching the existing "Workers" row), render separately: `h.label("Format"); egui::ComboBox::from_id_salt("Format").show_index(h, &mut idx, len, |i| RichText::new(...));`
+- `from_id_salt(id_salt: impl AsIdSalt)` (combo_box.rs:101); blanket impl `impl<T: Hash + Debug> AsIdSalt for T` (id_salt.rs:9) means `&str` literals are valid salts. Salt derives from the same string as the old label ? widget identity stays stable.
+- Applied to the Format / Encoder / Preset / Metric combos in draw_controls.
+
+### probe_stream_info rewritten with serde_json::Value (replaces hand-rolled JSON slicing)
+- Symptom: source-info badge showed `1x1080` / `1080x1` — one dimension truncated to its first digit. Root cause: the hand-rolled parsers (`parse_u32_field`/`parse_f64_field`) sliced raw ffprobe JSON text and were fragile; replaced entirely.
+- Confirmed ffprobe output structure for `-v error -show_entries stream=codec_name,width,height,r_frame_rate,duration:format=duration -of json` (pretty-printed):
+  - `streams` is an ARRAY containing BOTH a video stream (has width/height/codec_name) AND an audio stream (no width/height) — do NOT blindly index [0]; select the first stream whose width+height are numeric.
+  - `width`/`height` are JSON numbers ? read via `as_u64()`.
+  - `r_frame_rate` is a fraction STRING ("24/1").
+  - `duration` is a QUOTED STRING at both stream level and format level ("8.000000") — bare `Value::as_f64()` returns None for it; must handle the String variant.
+- New implementation (ffmpeg.rs `probe_stream_info`):
+  - `serde_json::from_str::<serde_json::Value>(&stdout)`; on `Err` ? `None`.
+  - Video stream selection: `json["streams"].as_array()?.iter().find(|s| s.get("width").is_some_and(|w| w.is_u64()) && s.get("height").is_some_and(|h| h.is_u64())).or_else(|| streams.first())?`.
+  - codec = `stream["codec_name"].as_str().unwrap_or("unknown")`; width/height = `as_u64().unwrap_or(0) as u32`.
+  - r_frame_rate via new `parse_fraction(s: &str) -> (u32, u32)` (operates on the fraction string value).
+  - duration via new `json_duration(v: &serde_json::Value) -> Option<f64>` (matches `Value::Number` or `Value::String`) with fallback to `json["format"]["duration"]`.
+- Removed the now-unused hand-rolled helpers `parse_field` / `parse_u32_field` / `parse_f64_field`; `parse_fraction_field` (previously took the raw document + key) renamed to `parse_fraction` (takes only the fraction string).
+- Verified (26/11/2026): `cargo build --release` EXIT 0 (12 pre-existing bin warnings + 1 manifest warning, none new); `cargo test` ? 6 passed / 0 failed, including `probe_stream_info_end_to_end`, which runs real ffprobe on G:\av1test\tA.mp4 and asserts non-zero width/height, fps_num>0, and duration>1.0.
+
+## Rename to ChunkEncoder + icons + UI alignment (27/11/2026)
+
+### Project rename (av1-analyzer -> chunk-encoder)
+- Cargo.toml: name="chunk-encoder", version=0.1.0, edition=2024; binaries chunk-encoder.exe (Windows) / chunk-encoder (musl). All references updated in src/main.rs, src/report.rs, package.ps1, package.sh; zero residual "av1-analyzer"/"AV1 Analyzer"/"av1_analyzer" matches (grep-verified).
+- Current Cargo.toml deps: eframe="0.37", egui="0.37", rfd="0.18", serde_json, image={version="0.25", default-features=false, features=["ico"]}; [target.'cfg(windows)'.build-dependencies] embed-resource="3.0".
+- Profile.release: opt-level=2 lto=false strip="symbols" codegen-units=4.
+
+### Runtime window icon (image crate, main.rs)
+- `ImageReader::with_format(Cursor::new(include_bytes!("../vendor/icon.ico")), ImageFormat::Ico).decode().ok()?` -> egui::IconData { rgba, width, height } (rgba = decoded.rgba.as_slice().to_vec()); attached via `native_options.viewport.with_icon(icon)` in main() before run_native.
+- icon.ico at vendor/icon.ico (364,646 bytes; ICO type 1, 4 images incl. 48x48 and 64x64).
+
+### Windows exe icon (embed-resource, build.rs)
+- icon.rc: `1 ICON "vendor/icon.ico"`.
+- build.rs (windows-gated): `embed_resource::compile("icon.rc", embed_resource::NONE).manifest_optional().expect(...)`; add rerun-if-changed for icon.rc + vendor/icon.ico.
+
+### egui 0.37 layout/alignment (verified against source)
+- No `Space` widget type exists — only `Ui::add_space(amount: f32)` (advances cursor by amount; NO trailing item_spacing).
+- `Ui::add_sized(max_size, widget)` (ui.rs:1663): allocates exactly max_size as the frame (`allocate_ui_with_layout(max_size, centered_and_justified(main_dir), ...)`); returns the child's Response directly (so `.clicked()` works). Use it to force two rows to share identical column widths.
+- `Layout::right_to_left(valign)` (layout.rs:159): main_justify=false, cross_justify=false -> in non-wrapping horizontal parent the frame stays at child_size.x (does NOT expand to full width).
+- `Layout::centered_and_justified(main_dir)` (layout.rs:220): main_justify=true, cross_justify=true, both axes Center -> content fills the box.
+- Align enum variants are MIXED CASE: `Align::TOP`, `Align::Center`, `Align::BOTTOM`, `Align::LEFT`, `Align::RIGHT` — NOT `CENTER`/`MIDDLE`.
+- Checkbox natural width ~87-95px for "Auto-name" (icon ~16px + text ~63-70px + spacing); computed internally via atom layout, no public getter.
+- Item spacing default ~4px; add_space adds NO trailing spacing but add_sized DOES -> mixing the two across rows causes ~4px misalignment.
+
+### UI alignment fix (main.rs draw_controls / bottom bar)
+- Source/output rows: both rows call `inner.add_sized(Vec2::new(cb_col_w, cb_box_h), <widget>)` as the RIGHTMOST element — source row uses `egui::Label::new("")` placeholder, output row uses `egui::Checkbox::new(&mut self.output_is_auto, "Auto-name")`. Constants: cb_col_w=110.0, cb_box_h=28.0; shared `input_w = (avail - cb_col_w - 220.0).max(120.0)` for BOTH TextEdit inputs. Identical add_sized max_size -> identical frame allocation & cursor advance -> Browse buttons, inputs, labels pixel-aligned.
+- Bottom action bar: added `.min_size(Vec2::new(0.0, 36.0))` to Reset button and "Open Output Folder" button (Start/Cancel already 150x36); right cell layout changed `Layout::right_to_left(Align::TOP)` -> `Align::Center` for vertical centering.
+- Encoding params section: kept as `horizontal_wrapped` (combos/sliders/checkboxes/drag/button are heterogeneous; a grid would create empty cells).
+
+### Musl cross-compile (verified working)
+- Command: `$env:RUSTFLAGS = "-C linker=C:\Users\brained\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe -C link-arg=-LG:\av1test\kilo-av1-2\target\musl_libs"; cargo build --release --target x86_64-unknown-linux-musl`
+- target/musl_libs contains libdl.a, libm.a, libpthread.a, librt.a, libutil.a (~6.4MB each). musl target rustup-installed. Build ~28s (deps cached). Output: target/x86_64-unknown-linux-musl/release/chunk-encoder.
+
+### Packaging (package.ps1, verified)
+- Builds release (Windows), stages chunk-encoder.exe + any cross-compiled binaries already present (musl/gnu/linux), copies ffmpeg/ffprobe (both platforms) into bin/, writes settings.json, zips -> dist/chunk-encoder.zip.
+- Verified zip contents (~287MB): chunk-encoder.exe (15.7MB), chunk-encoder (21.3MB Linux), settings.json, bin/ffmpeg (176MB), bin/ffmpeg.exe (170MB), bin/ffprobe (176MB), bin/ffprobe.exe (169MB).
+
+### Final verification (27/11/2026)
+- cargo check --release: clean.
+- cargo build --release: EXIT 0.
+- cargo test --release: 12 passed, 0 failed (incl. queue_*, settings_round_trip_preserves_values, probe_stream_info_end_to_end, parse_fraction_field_realistic, chunk_encode end-to-end tests).
+- musl cross-compile: finished in 28.58s.
+- package.ps1: Done: dist/chunk-encoder.zip (both platform binaries + ffmpeg/ffprobe included).
+### Theme / visual refinement (28/11/2026)
+- Custom visuals applied per frame in ui(): after ctx.set_theme(pref), call ctx.set_visuals(custom_visuals(self.theme_dark)) — set_theme updates the preference immediately, so set_visuals targets the just-set theme (context.rs:2704).
+- custom_visuals() free fn (main.rs ~397): Light theme overrides panel_fill/window_fill -> (224,227,231), extreme_bg_color/faint_bg_color -> (238,240,243), widgets.inactive.bg_fill -> (208,212,218), widgets.inactive.bg_stroke -> 1px (190,195,205). Dark theme = egui defaults unchanged.
+- Start Encode button (main.rs draw_bottom_buttons ~1210): Button::new(RichText::new(label).color(Color32::WHITE)) + .fill(amber) + .min_size(150x36). Amber: light (217,119,6), dark (230,126,34). Explicit fill overrides ALL hover/press states, so hover brighten is drawn on top: response.hovered() -> h.painter().rect_filled(response.rect, 6.0, Color32::from_white_alpha(30)) (6.0 matches the default button corner_radius; white alpha-30 overlay slightly brightens the button and keeps white text readable).
+- egui 0.37 Color32 constructors (ecolor 0.37): from_rgb, from_rgb_additive, from_rgba_premultiplied, from_rgba_unmultiplied(_const), from_gray, from_black_alpha, from_white_alpha(a) — NO plain from_rgba (use from_white_alpha for white+alpha).
+- Ui::painter() exists in 0.37 (ui.rs:484) returning &Painter; drawing after widget add paints on top of it (e.g. h.painter().rect_filled(rect, radius, color)). Painter methods include rect, rect_filled, rect_stroke, arrow, line_segment, add(Shape).
+- RichText::line_height(Some(36.0)) forces the rendered row height to 36px and centers the glyphs within it (epaint text_layout.rs:1106-1109: explicit line height always centers text like CSS) — used on the bottom-bar source-info label so it matches the 36px button height.
+- ProgressBar::fill(Color32) sets the bar fill; default is visuals.selection.bg_fill (light: (144,209,255) weak contrast on light bg; dark: (0,92,128)). App now uses explicit amber fill (light (217,119,6) / dark (230,126,34)) matching the primary action button in both themes (draw_progress_bar ~1160).
+- Log line colors (log_line_color, main.rs ~360) already high-contrast in Light mode: error (185,28,28), success "accepted" (21,128,61), retry/warning (180,83,9), phase/setup (29,78,216), default (31,41,55), ffmpeg/ffprobe lines (55,65,81); Dark mode keeps level-based palette.
+
+### Verification (28/11/2026, theme refinement round)
+- cargo check --release: clean.
+- cargo build --release: EXIT 0.
+- cargo test --release: 12 passed, 0 failed.
+- GUI smoke test: release binary ran 10s with no panic.
+
+## Bottom action bar vertical alignment + Light-mode green log color (28/11/2026)
+
+### Root cause of 4px vertical offset between left/right groups
+- egui 0.37: `Ui::horizontal` allocates its sub-UI at initial size (width, interact_size.y=20), while `Ui::with_layout` allocates the cell's full available rect. Mixing them in a Grid row (left cell `g.horizontal`, right cell `g.with_layout`) made the grid measure the two cells differently: widgets measured against a 20px-tall box were centered at y=26; those against the full-cell rect at y=22 ? 4px offset between groups.
+- FIX: use `g.with_layout(Layout::left_to_right(Align::Center), |h| { ... })` for BOTH cells so both are measured against the same cell rect. `Layout::left_to_right(Align::Center)` = main_align Center + cross_align Center ? in a horizontal layout the cross-axis is vertical, so all widgets share one vertical midline (verified by measurement: all 4 widget centers at identical y).
+
+### egui 0.37 API notes (this round)
+- `egui::Margin::symmetric(x, y)` takes i8 args (epaint-0.37.0/src/margin.rs:44), NOT f32 — `Margin::symmetric(12, 10)`.
+- `egui::Frame::default().inner_margin(impl Into<Margin>)` (frame.rs:248) — used to pad the bottom panel.
+- Headless layout measurement: `egui::__run_test_ui(|ui| {...})` followed by `ui.interact()` gives a `&mut Ui` whose child responses expose `.rect`; use it in #[cfg(test)] tests to assert pixel-level alignment.
+- Button min height: egui's default interact_size.y = 20; explicit `.min_size(Vec2::new(w, h))` sets the floor.
+
+### Changes (main.rs)
+- `draw_bottom_buttons`: left cell changed from `g.horizontal(|h| ...)` to `g.with_layout(Layout::left_to_right(Align::Center), |h| ...)`; right cell already `with_layout`.
+- Button sizes per spec: Start Encode `min_size(130.0, 32.0)`, Cancel `min_size(130.0, 32.0)`, Reset `min_size(64.0, 32.0)`, Open Output Folder `min_size(0.0, 32.0)`; source-info label `RichText::line_height(Some(32.0))`.
+- Bottom panel padded: `Panel::bottom("action_bar").frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(12, 10)))`.
+- Log colors (`log_line_color`): Light-mode green now `Color32::from_rgb(16, 135, 65)` (emerald) for ALL Success-level lines and any line containing "accepted" (previously only the content-based "accepted" branch with the darker (21,128,61)); condition: `lower.contains("accepted") || level == LogLevel::Success`. Dark mode palette unchanged.
+- New regression test `bottom_bar_widgets_share_vertical_center`: renders the bottom-bar Grid via `egui::__run_test_ui`, asserts all 4 widget centers share the same y (spread < 1.0 px) and left group x < right group x.
+
+### Verification (28/11/2026, alignment round)
+- cargo check --release: clean (no new warnings).
+- cargo build --release: EXIT 0.
+- cargo test --release: 13 passed, 0 failed (12 prior + new regression test).
+- GUI smoke test: release binary ran 10s with no panic.
+
+## Theme surface color restoration (28/11/2026)
+
+### Problem
+- After the theme refinement round, Dark mode fell back to raw `egui::Visuals::dark()` defaults (panel_fill/window_fill = gray(27) — near pitch-black, extreme_bg_color = gray(10), faint_bg_color ? black): no visible separation between window background, input fields, and log box. Light mode showed mismatched gray tones: panels at (224,227,231) but the console/queue cards at explicit (245,246,248).
+
+### egui 0.37 surface-color mapping (verified in source)
+- `visuals.extreme_bg_color`: TextEdit background (`text_edit_bg_color.unwrap_or(extreme_bg_color)`, style.rs:1263), progress bar track (progress_bar.rs:140), scrollbar background (scroll_area.rs:1648).
+- `visuals.faint_bg_color`: faint backgrounds, e.g. striped grid rows (grid.rs:507) — only when `Grid::striped(true)`; not used by this app's grids.
+- `visuals.panel_fill` / `window_fill`: panel and window backgrounds (style.rs:1636/1642 dark, 1698/1701 light).
+- Console/queue cards are drawn with EXPLICIT `Frame::fill(...)` overrides in main.rs (not visuals fields), so they must be updated separately to stay consistent with the theme surfaces.
+
+### Changes (main.rs)
+- `custom_visuals` (now ~line 399): Dark branch added — `panel_fill` = `window_fill` = (38, 41, 46) (cohesive dark-slate charcoal), `extreme_bg_color` = `faint_bg_color` = (24, 26, 30) (distinctly darker charcoal for text inputs, log console, progress bar track). Light branch unchanged: panel_fill/window_fill = (224, 227, 231), extreme/faint = (238, 240, 243), inactive bg_fill (208, 212, 218), inactive bg_stroke 1px (190, 195, 205).
+- Console card (`draw_console`) and queue card (`draw_queue_panel`) explicit fills aligned to the same surface tones: Dark (18, 20, 24) ? (24, 26, 30); Light (245, 246, 248) ? (238, 240, 243). Strokes unchanged: Dark (45, 48, 55), Light (209, 213, 219).
+
+### Resulting surface hierarchy
+- Dark: main window/panels (38, 41, 46) > inputs/log/console/progress track (24, 26, 30) — one main tone + one distinct surface tone.
+- Light: main window/panels (224, 227, 231) uniform across top controls, central panel, bottom bar > inputs/log console/progress track (238, 240, 243) — one main tone + one distinct surface tone.
+
+### Verification (28/11/2026, theme restoration round)
+- cargo build --release: EXIT 0.
+- cargo test --release: 13 passed, 0 failed.
+- GUI smoke test: release binary ran 10s with no panic.
+- package.ps1: dist/chunk-encoder.zip regenerated.
+
+## Bottom action bar black background fix (28/11/2026)
+
+### Root cause
+- The bottom action bar rendered pitch-black in BOTH Light and Dark modes despite correct `panel_fill`/`window_fill` values. Cause: the panel was built with `egui::Frame::default()`, whose `fill` is `Color32::TRANSPARENT`, so the panel background let the window clear color (black) show through behind the widgets.
+- Fix: base the bottom panel frame on `egui::Frame::side_top_panel(ui.style())`, which sets `fill = visuals.panel_fill` (its default `inner_margin` of (8,2) is overridden).
+
+### Change (main.rs, `Panel::bottom("action_bar")` call site)
+```rust
+Panel::bottom("action_bar")
+    .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(12, 10)))
+    .show(ui, |s| { self.draw_bottom_buttons(s); });
+```
+- Widget layout, button sizes (130x32 / 64x32 / 0x32), alignment, and the `bottom_bar_widgets_share_vertical_center` regression test are unchanged.
+- Result: bottom bar now matches the central panel in both themes (Dark (38,41,46), Light (224,227,231)) instead of exposing the window clear color. No border between panels (frame stroke stays NONE), consistent with the unified surface look.
+
+### Verification (28/11/2026, bottom-bar fill round)
+- cargo build --release: EXIT 0.
+- cargo test --release: 13 passed, 0 failed.
+- GUI smoke test: release binary ran 10s with no panic.
+- package.ps1: dist/chunk-encoder.zip regenerated (~287 MB).
+
+## UI polish round 4: console fill + amber selection + right-aligned labels + theme emoji (28/11/2026)
+User spec: (1) log console fills all remaining height (no gap to action bar); (2) `selection.bg_fill` amber — Light `Color32::from_rgb(217,119,6)`, Dark `Color32::from_rgb(230,126,34)` — with white stroke; (3) right-align "Source video"/"Output file" labels flush against inputs; (4) theme toggle button gets sun/moon symbol. Encoding logic and bottom-bar alignment untouched.
+
+### Headless probe technique (verified)
+- Override test viewport via `RawInput.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h)))`; `InputState::begin_pass` uses `new.screen_rect.unwrap_or(self.viewport_rect)`. Default viewport is 10000x10000 (input_state/mod.rs:347), so un-overridden probes measure at the wrong size.
+- `ui.min_rect()` gets polluted by `CentralPanel::expand_to_include_rect(max_rect)`; use `available_rect_before_wrap()` for remaining-space measurements.
+- egui 0.37 `Align` variants are `Min`/`Center`/`Max` (consts `LEFT`/`RIGHT`/`TOP`/`BOTTOM`); there is NO `MAX` — use `egui::Align::Max`.
+- `Label::ui` allocates exactly `galley.size()` (natural width for single line); `halign` only repositions text inside that rect. So a label in a `right_to_left` row is already flush-left-adjacent to the input (8px item_spacing gap).
+
+### Probe results (880x580 screen rect, full app layout)
+- avail=[[8,8]-[872,547]]; after_console=[[-1,550]-[872,550]] ? console ScrollArea already consumes all remaining height (gap_bottom ? 0). Tweak #1 needs NO code change (existing `.auto_shrink(egui::Vec2b::FALSE)` is correct).
+- Label probe (1200px): SRC label=[[-9,0]-[99,16]], textedit=[[107,0]-[977,20]]; OUT label=[[0,31]-[99,47]], textedit=[[107,31]-[977,51]]. Both labels' right edges at x=99, inputs start at x=107 (flush, 8px gap).
+
+### Changes (main.rs)
+- `custom_visuals`: after dark/light if/else block:
+```rust
+v.selection.bg_fill = if dark { Color32::from_rgb(230, 126, 34) } else { Color32::from_rgb(217, 119, 6) };
+v.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
+```
+- `draw_controls` (source/output rows): replaced `inner.label("Source video")` / `inner.label("Output file")` with `inner.add(egui::Label::new("Source video").halign(egui::Align::Max))` (and same for "Output file") — explicit right alignment; probe confirmed rects unchanged (already flush).
+- Theme toggle button (~line 1370): label changed from `"Dark"`/`"Light"` to `"?? Dark"`/`"? Light"`.
+- Test module: `probe_labels` test added (replaced earlier console-gap probe), runs at 1200x580 via RawInput.screen_rect; part of the standard suite.
+
+### Verification (28/11/2026, polish round 4)
+- cargo build --release: EXIT 0.
+- cargo test --release: 14 passed, 0 failed (includes probe_labels).
+- GUI smoke test: release binary ran 10s with no panic.
+- package.ps1: dist/chunk-encoder.zip regenerated (~288 MB, 287733913 bytes).
+
+## UI polish round 5: progress-bar text color + theme toggle label + console frame + left-margin alignment (28/11/2026)
+User spec (from Light/Dark screenshots): (1) progress-bar overlay text should use the active theme's primary text color; (2) Light/Dark toggle button label alignment — replace emoji with plain centered text or a tiny vector icon; (3) console ScrollArea wrapped in `egui::Frame::group(ui.style()).fill(ui.visuals().extreme_bg_color)`; (4) left-align "Source video"/"Output file" labels flush with the left margin, aligned with Format/Metric/Queue. Encoding logic and bottom-bar alignment untouched.
+
+### Root cause (fix #1 — progress bar text)
+- egui 0.37 `ProgressBar` has `.fill(Color32)` + `.text(impl Into<WidgetText>)` only — no `.text_color()` builder. Overlay text color = `visuals.override_text_color.unwrap_or(visuals.selection.stroke.color)` (egui-0.37.0/src/widgets/progress_bar.rs:197-199). Round-4 set `selection.stroke = WHITE`, so progress-bar text rendered white in both themes ? unreadable on the light track.
+- Fix: pin `override_text_color` to the theme text color. `Visuals::text_color()` = `override_text_color.unwrap_or(widgets.noninteractive.text_color())` (style.rs:1246-1249). Setting `v.override_text_color = Some(v.text_color())` makes the progress bar use the theme text color without altering other text (RichText/text_edit fall back to the same value).
+
+### Changes (main.rs)
+- `custom_visuals`: after `v.selection.stroke = ...`, added `v.override_text_color = Some(v.text_color());`.
+- Theme toggle button (~line 1370): label changed from `"?? Dark"`/`"? Light"` to plain `"Dark"`/`"Light"` (no emoji; user allowed either plain text or a vector icon).
+- `draw_console`: replaced the custom dark/light `Frame::default().fill(...).stroke(...).inner_margin(6.0)` block with `egui::Frame::group(s.style()).fill(s.visuals().extreme_bg_color)`, keeping inner `ScrollArea::vertical().auto_shrink(egui::Vec2b::FALSE).stick_to_bottom(true)`. Frame::group sets inner_margin(6), corner_radius + bg_stroke from noninteractive (frame.rs:178); fill is transparent by default so `.fill()` overrides it. Sizing unchanged (console still fills remaining height).
+- `draw_controls` (source/output rows): switched `right_to_left` ? `left_to_right`; the label now takes a fixed-width left column (`add_sized` 110x28, halign Min) so it is flush with the left margin (aligned with Format/Metric/Queue). A fixed-width Auto-name checkbox column is also reserved on both rows (source row empty) so the two rows' text inputs and Browse buttons stay pixel-aligned. `input_w = avail - 110 (label col) - 110 (cb col) - 90 (browse reserve)`.
+- Test module: `probe_labels` updated to the new left_to_right layout; now asserts both labels' left edge < 20px (flush with margin) and that labels AND text inputs are aligned between the source/output rows.
+
+### egui 0.37 API notes
+- `Frame::group(style)` (containers/frame.rs:178): sets inner_margin(6), corner_radius(noninteractive.corner_radius), stroke(noninteractive.bg_stroke); fill transparent unless overridden.
+- `Visuals.override_text_color` (style.rs:1126) is consumed by progress_bar.rs:198, widget_text.rs:509, text_edit/builder.rs:553 — safe to set globally.
+- Layout packing: `right_to_left` packs items to the right, leaving leftover space on the LEFT (so a leftmost label is pushed off the left margin). Use `left_to_right` + fixed-width columns to pin labels flush-left.
+- `Rect.min`/`max` are Pos2 fields (not methods); use `rect.min.x`.
+
+### Verification (28/11/2026, polish round 5)
+- cargo build --release: EXIT 0.
+- cargo test --release: 14 passed, 0 failed (includes updated probe_labels).
+- GUI smoke test: release binary ran 6s with no panic.
+- package.ps1: dist/chunk-encoder.zip regenerated.
+
+## UI polish round 6: full-width source/output inputs + canvas console frame + transparent 0% progress (28/11/2026)
+User spec (from latest screenshots): (1) Source video / Output file rows — drop the fixed columns and use simple `ui.horizontal` layouts; Row 1 = label "Source video" (fixed width 85.0px) + expanding `TextEdit` (`desired_width(f32::INFINITY)`) + Browse; Row 2 = label "Output file" (fixed width 85.0px) + "Auto-name" checkbox + expanding `TextEdit` (`desired_width(f32::INFINITY)`) + Browse; labels flush-left, aligned with Format/Metric/Queue. (2) Log console — use `egui::Frame::canvas(ui.style())` with `inner_margin(Margin::same(8))`, filling remaining space above the bottom bar. (3) Progress bar at 0% — `fill(Color32::TRANSPARENT)` when progress == 0.0 so no amber sliver shows behind the "0%" text; amber only when > 0.0. Encoding logic and bottom bar untouched.
+
+### Changes (main.rs)
+- `draw_controls` (source/output rows): label column shrunk 110px -> 85px; removed the reserved 110px checkbox column (the empty label on the source row and the checkbox on the output row); both `TextEdit`s changed from fixed `input_w` to `.desired_width(f32::INFINITY)` so each expands to fill the remaining space up to the right-anchored Browse button.
+- `draw_console`: replaced `egui::Frame::group(s.style()).fill(s.visuals().extreme_bg_color)` with `egui::Frame::canvas(s.style()).inner_margin(egui::Margin::same(8))`, keeping the inner `ScrollArea::vertical().auto_shrink(egui::Vec2b::FALSE).stick_to_bottom(true)`.
+- `draw_progress_bar`: `.fill(...)` is now conditional — `Color32::TRANSPARENT` when `frac == 0.0`, otherwise the theme amber (Dark `Color32::from_rgb(230,126,34)`, Light `Color32::from_rgb(217,119,6)`).
+- Test module: `probe_labels` updated to the new layout (85px label + INFINITY textedit); asserts both labels' left edge < 20px (flush), labels aligned between rows, source input directly after the label (< 130px, i.e. no reserved checkbox column), output input after label+checkbox, and that BOTH Browse buttons are anchored to their row's right edge (confirming the infinite textedit fills up to the button rather than overflowing or leaving a gap).
+
+### egui 0.37 API notes
+- `Frame::canvas(style)` (containers/frame.rs:227): sets `inner_margin(2)`, `corner_radius(noninteractive.corner_radius)`, `fill(extreme_bg_color)`, `stroke(window_stroke())`. `inner_margin` is a replace-builder, so chain `.inner_margin(egui::Margin::same(8))` to override the default 2. Unlike `Frame::group` (which keeps fill transparent), `Frame::canvas` fills with extreme_bg_color by default. Sizing vs content unchanged here (ScrollArea auto_shrink(false) still fills remaining height).
+- `TextEdit::singleline(...).desired_width(f32::INFINITY)` is the documented pattern for a full-width editable (text_edit/builder.rs:203); TextEdit clamps its desired width to `available_width` (builder.rs:568-572), so in a `left_to_right` row it expands to fill the space before the following finite Browse button.
+- `Color32::TRANSPARENT` and `egui::Margin::same(u32)` exist in egui 0.37.
+
+### Verification (28/11/2026, polish round 6)
+- cargo build --release: EXIT 0.
+- cargo test --release: 14 passed, 0 failed (includes updated probe_labels).
+- GUI smoke test: release binary ran 6s with no panic.
+- package.ps1: dist/chunk-encoder.zip regenerated (287732651 bytes).
+
+## UI polish round 7: revert source/output rows to fixed-column layout so right-edge buttons stay visible (28/11/2026)
+User spec: the round-6 change to `desired_width(f32::INFINITY)` in the Source video / Output file rows pushed the Browse... buttons (and, in the user's view, the Light/Dark theme toggle) off the right edge of the window. Revert ONLY the top two rows to the previous (round-5) fixed-column layout so both Browse buttons and the theme toggle are visible on the right again. Keep unchanged from round 6: the canvas log-console frame (`Frame::canvas` + inner_margin(8)), the transparent 0% progress-bar fill, the amber accent colors, and the bottom bar. The theme toggle itself lives in the console toolbar's 2-column Grid (right column, right_to_left), which was not changed in either round — reverting the two rows restores the whole right edge to the known-good round-5 appearance.
+
+### Changes (main.rs)
+- `draw_controls` (source/output rows): restored the fixed-width columns. `label_col_w = 110.0`, `cb_col_w = 110.0`, `cb_box_h = 28.0`, `input_w = (avail - label_col_w - cb_col_w - 90.0).max(120.0)` where `avail = s.available_width()`. Row 1 = add_sized label "Source video" (110x28, halign Min) + add_sized empty label (110x28 reserved checkbox column) + TextEdit with `.desired_width(input_w)` + Browse. Row 2 = add_sized label "Output file" (110x28, halign Min) + add_sized "Auto-name" checkbox (110x28) + TextEdit with `.desired_width(input_w)` + Browse. Replaced round-6's `label_col_w = 85.0` / no-checkbox-column / INFINITY textedit.
+- Test module: `probe_labels` reverted to the round-5 layout (110px label column + 110px checkbox column + computed input_w); asserts both labels' left edge < 20px (flush), labels aligned between rows, and inputs aligned between rows (abs diff < 1.0) — confirming the two rows share an identical frame width again.
+
+### egui 0.37 API notes
+- Why INFINITY overflows trailing widgets: in a `left_to_right` row, `TextEdit::singleline().desired_width(f32::INFINITY)` clamps its desired width to `available_width` (text_edit/builder.rs:568-572), which is the full remaining width of the row BEFORE the following Browse button is laid out — so the button gets pushed past the row's right edge instead of leaving space for it. A finite `input_w` (avail minus label, checkbox column, and a 90px browse reserve) guarantees the Browse button fits inside the row.
+- The console toolbar theme toggle is laid out via `egui::Grid::new("console_toolbar").num_columns(2)` with the toggle in the second column under `Layout::right_to_left(Align::TOP)`, so it is right-aligned within that column independently of the source/output rows.
+
+### Verification (28/11/2026, polish round 7)
+- cargo build --release: EXIT 0.
+- cargo test --release: 14 passed, 0 failed (includes reverted probe_labels).
+- GUI smoke test: release binary ran 6s with no panic.
+- package.ps1: dist/chunk-encoder.zip regenerated (287737400 bytes).
+
+## LPT scheduling + dynamic physical-core thread budgeting (29/11/2026)
+
+### Objective
+- Refactor chunk_encode.rs + quality.rs so multi-worker chunk encoding (a) uses LPT (longest-processing-time-first) work distribution instead of naive sequential claiming, and (b) derives a per-worker CPU thread budget from the physical core count instead of letting ffmpeg/SVT-AV1 spawn as many threads as logical CPUs. Keep public API, checkpoint/resume (`chunk_{idx}.mp4`), and all `#[cfg(test)]` tests compiling cleanly with no new warnings.
+
+### Physical-core detection (std-only, chunk_encode.rs:383-430)
+- `static PHYS_CORES: std::sync::OnceLock<usize>` + `pub fn physical_core_count() -> usize` (cached; note the leading `*` on `get_or_init` — it returns `&usize`, so dereference is required or you get E0308 "expected usize, found &usize").
+- Linux: count distinct "physical id" values in `/proc/cpuinfo`. macOS: `sysctl -n hw.physicalcpu`. Windows: `powershell -NoProfile -Command "& (Get-CimInstance Win32_Processor | Select -ExpandProperty NumberOfCores)"` — SUM all numeric lines (multi-socket safe).
+- Fallback: `(available_parallelism().map(|n| n.get()).unwrap_or(1) / 2).max(1)`.
+
+### LPT schedule (run_chunked, chunk_encode.rs:577-584)
+- After the `if n == 0` early return, sort chronological chunk indices by descending duration:
+  ```rust
+  let mut schedule: Vec<usize> = (0..n).collect();
+  schedule.sort_by(|&a, &b| {
+      ranges[b].duration_s.total_cmp(&ranges[a].duration_s).then_with(|| a.cmp(&b))
+  });
+  ```
+- Worker loop changed: each worker atomically claims a `pos` from the shared `claimed` counter, then maps it back with `let idx = schedule[pos];` (chunk_encode.rs:613-623). Long chunks get assigned to workers first; `chunk_{idx}.mp4` / `ref_{idx}.mp4` / `final_paths[idx]` and the final concat keep chronological order.
+
+### Thread budgeting
+- run_chunked (chunk_encode.rs:594-598): `let phys_cores = physical_core_count();` then `let threads_per_worker = (phys_cores / threads).clamp(1, 3);` and `let vmaf_threads = threads_per_worker.clamp(1, 2);` — logged as `[SETUP] phys_cores=.. workers=.. threads_per_worker=.. vmaf_threads=..`.
+- `svtav1_params(preset_args, threads)` helper (chunk_encode.rs:436): clones preset_args, merges `lp=<threads>` into the `-svtav1-params` value — empty value ? `lp={threads}`; already contains `lp=` ? unchanged; else ? `{val}:lp={threads}`.
+- encode_one: new `threads_per_worker: usize` param (chunk_encode.rs:320); adds `-threads {threads_per_worker}` and uses `svtav1_params(preset_args, threads_per_worker)` for libsvtav1.
+- extract_reference: new `threads_per_worker: usize` param (chunk_encode.rs:347); adds `-threads {threads_per_worker}` before `-i`.
+- encode_whole_file (chunk_encode.rs:870-880): computes `let threads = physical_core_count();`, passes `-threads {threads}` and `svtav1_params(preset_args, threads)` for libsvtav1.
+
+### quality.rs VMAF threading
+- `verify_chunk` / `run_vmaf_compare` / `measure_pair_metric` each gained a `vmaf_threads: usize` parameter.
+- `run_vmaf_compare`: `let vmaf_t = vmaf_threads.max(1);` — the libvmaf filter string now ends with `:n_threads={vmaf_t}`, and ffmpeg is invoked with `-threads {vmaf_t}` and `-filter_complex_threads {vmaf_t}`. `measure_pair_metric` uses the same pattern (`vt = vmaf_threads.max(1)`).
+- engine.rs whole-file verify passes `chunk_encode::physical_core_count().clamp(1, 2)` as `vmaf_threads` (engine.rs:136).
+
+### Verification (29/11/2026)
+- cargo build --release: EXIT 0, no new warnings.
+- cargo test --release: 14 passed, 0 failed (~30s).
+- GUI smoke test: release binary launched, alive after 6s, clean kill (ALIVE-OK).
+- package.ps1: dist/chunk-encoder.zip regenerated (287746880 bytes).

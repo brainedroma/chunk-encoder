@@ -1,0 +1,257 @@
+// Core workflow: probe source -> scene pre-analysis -> target-quality closed-loop encode
+// (per-chunk perceptual verification + retry) -> report.
+
+use std::path::PathBuf;
+
+use crate::analyze::Segment;
+use crate::embed;
+use crate::config;
+use crate::report;
+use crate::quality::{MetricBackend, QualityMetrics};
+use crate::ffmpeg;
+use crate::ffmpeg::StreamInfo;
+use crate::chunk_encode;
+use crate::chunk_encode::ChunkAnalysis;
+
+#[derive(Clone)]
+pub struct EngineResult {
+    pub input: String,
+    pub output: String,
+    pub encoder: String,
+    pub source: Option<StreamInfo>,
+    pub distribution: Vec<Segment>,
+    /// Requested target quality (0..100 perceptual scale).
+    pub final_requested_bps: f64,
+    pub final_actual_bps: f64,
+    pub quality: QualityMetrics,
+    pub num_passes: u32,
+    pub passes: Vec<PassRecord>,
+    pub report_path: PathBuf,
+    pub error: Option<String>,
+    /// Per-scene initial CRF used by the accepted run (aligned with `distribution`).
+    pub scene_crf: Vec<u32>,
+}
+
+/// Per-chunk record for the live log / report.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct PassRecord {
+    pub pass: u32,
+    pub crf: u32,
+    pub score_mean: f64,  // 0..100
+    pub score_p5: f64,    // worst-case 5th percentile, 0..100
+    pub accepted: bool,
+}
+
+/// Run the full analysis + encoding workflow. Returns a result (with error field on failure).
+pub fn run_workflow(
+    input: &str,
+    output: &str,
+    encoder_in: &str,
+    target_quality: f64,
+    min_bitrate_fraction: f64,
+    enable_film_grain: bool,
+    ten_bit: bool,
+    backend: MetricBackend,
+    log: &crate::ffmpeg::CmdLog,
+    progress: std::sync::Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>,
+    workers: usize,
+    preset_idx: usize,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    registry: Option<&crate::ffmpeg::ProcessRegistry>,
+) -> EngineResult {
+    // 1. Probe source (for display + fallback duration).
+    let src = ffmpeg::probe_stream_info(input, log);
+    let src_avg_bps = src.as_ref().map(|s| {
+        if s.avg_bitrate_bps > 0.0 {
+            s.avg_bitrate_bps
+        } else if s.duration > 0.0 {
+            (s.size_bytes as f64 * 8.0) / s.duration
+        } else {
+            0.0
+        }
+    }).unwrap_or(0.0);
+
+    // Probe HDR (PQ/HLG) colorimetry so we can force 10-bit and propagate metadata downstream.
+    let hdr = ffmpeg::probe_hdr(input, log);
+
+    // 2. Resolve + validate encoder against this ffmpeg build.
+    let available = config::detect_available(&embed::ffmpeg_path().to_string_lossy(), log);
+    let encoder = if encoder_in.trim().is_empty() {
+        config::default_encoder(&available)
+    } else if available.iter().any(|a| a == encoder_in) {
+        encoder_in.to_string()
+    } else {
+        let fb = config::default_encoder(&available);
+        crate::ffmpeg::log_push(log, format!(
+            "[ENCODER] selected '{}' is not present in this ffmpeg build; falling back to '{}'",
+            encoder_in, fb
+        ));
+        fb
+    };
+
+    let preset_args = crate::config::preset_args(&encoder, preset_idx);
+    crate::ffmpeg::log_push(log, format!("[PHASE] Analyzing video & detecting scenes"));
+    { let mut p = progress.lock().unwrap(); p.current_phase = "Analyzing video & detecting scenes".into(); }
+    // 3. Scene pre-analysis.
+    let analysis = match chunk_encode::analyze(input, log) {
+        Ok(a) => a,
+        Err(e) => {
+            crate::ffmpeg::log_push(log, format!("[ANALYZE] error: {}", e));
+            ChunkAnalysis { n_frames: 0, duration: src.as_ref().and_then(|s| Some(s.duration)).unwrap_or(0.0), scenes: vec![] }
+        },
+    };
+
+    // Derive distribution from scene plan (seconds + size/bitrate already computed in analyze()).
+    let distribution: Vec<Segment> = analysis.scenes.iter().map(|s| Segment {
+        start: s.start_s, end: s.end_s, duration: s.duration_s, size_bytes: s.size_bytes, bitrate_bps: s.bitrate_bps,
+    }).collect();
+
+    let metric_name = backend.to_string();
+    let mut quality = QualityMetrics { metric: metric_name.clone(), mean: 0.0, percentile5: 0.0 };
+    let mut passes: Vec<PassRecord> = Vec::new();
+    let mut scene_crf: Vec<u32> = Vec::new();
+    let mut ok_passes = 0usize;
+
+    if analysis.n_frames == 0 || analysis.scenes.is_empty() {
+        // Degraded mode: whole-file encode at a single CRF, then verify against the full source.
+        {
+            let mut p = progress.lock().unwrap();
+            p.set_total(1);
+            p.start();
+        }
+        let crf = chunk_encode::quality_to_crf(target_quality);
+        scene_crf.push(crf);
+        crate::ffmpeg::log_push(log, "[PHASE] Encoding entire file".to_string());
+        { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding entire file".into(); }
+        let ok = chunk_encode::encode_whole_file(input, output, &encoder, crf, log, cancelled, registry, ten_bit, &hdr, &preset_args);
+        if ok {
+            ok_passes += 1;
+        }
+        if ok {
+            crate::ffmpeg::log_push(log, "[PHASE] Measuring quality (VMAF)".to_string());
+            { let mut p = progress.lock().unwrap(); p.current_phase = "Measuring quality (VMAF)".into(); }
+            let vcwd = std::path::Path::new(output)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            match crate::quality::verify_chunk(output, input, backend, ten_bit, log, cancelled, registry, vcwd.as_path(), chunk_encode::physical_core_count().clamp(1, 2)) {
+                Ok(sc) => { quality.mean = sc.mean; quality.percentile5 = sc.p5; },
+                Err(e) => crate::ffmpeg::log_push(log, format!("[VERIFY] whole-file check failed: {}", e)),
+            }
+        } else {
+            crate::ffmpeg::log_push(log, format!("[VERIFY] whole-file encode failed"));
+        }
+          { let mut p = progress.lock().unwrap(); p.advance(); }
+         passes.push(PassRecord { pass: 1, crf, score_mean: quality.mean, score_p5: quality.percentile5, accepted: ok });
+     } else {
+        // Closed-loop per-chunk encoding with perceptual verification + retry (inside run_chunked).
+         let initial_crf = chunk_encode::quality_to_crf(target_quality);
+         // Per-scene CRFs derived from content complexity (per-scene bitrate + si/ti),
+         // centered on the requested quality — not a flat value for every range.
+         let scene_crfs: Vec<u32> = analysis.crfs_at_base(initial_crf as f64);
+          let ranges: Vec<chunk_encode::ChunkRange> = analysis.scenes.iter()
+              .zip(scene_crfs.iter())
+              .map(|(sc, crf)| chunk_encode::ChunkRange { start_idx: sc.start_idx, end_idx: sc.end_idx, crf: *crf, duration_s: sc.duration_s })
+              .collect();
+         scene_crf = scene_crfs.clone();
+
+         crate::ffmpeg::log_push(log, "[PHASE] Encoding & checking scenes".to_string());
+         { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding & checking scenes".into(); }
+           let res = chunk_encode::run_chunked(
+                 input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, enable_film_grain, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args,
+           );
+        if res.ok {
+            ok_passes += 1;
+        }
+        // Aggregate the per-chunk scores into a single overall metric.
+        let mut sum = 0.0f64;
+        let mut minp5 = f64::MAX;
+        let mut cnt = 0usize;
+        for s in &res.scores {
+            if let Some(sc) = s {
+                sum += sc.mean;
+                if sc.p5 < minp5 { minp5 = sc.p5; }
+                cnt += 1;
+            }
+        }
+        quality.mean = if cnt > 0 { sum / cnt as f64 } else { 0.0 };
+        quality.percentile5 = if cnt > 0 { minp5 } else { 0.0 };
+        for (i, sc) in res.scores.iter().enumerate() {
+            let smean = match sc { Some(s) => s.mean, None => 0.0 };
+            let sp5 = match sc { Some(s) => s.p5, None => 0.0 };
+            let acc = enable_film_grain || (smean >= target_quality && sp5 >= target_quality);
+            passes.push(PassRecord { pass: i as u32 + 1, crf: ranges[i].crf, score_mean: smean, score_p5: sp5, accepted: acc });
+        }
+    }
+
+    crate::ffmpeg::log_push(log, "[PHASE] Measuring final bitrate".to_string());
+    { let mut p = progress.lock().unwrap(); p.current_phase = "Measuring final bitrate".into(); }
+    // Measure final actual bitrate of the real output.
+    let out_info = ffmpeg::probe_stream_info(output, log);
+    let actual_bps = out_info.as_ref().map(|s| {
+        if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps } else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration } else { 0.0 }
+    }).unwrap_or(0.0);
+
+    // Surface hard failures so the GUI reports an error instead of only writing a report file.
+    let output_exists = std::fs::metadata(output).is_ok();
+    let success = ok_passes > 0 && output_exists;
+    if !success {
+        // A mid-run Cancel produces no final output by design: pin the bar at the fraction reached
+        // and report cancellation instead of a hard error or a jump to 100%.
+        let was_cancelled = cancelled.map_or(false, |c| c.load(std::sync::atomic::Ordering::Relaxed));
+        if was_cancelled {
+            let mut p = progress.lock().unwrap();
+            p.cancel();
+            crate::ffmpeg::log_warning(log, format!(
+                "[CANCELLED] Stopped at {}/{} chunks ({:.1}%) — partial chunks kept for resume",
+                p.completed, p.total_chunks,
+                if p.total_chunks > 0 { p.completed as f64 / p.total_chunks as f64 * 100.0 } else { 0.0 }
+            ));
+        } else {
+            crate::ffmpeg::log_error(log, format!(
+                "[ERROR] finished without producing '{}' (encode-successful passes={}, output file exists={})",
+                    output, ok_passes, output_exists
+                ));
+        }
+    }
+    let hard_error: Option<String> = if success {
+        None
+    } else {
+        Some(format!("No pass produced a valid encoded video at '{}'", output))
+    };
+
+    let mut result = EngineResult {
+        input: input.to_string(),
+        output: output.to_string(),
+        encoder: encoder.clone(),
+        source: src,
+        distribution,
+        final_requested_bps: target_quality,
+        final_actual_bps: actual_bps,
+        quality,
+        num_passes: passes.len() as u32,
+        passes: vec![],
+        report_path: PathBuf::new(),
+        error: hard_error,
+        scene_crf,
+    };
+    result.passes = passes;
+
+    // Report path: next to output, same filename minus extension + "_report.txt".
+    let out_p = std::path::PathBuf::from(output);
+    let parent = match out_p.parent() { Some(p) => p.to_path_buf(), None => PathBuf::new() };
+    let filename = out_p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    let report_name = if let Some(ext) = out_p.extension() {
+        let stem = filename.trim_end_matches(&format!(".{}", ext.to_string_lossy()));
+        format!("{}_report.txt", stem)
+    } else {
+        format!("{}_report.txt", filename)
+    };
+    let report_path = parent.join(report_name);
+    result.report_path = report_path.clone();
+    report::generate_report(&result, &report_path).ok();
+
+    result
+}

@@ -1,0 +1,2290 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rfd::FileDialog;
+use eframe::egui::{self, Align, CentralPanel, Color32, Layout, Panel, RichText, Ui, Vec2};
+use crate::ffmpeg::{CmdLog, LogLevel, LiveProgress, StreamInfo};
+use crate::engine::EngineResult;
+
+mod quality;
+mod engine;
+mod analyze;
+mod chunk_encode;
+mod ffmpeg;
+mod config;
+mod report;
+mod embed;
+
+const CONTAINERS: [&str; 4] = ["mp4", "mkv", "webm", "m4v"];
+const METRIC_LABELS: [&str; 3] = ["VMAF", "XPSNR", "SSIM"];
+
+fn tier_label(q: f32) -> &'static str {
+    if q >= 90.0 { "High" } else if q >= 85.0 { "Medium" } else { "Low" }
+}
+
+/// Video extensions accepted into the batch queue.
+const QUEUE_VIDEO_EXTS: [&str; 10] = [
+    "mp4", "mkv", "webm", "m4v", "mov", "avi", "ts", "mts", "wmv", "flv",
+];
+
+/// Is this path a recognized video container?
+fn is_video_path(p: &std::path::Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+        .is_some_and(|e| QUEUE_VIDEO_EXTS.contains(&e))
+}
+
+/// Recursively collect video files under `dir`, skipping already-encoded `*_av1.*` outputs.
+fn collect_videos(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_videos(&path, out);
+        } else if is_video_path(&path) && !is_already_encoded(&path) {
+            out.push(path);
+        }
+    }
+}
+
+/// Is this file an already-encoded AV1 output (`<stem>_av1.<ext>`)?
+fn is_already_encoded(p: &std::path::Path) -> bool {
+    p.file_name()
+        .and_then(|f| f.to_str())
+        .map(|n| n.to_ascii_lowercase().contains("_av1."))
+        .unwrap_or(false)
+}
+
+/// Container index (into `CONTAINERS`) matching a source file's own container. `.mkv` keeps
+/// `.mkv`; `.mp4`/`.mov` and any older/unsupported container (`.avi`, `.m4v`, `.wmv`, `.flv`,
+/// `.ts`, ...) default to `.mp4`.
+fn container_idx_for_ext(ext: &str) -> usize {
+    match ext {
+        "mkv" => 1,
+        _ => 0,
+    }
+}
+
+/// Expand dropped paths into a flat list of video files with their position relative to the
+/// dropped root: directories are scanned recursively and their videos sorted by filename (natural
+/// order), files pass through unchanged with `None`. The relative path is used to preserve the
+/// subfolder structure when writing to the batch output directory.
+fn expand_drop_paths(drops: &[std::path::PathBuf]) -> Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    let mut all: Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> = Vec::new();
+    for p in drops {
+        if p.is_dir() {
+            let mut files = Vec::new();
+            collect_videos(p, &mut files);
+            files.sort_by(|a, b| {
+                let na = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let nb = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                natural_cmp(na, nb)
+            });
+            for f in files {
+                let rel = f.strip_prefix(p).unwrap_or(&f).to_path_buf();
+                all.push((f, Some(rel)));
+            }
+        } else {
+            all.push((p.clone(), None));
+        }
+    }
+    all
+}
+
+/// Split a string into alternating runs of digits and non-digits (for natural sorting).
+fn split_natural(s: &str) -> Vec<(bool, String)> {
+    let mut parts = Vec::new();
+    let mut cur_is_digit = false;
+    let mut cur = String::new();
+    for ch in s.chars() {
+        let d = ch.is_ascii_digit();
+        if cur.is_empty() || d == cur_is_digit {
+            cur.push(ch);
+            cur_is_digit = d;
+        } else {
+            parts.push((cur_is_digit, std::mem::take(&mut cur)));
+            cur.push(ch);
+            cur_is_digit = d;
+        }
+    }
+    if !cur.is_empty() {
+        parts.push((cur_is_digit, cur));
+    }
+    parts
+}
+
+/// Compare two numeric strings as integers (leading zeros stripped).
+fn cmp_digits(a: &str, b: &str) -> std::cmp::Ordering {
+    let a = a.trim_start_matches('0');
+    let b = b.trim_start_matches('0');
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Equal => a.cmp(b),
+        other => other,
+    }
+}
+
+/// Case-insensitive natural (human) string comparison: numeric runs compare as numbers.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let pa = split_natural(a);
+    let pb = split_natural(b);
+    for i in 0..pa.len().min(pb.len()) {
+        let (da, sa) = &pa[i];
+        let (db, sb) = &pb[i];
+        let ord = if *da == *db {
+            if *da {
+                cmp_digits(sa, sb)
+            } else {
+                sa.to_ascii_lowercase().cmp(&sb.to_ascii_lowercase())
+            }
+        } else {
+            // Different token kinds: fall back to raw character order (digits before letters).
+            sa.chars().next().cmp(&sb.chars().next())
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    pa.len().cmp(&pb.len())
+}
+
+/// Status of a single batch-queue item.
+#[derive(Clone, Debug)]
+enum QueueStatus {
+    Pending,
+    Running,
+    /// Short completion summary (sizes + metric).
+    Done(String),
+    /// Error message from the encoding step.
+    Failed(String),
+    Cancelled,
+}
+
+/// A file queued for sequential AV1 encoding with the current settings.
+#[derive(Clone)]
+struct QueueItem {
+    input_path: std::path::PathBuf,
+    output_path: std::path::PathBuf,
+    /// The source file's position relative to the dropped root (for preserving subfolder
+    /// structure when writing to the batch output directory).
+    rel_subpath: Option<std::path::PathBuf>,
+    status: QueueStatus,
+}
+
+/// Persisted UI settings (saved next to the executable as `settings.json`).
+#[derive(Clone, PartialEq, Debug)]
+struct SavedPrefs {
+    format_idx: usize,
+    encoder_idx: usize,
+    preset_idx: usize,
+    workers: usize,
+    metric_idx: usize,
+    target_quality: f32,
+    enable_film_grain: bool,
+    ten_bit: bool,
+    floor_enabled: bool,
+    floor_pct: f32,
+    theme_dark: bool,
+    batch_output_dir: String,
+    keep_av1_suffix: bool,
+    skip_existing: bool,
+}
+
+fn load_settings() -> Option<SavedPrefs> {
+    let path = embed::exe_dir().join("settings.json");
+    let data = std::fs::read_to_string(&path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&data).ok()?;
+    Some(SavedPrefs {
+        format_idx: v.get("format_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(CONTAINERS.len() - 1),
+        encoder_idx: v.get("encoder_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(crate::config::encoders().len() - 1),
+        preset_idx: v.get("preset_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(2),
+        workers: v.get("workers").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(2).clamp(1, 8),
+        metric_idx: v.get("metric_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(METRIC_LABELS.len() - 1),
+        target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(95.0).clamp(70.0, 99.0),
+        enable_film_grain: v.get("enable_film_grain").and_then(|x| x.as_bool()).unwrap_or(false),
+        ten_bit: v.get("ten_bit").and_then(|x| x.as_bool()).unwrap_or(true),
+        floor_enabled: v.get("floor_enabled").and_then(|x| x.as_bool()).unwrap_or(false),
+        floor_pct: v.get("floor_pct").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(60.0).clamp(10.0, 100.0),
+        theme_dark: v.get("theme_dark").and_then(|x| x.as_bool()).unwrap_or(false),
+        batch_output_dir: v.get("batch_output_dir").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+        keep_av1_suffix: v.get("keep_av1_suffix").and_then(|x| x.as_bool()).unwrap_or(true),
+        skip_existing: v.get("skip_existing").and_then(|x| x.as_bool()).unwrap_or(true),
+    })
+}
+
+fn save_settings(p: &SavedPrefs) {
+    let path = embed::exe_dir().join("settings.json");
+    let json = serde_json::json!({
+        "format_idx": p.format_idx,
+        "encoder_idx": p.encoder_idx,
+        "preset_idx": p.preset_idx,
+        "workers": p.workers,
+        "metric_idx": p.metric_idx,
+        "target_quality": p.target_quality,
+        "enable_film_grain": p.enable_film_grain,
+        "ten_bit": p.ten_bit,
+        "floor_enabled": p.floor_enabled,
+        "floor_pct": p.floor_pct,
+        "theme_dark": p.theme_dark,
+        "batch_output_dir": p.batch_output_dir,
+        "keep_av1_suffix": p.keep_av1_suffix,
+        "skip_existing": p.skip_existing,
+    });
+    let _ = std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap_or_default());
+}
+
+/// Compute the output path for a queued item: under the batch output directory (preserving the
+/// source's relative subfolder) when one is set, otherwise next to the source file. The name is
+/// `<stem>_av1.<fmt>` (or `<stem>.<fmt>` when the suffix is disabled); parent directories are
+/// created as needed.
+fn queued_output_path(
+    input: &std::path::Path,
+    rel_subpath: &Option<std::path::PathBuf>,
+    fmt: &str,
+    keep_suffix: bool,
+    batch_dir: &Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    let stem = input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".to_string());
+    let filename = if keep_suffix { format!("{stem}_av1.{fmt}") } else { format!("{stem}.{fmt}") };
+    let dir = match (batch_dir, rel_subpath) {
+        (Some(bd), Some(rel)) => bd.join(rel),
+        (Some(bd), None) => bd.clone(),
+        (None, _) => match input.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        },
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(filename)
+}
+
+/// True when the output file exists and is non-trivial (> 10 KB), i.e. a previous encoding that
+/// can be safely skipped.
+fn output_exists_nontrivial(p: &std::path::Path) -> bool {
+    matches!(std::fs::metadata(p), Ok(m) if m.len() > 10 * 1024)
+}
+
+fn status_to_str(s: &QueueStatus) -> String {
+    match s {
+        QueueStatus::Pending => "pending".to_string(),
+        QueueStatus::Running => "running".to_string(),
+        QueueStatus::Done(m) => format!("done:{m}"),
+        QueueStatus::Failed(m) => format!("failed:{m}"),
+        QueueStatus::Cancelled => "cancelled".to_string(),
+    }
+}
+
+fn status_from_str(s: &str) -> QueueStatus {
+    match s {
+        "pending" | "running" => QueueStatus::Pending,
+        "cancelled" => QueueStatus::Cancelled,
+        s if s.starts_with("done:") => QueueStatus::Done(s[5..].to_string()),
+        s if s.starts_with("failed:") => QueueStatus::Failed(s[7..].to_string()),
+        _ => QueueStatus::Pending,
+    }
+}
+
+/// Serialize the queue state next to the executable as `queue_state.json` so pending items
+/// survive a restart (Running items resume as Pending).
+fn save_queue_state(items: &[QueueItem]) {
+    let json = serde_json::to_string_pretty(
+        &items
+            .iter()
+            .map(|it| {
+                serde_json::json!({
+                    "input_path": it.input_path.to_string_lossy().into_owned(),
+                    "output_path": it.output_path.to_string_lossy().into_owned(),
+                    "rel_subpath": it.rel_subpath.as_ref().map(|p| p.display().to_string()),
+                    "status": status_to_str(&it.status),
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_default();
+    let _ = std::fs::write(embed::exe_dir().join("queue_state.json"), json);
+}
+
+/// Load the persisted queue (if any) and restore it as Pending items.
+fn load_queue_state() -> Vec<QueueItem> {
+    let path = embed::exe_dir().join("queue_state.json");
+    let data = match std::fs::read_to_string(&path) {
+        Ok(d) => d,
+        Err(_) => return Vec::new(),
+    };
+    let v: serde_json::Value = match serde_json::from_str(&data) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let Some(arr) = v.as_array() else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in arr {
+        let input_path = item.get("input_path").and_then(|x| x.as_str()).map(PathBuf::from);
+        let output_path = item.get("output_path").and_then(|x| x.as_str()).map(PathBuf::from);
+        let rel_subpath = item.get("rel_subpath").and_then(|x| x.as_str()).map(PathBuf::from);
+        let status = item
+            .get("status")
+            .and_then(|x| x.as_str())
+            .map(status_from_str)
+            .unwrap_or(QueueStatus::Pending);
+        if let (Some(ip), Some(op)) = (input_path, output_path) {
+            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status });
+        }
+    }
+    out
+}
+
+/// Format a duration in seconds as `MM:SS` (or `HH:MM:SS` when one hour or more).
+fn fmt_duration(secs: f64) -> String {
+    let total = secs.max(0.0) as u32;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Color for a single console log line. In Light mode the colors are content-based and high-contrast
+/// on the light card background; in Dark mode we fall back to the level-based palette.
+fn log_line_color(msg: &str, level: LogLevel, dark: bool) -> Color32 {
+    // Executable command lines (ffmpeg.exe / ffprobe.exe ...) render as neutral slate gray,
+    // so flags like "-loglevel error" inside them aren't mistaken for real errors.
+    let lower = msg.to_lowercase();
+    if lower.contains("ffmpeg.exe") || lower.contains("ffprobe.exe") {
+        return if dark {
+            Color32::from_rgb(185, 195, 210)
+        } else {
+            Color32::from_rgb(55, 65, 81)
+        };
+    }
+    if dark {
+        match level {
+            LogLevel::Info => Color32::from_rgb(160, 175, 190),
+            LogLevel::Warning => Color32::from_rgb(235, 195, 80),
+            LogLevel::Retry => Color32::from_rgb(120, 180, 235),
+            LogLevel::Error => Color32::from_rgb(235, 90, 90),
+            LogLevel::Success => Color32::from_rgb(90, 220, 120),
+        }
+    } else {
+        if lower.contains("[error]") || lower.contains("error:") || lower.contains("failed") || lower.contains("max retries exhausted") {
+            Color32::from_rgb(185, 28, 28)
+        } else if lower.contains("accepted") || level == LogLevel::Success {
+            // Positive status lines (chunk ACCEPTED, "Detected quality metric… Ready", "[DONE] Finished"):
+            // vivid emerald in Light mode.
+            Color32::from_rgb(16, 135, 65)
+        } else if lower.contains("retry") || level == LogLevel::Warning {
+            Color32::from_rgb(180, 83, 9)
+        } else if lower.contains("[phase]") || lower.contains("[setup]") {
+            Color32::from_rgb(29, 78, 216)
+        } else {
+            Color32::from_rgb(31, 41, 55)
+        }
+    }
+}
+
+/// Per-theme visual overrides applied on top of egui's defaults every frame. The Light theme
+/// gets softer, less-glaring surfaces and a subtle border around interactive widgets; the Dark
+/// theme uses a cohesive dark-slate charcoal with distinctly darker input/log surfaces.
+fn custom_visuals(dark: bool) -> egui::Visuals {
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    if dark {
+        v.panel_fill = Color32::from_rgb(38, 41, 46);
+        v.window_fill = Color32::from_rgb(38, 41, 46);
+        v.extreme_bg_color = Color32::from_rgb(24, 26, 30);
+        v.faint_bg_color = Color32::from_rgb(24, 26, 30);
+    } else {
+        v.panel_fill = Color32::from_rgb(224, 227, 231);
+        v.window_fill = Color32::from_rgb(224, 227, 231);
+        v.extreme_bg_color = Color32::from_rgb(238, 240, 243);
+        v.faint_bg_color = Color32::from_rgb(238, 240, 243);
+        v.widgets.inactive.bg_fill = Color32::from_rgb(208, 212, 218);
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from_rgb(190, 195, 205));
+    }
+    // Selected text / active checkboxes: amber fill matching the Start Encode button, white text.
+    v.selection.bg_fill = if dark {
+        Color32::from_rgb(230, 126, 34)
+    } else {
+        Color32::from_rgb(217, 119, 6)
+    };
+    v.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
+    // Progress-bar overlay text: egui derives it from override_text_color, falling back to
+    // selection.stroke (white) when unset — which reads poorly on the light track. Pin it to
+    // the active theme's primary text color instead.
+    v.override_text_color = Some(v.text_color());
+    v
+}
+
+pub struct Av1App {
+    source_path: String,
+    output_path: String,
+    encoder_idx: usize,
+    format_idx: usize,
+    metric_idx: usize,
+    target_quality: f32,
+    enable_film_grain: bool,
+    ten_bit: bool,
+    floor_enabled: bool,
+    floor_pct: f32,
+    theme_dark: bool,
+    preset_idx: usize,
+    workers: usize,
+    output_is_auto: bool,
+    cancel_registry: Option<crate::ffmpeg::ProcessRegistry>,
+    shared_log: CmdLog,
+    result_store: Arc<Mutex<Option<EngineResult>>>,
+    cached_result: Option<EngineResult>,
+    progress: Arc<Mutex<LiveProgress>>,
+    busy: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    startup_repainted: bool,
+    source_info: Option<StreamInfo>,
+    probed_source_path: String,
+    encode_started_at: Option<std::time::Instant>,
+    final_elapsed: Option<std::time::Duration>,
+    // Pending file-dialog results, resolved on a background thread and polled each frame.
+    source_dialog: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    output_dialog: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    // Last persisted UI settings (kept in sync via save_settings whenever controls change).
+    saved_prefs: SavedPrefs,
+    // Savings summary for the most recent completed run (shown on the progress bar).
+    final_summary: Option<String>,
+    // Batch queue: files to encode sequentially with the current settings.
+    queue: Arc<Mutex<Vec<QueueItem>>>,
+    // Pending multi-file dialog result, resolved on a background thread and polled each frame.
+    queue_dialog: Option<std::sync::mpsc::Receiver<Option<Vec<PathBuf>>>>,
+    // Batch output directory (when set, queued outputs are written under it preserving their
+    // relative subfolder structure).
+    batch_output_dir: Option<PathBuf>,
+    // Keep the "_av1" suffix in auto-generated output names.
+    keep_av1_suffix: bool,
+    // Skip queue items whose output file already exists (> 10 KB).
+    skip_existing: bool,
+    // Pending batch-directory dialog result, resolved on a background thread and polled each frame.
+    batch_dir_dialog: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+}
+
+impl Av1App {
+    pub fn new(_ctx: &eframe::CreationContext<'_>) -> Self {
+        let log: CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
+        let backend = quality::detect_metric_backend(&log);
+        let metric_idx = match backend {
+            quality::MetricBackend::VmaF => 0,
+            quality::MetricBackend::Xpsnr => 1,
+            quality::MetricBackend::Ssim => 2,
+        };
+        // Restore persisted UI settings from settings.json next to the executable (if present).
+        let saved = load_settings();
+        let (encoder_idx, format_idx, target_quality, enable_film_grain, ten_bit, floor_enabled, floor_pct,
+            theme_dark, preset_idx, workers, batch_output_dir, keep_av1_suffix, skip_existing, saved_prefs) =
+            match saved {
+                Some(p) => {
+                    let batch_output_dir = if p.batch_output_dir.is_empty() { None } else { Some(PathBuf::from(p.batch_output_dir.clone())) };
+                    (p.encoder_idx, p.format_idx, p.target_quality, p.enable_film_grain, p.ten_bit, p.floor_enabled,
+                        p.floor_pct, p.theme_dark, p.preset_idx, p.workers,
+                        batch_output_dir, p.keep_av1_suffix, p.skip_existing, p,
+                    )
+                }
+                None => (
+                    0, 0, 95.0, false, true, false, 60.0, false, 1, 2, None, true, true,
+                    SavedPrefs {
+                        format_idx: 0,
+                        encoder_idx: 0,
+                        preset_idx: 1,
+                        workers: 2,
+                        metric_idx,
+                        target_quality: 95.0,
+                        enable_film_grain: false,
+                        ten_bit: true,
+                        floor_enabled: false,
+                        floor_pct: 60.0,
+                        theme_dark: false,
+                        batch_output_dir: String::new(),
+                        keep_av1_suffix: true,
+                        skip_existing: true,
+                    },
+                ),
+            };
+        crate::ffmpeg::log_success(&log, format!(
+            "Detected quality metric: {} ({}) — Ready",
+            METRIC_LABELS[metric_idx],
+            backend,
+        ));
+        // Verify ffmpeg/ffprobe resolve (bin/ folder next to the executable or the system PATH)
+        // and report a startup error when missing instead of failing later mid-run.
+        let ff = embed::ffmpeg_path();
+        let fp = embed::ffprobe_path();
+        if !ff.exists() {
+            crate::ffmpeg::log_error(&log, format!("[ERROR] ffmpeg.exe not found (looked in {} and PATH)", embed::bin_dir().display()));
+        }
+        if !fp.exists() {
+            crate::ffmpeg::log_error(&log, format!("[ERROR] ffprobe.exe not found (looked in {} and PATH)", embed::bin_dir().display()));
+        }
+        Av1App {
+            source_path: "input.mp4".to_string(),
+            output_path: String::new(),
+            encoder_idx,
+            format_idx,
+            metric_idx,
+            target_quality,
+            enable_film_grain,
+            ten_bit,
+            floor_enabled,
+            floor_pct,
+            theme_dark,
+            preset_idx,
+            workers,
+            output_is_auto: true,
+            cancel_registry: None,
+            shared_log: log,
+            result_store: Arc::new(Mutex::new(None)),
+            cached_result: None,
+            progress: Arc::new(Mutex::new(LiveProgress::new(0))),
+            busy: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            startup_repainted: false,
+            source_info: None,
+            probed_source_path: String::new(),
+            encode_started_at: None,
+            final_elapsed: None,
+            source_dialog: None,
+            output_dialog: None,
+            batch_output_dir,
+            keep_av1_suffix,
+            skip_existing,
+            batch_dir_dialog: None,
+            saved_prefs,
+            final_summary: None,
+            queue: Arc::new(Mutex::new(load_queue_state())),
+            queue_dialog: None,
+        }
+    }
+
+    fn resolved_output(src: &str, fmt: &str, typed_out: &str) -> String {
+        if !typed_out.trim().is_empty() { return typed_out.trim().into(); }
+        let p = PathBuf::from(src);
+        let dir = match p.parent() { Some(d) => d.to_path_buf(), None => PathBuf::from(".") };
+        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".to_string());
+        dir.join(format!("{}_av1.{}", stem, fmt)).display().to_string()
+    }
+
+    pub fn start_encoding(&mut self) -> bool {
+        if self.busy.load(Ordering::Relaxed) || self.source_path.trim().is_empty() { return false; }
+        self.encode_started_at = Some(std::time::Instant::now());
+        self.final_elapsed = None;
+        self.final_summary = None;
+        crate::ffmpeg::clear_log(&self.shared_log);
+        {
+            let mut p = self.progress.lock().unwrap();
+            p.set_total(0); p.completed = 0; p.total_retries = 0; p.started_at = None; p.last_score = None; p.current_phase = String::new(); p.current_file = 0; p.total_files = 0;
+        }
+        self.result_store.lock().unwrap().take();
+        self.cached_result = None;
+        let enc_list = crate::config::encoders();
+        let input = self.source_path.clone();
+        let output = Self::resolved_output(self.source_path.as_str(), CONTAINERS[self.format_idx], &self.output_path);
+        let encoder_name = String::from(enc_list[self.encoder_idx].name);
+        let tq = f64::from(self.target_quality);
+        let grain = self.enable_film_grain;
+        let ten_bit = self.ten_bit;
+        let frac = if self.floor_enabled { f64::from(self.floor_pct) / 100.0 } else { 0.0 };
+        let backend = match self.metric_idx {
+            0 => quality::MetricBackend::VmaF,
+            1 => quality::MetricBackend::Xpsnr,
+            2 => quality::MetricBackend::Ssim,
+            _ => quality::MetricBackend::Ssim,
+        };
+        let log = Arc::clone(&self.shared_log);
+        let progress = Arc::clone(&self.progress);
+        let store = Arc::clone(&self.result_store);
+        let busy = Arc::clone(&self.busy);
+        let cancelled = Arc::clone(&self.cancelled);
+        // Fresh process registry for this encode run so Cancel can kill every child ffmpeg.
+        let reg: crate::ffmpeg::ProcessRegistry = Arc::new(Mutex::new(Vec::new()));
+        self.cancel_registry = Some(reg.clone());
+        let workers = self.workers;
+        let preset_idx = self.preset_idx;
+        self.cancelled.store(false, Ordering::Relaxed);
+        self.busy.store(true, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let _ = embed::ffmpeg_path();
+            let _ = embed::ffprobe_path();
+            let progress_for_finish = Arc::clone(&progress);
+            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg));
+            {
+                let mut p = progress_for_finish.lock().unwrap();
+                if cancelled.load(Ordering::Relaxed) { p.cancel(); } else { p.finish(); }
+            }
+            if !cancelled.load(Ordering::Relaxed) { *store.lock().unwrap() = Some(res); }
+            busy.store(false, Ordering::Relaxed);
+        });
+        true
+    }
+
+    pub fn reset_encoding(&mut self) {
+        crate::ffmpeg::clear_log(&self.shared_log);
+        {
+            let mut p = self.progress.lock().unwrap();
+            p.set_total(0); p.completed = 0; p.total_retries = 0; p.started_at = None; p.last_score = None; p.current_phase = String::new(); p.current_file = 0; p.total_files = 0;
+        }
+        self.result_store.lock().unwrap().take();
+        self.cached_result = None;
+        self.busy.store(false, Ordering::Relaxed);
+        self.cancelled.store(false, Ordering::Relaxed);
+        self.encode_started_at = None;
+        self.final_elapsed = None;
+        self.final_summary = None;
+    }
+
+    /// Append files to the batch queue: keeps video containers, dedupes by input path, and
+    /// auto-generates the output path as `<stem>_av1.<fmt>` using the current container, under
+    /// the batch output directory (preserving subfolders) when one is set.
+    fn append_to_queue(&mut self, items: &[(PathBuf, Option<PathBuf>)]) {
+        for (p, rel_subpath) in items {
+            if !is_video_path(p) { continue; }
+            let p = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if self.queue.lock().unwrap().iter().any(|it| it.input_path == p) { continue; }
+            // With Auto-name on, keep each source's own container (mkv -> mkv, mp4/mov -> mp4,
+            // anything else -> mp4); otherwise follow the Format selection.
+            let fmt = if self.output_is_auto {
+                CONTAINERS[container_idx_for_ext(p.extension().and_then(|e| e.to_str()).unwrap_or(""))]
+            } else {
+                CONTAINERS[self.format_idx]
+            };
+            let out = queued_output_path(&p, rel_subpath, fmt, self.keep_av1_suffix, &self.batch_output_dir);
+            self.queue.lock().unwrap().push(QueueItem {
+                input_path: p,
+                output_path: out,
+                rel_subpath: rel_subpath.clone(),
+                status: QueueStatus::Pending,
+            });
+        }
+        self.persist_queue();
+    }
+
+    /// Persist the current queue state next to the executable (queue_state.json) for recovery.
+    fn persist_queue(&self) {
+        let items = self.queue.lock().unwrap().clone();
+        save_queue_state(&items);
+    }
+
+    /// Open the multi-file picker on a background thread; the selection arrives via mpsc and is
+    /// handled in ui() the same way as source/output dialogs.
+    fn choose_files(&mut self, ctx: &egui::Context) {
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<PathBuf>>>();
+        self.queue_dialog = Some(rx);
+        std::thread::spawn(move || {
+            let p = FileDialog::new()
+                .set_title("Add videos to queue")
+                .add_filter("Video files", &QUEUE_VIDEO_EXTS)
+                .set_directory(&dir)
+                .pick_files();
+            let _ = tx.send(p);
+        });
+        ctx.request_repaint();
+    }
+
+    /// Remove finished items only (terminal_only=true) or every item (terminal_only=false).
+    fn clear_queue(&mut self, terminal_only: bool) {
+        let mut q = self.queue.lock().unwrap();
+        if terminal_only {
+            q.retain(|it| !matches!(it.status, QueueStatus::Done(_) | QueueStatus::Failed(_)));
+        } else {
+            q.clear();
+        }
+        save_queue_state(&q);
+    }
+
+    /// Re-derive output paths for the newly selected container: the single file's auto-named
+    /// output plus every Pending queue item. Used when Auto-name is active and the Format changed,
+    /// or when the batch output directory / suffix setting changes.
+    fn sync_outputs_to_format(&mut self) {
+        let fmt = CONTAINERS[self.format_idx];
+        if !self.source_path.trim().is_empty() {
+            self.output_path = Self::resolved_output(self.source_path.as_str(), fmt, "");
+        }
+        let mut q = self.queue.lock().unwrap();
+        for it in q.iter_mut() {
+            if matches!(it.status, QueueStatus::Pending) {
+                it.output_path = queued_output_path(&it.input_path, &it.rel_subpath, fmt, self.keep_av1_suffix, &self.batch_output_dir);
+            }
+        }
+        save_queue_state(&q);
+    }
+
+    /// Start sequential encoding of every pending queue item with the current settings.
+    pub fn start_queue(&mut self) -> bool {
+        if self.busy.load(Ordering::Relaxed) { return false; }
+        let pending = self.queue.lock().unwrap()
+            .iter()
+            .filter(|it| matches!(it.status, QueueStatus::Pending))
+            .count();
+        if pending == 0 { return false; }
+        self.encode_started_at = Some(std::time::Instant::now());
+        self.final_elapsed = None;
+        self.final_summary = None;
+        crate::ffmpeg::clear_log(&self.shared_log);
+        {
+            let mut p = self.progress.lock().unwrap();
+            p.set_total(pending);
+            p.completed = 0;
+            p.total_retries = 0;
+            p.started_at = None;
+            p.last_score = None;
+            p.current_phase = format!("Queue ({} items)", pending);
+            p.total_files = pending;
+            p.current_file = 0;
+        }
+        self.result_store.lock().unwrap().take();
+        self.cached_result = None;
+        let encoder_name = String::from(crate::config::encoders()[self.encoder_idx].name);
+        let tq = f64::from(self.target_quality);
+        let grain = self.enable_film_grain;
+        let ten_bit = self.ten_bit;
+        let frac = if self.floor_enabled { f64::from(self.floor_pct) / 100.0 } else { 0.0 };
+        let backend = match self.metric_idx {
+            0 => quality::MetricBackend::VmaF,
+            1 => quality::MetricBackend::Xpsnr,
+            2 => quality::MetricBackend::Ssim,
+            _ => quality::MetricBackend::Ssim,
+        };
+        let log = Arc::clone(&self.shared_log);
+        let progress = Arc::clone(&self.progress);
+        let store = Arc::clone(&self.result_store);
+        let busy = Arc::clone(&self.busy);
+        let cancelled = Arc::clone(&self.cancelled);
+        // Fresh process registry for this queue run so Cancel can kill every child ffmpeg.
+        let reg: crate::ffmpeg::ProcessRegistry = Arc::new(Mutex::new(Vec::new()));
+        self.cancel_registry = Some(reg.clone());
+        let queue = Arc::clone(&self.queue);
+        let workers = self.workers;
+        let preset_idx = self.preset_idx;
+        let metric_label = METRIC_LABELS[self.metric_idx].to_string();
+        let total_files = pending;
+        let skip_existing = self.skip_existing;
+        self.cancelled.store(false, Ordering::Relaxed);
+        self.busy.store(true, Ordering::Relaxed);
+        std::thread::spawn(move || {
+                run_queue_worker(
+                    queue, log, progress, store, busy, cancelled, reg,
+                    encoder_name, tq, frac, grain, ten_bit, backend, metric_label, workers, preset_idx,
+                    total_files, skip_existing,
+                );
+        });
+        true
+    }
+}
+
+    impl eframe::App for Av1App {
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+            let ctx = &ui.ctx();
+            ctx.set_theme(if self.theme_dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
+            // Apply the per-theme visual overrides on top of egui's defaults (must follow set_theme).
+            ctx.set_visuals(custom_visuals(self.theme_dark));
+            // Persist UI settings whenever any control changed (covers every widget that mutates them).
+            let prefs = SavedPrefs {
+                format_idx: self.format_idx,
+                encoder_idx: self.encoder_idx,
+                preset_idx: self.preset_idx,
+                workers: self.workers,
+                metric_idx: self.metric_idx,
+                target_quality: self.target_quality,
+                enable_film_grain: self.enable_film_grain,
+                ten_bit: self.ten_bit,
+                floor_enabled: self.floor_enabled,
+                floor_pct: self.floor_pct,
+                theme_dark: self.theme_dark,
+                batch_output_dir: self.batch_output_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                keep_av1_suffix: self.keep_av1_suffix,
+                skip_existing: self.skip_existing,
+            };
+            if self.saved_prefs != prefs {
+                self.saved_prefs = prefs;
+                save_settings(&self.saved_prefs);
+            }
+            // Poll file-dialog results that resolved on a background thread. While a dialog is
+            // still open the receiver holds no message yet, so we keep it alive and repaint until
+            // it resolves; once a result arrives (Some or None) we drop the receiver to stop.
+            if let Some(rx) = self.source_dialog.take() {
+                match rx.try_recv() {
+                    Ok(Some(p)) => {
+                        self.set_source_from_path(&p.display().to_string());
+                        ctx.request_repaint();
+                    }
+                    Ok(None) => {
+                        ctx.request_repaint();
+                    }
+                    Err(_) => {
+                        self.source_dialog = Some(rx);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            if let Some(rx) = self.output_dialog.take() {
+                match rx.try_recv() {
+                    Ok(Some(p)) => {
+                        self.output_path = p.display().to_string();
+                        ctx.request_repaint();
+                    }
+                    Ok(None) => {
+                        ctx.request_repaint();
+                    }
+                    Err(_) => {
+                        self.output_dialog = Some(rx);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            if let Some(rx) = self.queue_dialog.take() {
+                match rx.try_recv() {
+                    Ok(Some(paths)) => {
+                        self.append_to_queue(&paths.iter().map(|p| (p.clone(), None)).collect::<Vec<_>>());
+                        ctx.request_repaint();
+                    }
+                    Ok(None) => {
+                        ctx.request_repaint();
+                    }
+                    Err(_) => {
+                        self.queue_dialog = Some(rx);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            if let Some(rx) = self.batch_dir_dialog.take() {
+                match rx.try_recv() {
+                    Ok(Some(p)) => {
+                        self.batch_output_dir = Some(p);
+                        self.sync_outputs_to_format();
+                        ctx.request_repaint();
+                    }
+                    Ok(None) => {
+                        ctx.request_repaint();
+                    }
+                    Err(_) => {
+                        self.batch_dir_dialog = Some(rx);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            // Handle drag-and-drop of video files onto the window: a single drop into an empty
+            // queue acts as the primary source; otherwise everything lands in the batch queue.
+            {
+                let mut drops = Vec::new();
+                ui.ctx().input(|i| {
+                    for f in &i.raw.dropped_files {
+                        let p = f.path();
+                        drops.push(p.to_path_buf());
+                    }
+                });
+                if drops.len() == 1
+                    && drops[0].is_file()
+                    && self.queue.lock().unwrap().is_empty()
+                {
+                    self.set_source_from_path(&drops[0].display().to_string());
+                } else if !drops.is_empty() {
+                    self.append_to_queue(&expand_drop_paths(&drops));
+                }
+                if !drops.is_empty() { ctx.request_repaint(); }
+            }
+            // Probe the source once when its path changes (for the compact source-info label).
+            if self.source_path != self.probed_source_path {
+                self.probed_source_path = self.source_path.clone();
+                self.source_info = if !self.source_path.trim().is_empty() && std::fs::metadata(&self.source_path).is_ok() {
+                    crate::ffmpeg::probe_stream_info(&self.source_path, &self.shared_log)
+                } else {
+                    None
+                };
+            }
+            if self.busy.load(Ordering::Relaxed) { ctx.request_repaint_after_secs(0.25); }
+            // Force one immediate repaint right after launch so the startup probe log is visible.
+            if !self.startup_repainted && !self.busy.load(Ordering::Relaxed) {
+                self.startup_repainted = true;
+        ctx.request_repaint();
+    }
+
+            if !self.busy.load(Ordering::Relaxed) {
+                let r = self.result_store.lock().unwrap().take();
+                if let Some(res) = r {
+                    // Worker has finished (it sets busy=false before pushing the result): record
+                    // total encode time measured from the Start click, so we can show it on completion.
+                    if let Some(start) = self.encode_started_at.take() {
+                        self.final_elapsed = Some(start.elapsed());
+                        crate::ffmpeg::log_success(&self.shared_log, "[DONE] Finished".to_string());
+                    }
+                    // Savings summary for the last completed run: compare source and output sizes.
+                    if let (Ok(src), Ok(out)) = (std::fs::metadata(&res.input), std::fs::metadata(&res.output)) {
+                        let src_mb = src.len() as f64 / (1024.0 * 1024.0);
+                        let out_mb = out.len() as f64 / (1024.0 * 1024.0);
+                        let pct = if src_mb > 0.0 { out_mb / src_mb * 100.0 } else { 0.0 };
+                        let secs = self.final_elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                        let summary = format!(
+                            "[DONE] {:.2} MB -> {:.2} MB ({:.1}% of source) | {} mean={:.2} | Total: {}",
+                            src_mb, out_mb, pct, METRIC_LABELS[self.metric_idx], res.quality.mean, fmt_duration(secs),
+                        );
+                        self.final_summary = Some(summary.clone());
+                        crate::ffmpeg::log_success(&self.shared_log, summary);
+                    }
+                    self.cached_result = Some(res);
+                }
+            }
+            // Bottom action bar (Start / Cancel / Reset) as a dedicated panel before the central content.
+            // Base the frame on side_top_panel so the fill tracks the active theme's panel_fill
+            // (Frame::default() would leave it transparent, exposing the window clear color).
+            Panel::bottom("action_bar")
+                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(12, 10)))
+                .show(ui, |s| {
+                    self.draw_bottom_buttons(s);
+                });
+            CentralPanel::default().show(ui, |s| {
+                self.draw_controls(s);
+                s.separator();
+                self.draw_queue_panel(s);
+                s.separator();
+                self.draw_progress_bar(s);
+                s.separator();
+                self.draw_console(s);
+            });
+        }
+    }
+
+impl Av1App {
+    /// Shared path for file-dialog picks AND drop events: sets source, auto-selects container,
+    /// and (when enabled) pre-fills the output as `<stem>_av1.<fmt>` in the current folder.
+    fn set_source_from_path(&mut self, p: &str) {
+        self.source_path = p.to_string();
+        let ext = if self.source_path.contains('.') { self.source_path.rsplitn(2, '.').nth(0).unwrap_or_default().to_lowercase() } else { String::new() };
+        self.format_idx = container_idx_for_ext(ext.as_str());
+        if self.output_is_auto {
+            self.output_path = Self::resolved_output(self.source_path.as_str(), CONTAINERS[self.format_idx], "");
+        }
+    }
+
+    fn draw_controls(&mut self, s: &mut Ui) {
+        let encs = crate::config::encoders();
+        // Source / Output rows. Each row reserves fixed-width columns for the label and the
+        // (output-only) checkbox via add_sized so both rows share an identical frame width; the
+        // text input is given the remaining space minus a reserve for the Browse button, which
+        // keeps every right-side button visible. Labels stay flush-left, aligned with Format/Metric/Queue.
+        let avail = s.available_width();
+        let label_col_w = 110.0;
+        let cb_col_w = 110.0;
+        let cb_box_h = 28.0;
+        let input_w = (avail - label_col_w - cb_col_w - 90.0).max(120.0);
+        s.horizontal(|h| {
+            h.with_layout(egui::Layout::left_to_right(Align::TOP), |inner| {
+                inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Source video").halign(egui::Align::Min));
+                inner.add_sized(egui::Vec2::new(cb_col_w, cb_box_h), egui::Label::new(""));
+                inner.add(egui::TextEdit::singleline(&mut self.source_path)
+                    .desired_width(input_w));
+                if inner.button("Browse...").clicked() { self.choose_source(inner.ctx()); }
+            });
+        });
+        s.horizontal(|h| {
+            h.with_layout(egui::Layout::left_to_right(Align::TOP), |inner| {
+                inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Output file").halign(egui::Align::Min));
+                if inner.add_sized(egui::Vec2::new(cb_col_w, cb_box_h), egui::Checkbox::new(&mut self.output_is_auto, "Auto-name")).clicked() {
+                    if self.output_is_auto {
+                        // Match the container to the source file, then regenerate every auto-named output.
+                        if let Some(ext) = std::path::Path::new(self.source_path.as_str()).extension().and_then(|e| e.to_str()) {
+                            self.format_idx = container_idx_for_ext(ext);
+                        }
+                        self.sync_outputs_to_format();
+                    }
+                    inner.ctx().request_repaint();
+                }
+                inner.add(egui::TextEdit::singleline(&mut self.output_path)
+                    .desired_width(input_w));
+                if inner.button("Browse...").clicked() { self.choose_output(inner.ctx()); }
+            });
+        });
+        // Row 1: codec & performance.
+        s.horizontal_wrapped(|h| {
+            h.label("Format");
+            let old_fmt = self.format_idx;
+            egui::ComboBox::from_id_salt("Format").show_index(h, &mut self.format_idx, CONTAINERS.len(), |i| RichText::new(CONTAINERS[i]));
+            if self.format_idx != old_fmt && self.output_is_auto {
+                self.sync_outputs_to_format();
+            }
+            h.label("Encoder");
+            egui::ComboBox::from_id_salt("Encoder").show_index(h, &mut self.encoder_idx, encs.len(), |i| RichText::new(encs[i].label));
+            let preset_labels = ["Slow", "Balanced", "Fast"];
+            h.label("Preset");
+            egui::ComboBox::from_id_salt("Preset").show_index(h, &mut self.preset_idx, preset_labels.len(), |i| RichText::new(preset_labels[i]));
+            h.label("Workers");
+            h.add(egui::DragValue::new(&mut self.workers).range(1..=8));
+            h.checkbox(&mut self.enable_film_grain, "Film grain");
+            h.checkbox(&mut self.ten_bit, "10-bit");
+        });
+        // Row 2: quality target. Each slider renders its own (editable) value, so no separate
+        // numeric box is needed — this keeps Metric / Target / Floor / toggle on one row.
+        s.horizontal_wrapped(|h| {
+            h.label("Metric");
+            egui::ComboBox::from_id_salt("Metric").show_index(h, &mut self.metric_idx, METRIC_LABELS.len(), |i| RichText::new(METRIC_LABELS[i]));
+            h.label(format!("Target {}", tier_label(self.target_quality)));
+            h.add(egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1));
+            h.label("Floor (%)");
+            h.add(egui::Slider::new(&mut self.floor_pct, 10.0..=100.0).fixed_decimals(1));
+            if h.button(if self.floor_enabled {"Floor ON"} else {"Floor OFF"}).clicked() {
+                self.floor_enabled = !self.floor_enabled;
+                h.ctx().request_repaint();
+            }
+        });
+    }
+
+    /// Compact batch-queue panel: header with counts + clear actions, and a scrollable list of
+    /// items with their status. Always visible so "Add Files..." picks are discoverable; the item
+    /// list only takes vertical space while items exist.
+    fn draw_queue_panel(&mut self, s: &mut Ui) {
+        let queue = self.queue.lock().unwrap();
+        let count = queue.len();
+        let completed = queue
+            .iter()
+            .filter(|it| matches!(it.status, QueueStatus::Done(_) | QueueStatus::Failed(_)))
+            .count();
+        drop(queue);
+        // Match the console card's styling so the queue reads as part of the same surface.
+        let frame = if self.theme_dark {
+            egui::Frame::default()
+                .fill(Color32::from_rgb(24, 26, 30))
+                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(45, 48, 55)))
+                .inner_margin(6.0)
+        } else {
+            egui::Frame::default()
+                .fill(Color32::from_rgb(238, 240, 243))
+                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(209, 213, 219)))
+                .inner_margin(6.0)
+        };
+        frame.show(s, |c| {
+            c.horizontal_wrapped(|h| {
+                h.label(RichText::new(format!("Queue ({} done / {} total)", completed, count)).strong());
+                h.add_space(8.0);
+                h.separator();
+                // Batch output directory (optional): set the destination for queued outputs;
+                // relative subfolder structure of source files is preserved.
+                if h.button("Output Dir...").clicked() {
+                    self.choose_batch_dir(h.ctx());
+                }
+                if h.button("Add Files…").clicked() {
+                    self.choose_files(h.ctx());
+                }
+                if self.batch_output_dir.is_some() {
+                    if h.button("✕").clicked() {
+                        self.batch_output_dir = None;
+                        self.sync_outputs_to_format();
+                        h.ctx().request_repaint();
+                    }
+                    if let Some(dir) = &self.batch_output_dir {
+                        if h.add_enabled(std::fs::metadata(dir).is_ok(), egui::Button::new("Open Dest")).clicked() {
+                            open_folder(dir.display().to_string().as_str());
+                        }
+                        h.add_space(4.0);
+                        h.label(RichText::new(dir.display().to_string()).color(Color32::from_rgb(150, 150, 150)));
+                    }
+                }
+                if h.checkbox(&mut self.keep_av1_suffix, "Keep _av1 suffix").clicked() {
+                    self.sync_outputs_to_format();
+                    h.ctx().request_repaint();
+                }
+                if completed > 0 {
+                    if h.button("Clear Completed").clicked() {
+                        self.clear_queue(true);
+                        h.ctx().request_repaint();
+                    }
+                }
+                if count > 0 {
+                    if h.button("Clear All").clicked() {
+                        self.clear_queue(false);
+                        h.ctx().request_repaint();
+                    }
+                }
+            });
+            if count > 0 {
+                let items = self.queue.lock().unwrap().clone();
+                egui::ScrollArea::vertical()
+                    .id_salt("queue_scroll")
+                    .max_height(155.0)
+                    .auto_shrink([false, true])
+                    .show(c, |inner| {
+                        for it in items.iter() {
+                            let (badge, color) = match &it.status {
+                                QueueStatus::Pending => ("Pending", Color32::from_rgb(235, 195, 80)),
+                                QueueStatus::Running => ("Running", Color32::from_rgb(120, 180, 235)),
+                                QueueStatus::Done(_) => ("Done", Color32::from_rgb(90, 220, 120)),
+                                QueueStatus::Failed(_) => ("Failed", Color32::from_rgb(235, 90, 90)),
+                                QueueStatus::Cancelled => ("Cancelled", Color32::from_rgb(150, 150, 150)),
+                            };
+                            inner.horizontal(|h| {
+                                if h.add_enabled(
+                                    matches!(it.status, QueueStatus::Pending),
+                                    egui::Button::new("×").min_size(Vec2::new(22.0, 22.0)),
+                                )
+                                .clicked()
+                                {
+                                    let path = it.input_path.clone();
+                                    let mut q = self.queue.lock().unwrap();
+                                    q.retain(|it2| it2.input_path != path);
+                                    save_queue_state(&q);
+                                    h.ctx().request_repaint();
+                                }
+                                h.add_space(4.0);
+                                h.label(RichText::new(badge).color(color));
+                                h.add_space(8.0);
+                                h.label(RichText::new(
+                                    it.output_path
+                                        .file_name()
+                                        .and_then(|f| f.to_str())
+                                        .unwrap_or("?")
+                                        .to_string(),
+                                ).monospace());
+                                if let Some(msg) = match &it.status {
+                                    QueueStatus::Done(m) => Some(m.clone()),
+                                    QueueStatus::Failed(m) => Some(m.clone()),
+                                    _ => None,
+                                } {
+                                    h.add_space(4.0);
+                                    h.label(RichText::new(msg).color(Color32::from_rgb(150, 150, 150)));
+                                }
+                            });
+                        }
+                    });
+            }
+        });
+    }
+
+    fn draw_progress_bar(&mut self, s: &mut Ui) {
+        let (frac, total, completed, finished, phase, last_score, current_file, total_files) = {
+            let p = self.progress.lock().unwrap();
+            let frac = p.fraction();
+            (frac, p.total_chunks, p.completed, p.finished, p.current_phase.clone(), p.last_score, p.current_file, p.total_files)
+        };
+        let busy = self.busy.load(Ordering::Relaxed);
+        // Live elapsed time measured from the Start click; falls back to the worker's clock
+        // when the app-level timer is not set (e.g. before a run starts).
+        let elapsed_secs = self.encode_started_at
+            .map(|start| start.elapsed().as_secs_f64())
+            .unwrap_or_else(|| self.progress.lock().unwrap().elapsed_secs());
+        // Total time of the last run, captured in ui() the moment the result was taken.
+        let total_secs = self.final_elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let status = if finished {
+            if phase == "Cancelled" {
+                // Cancelled: show the real fraction of chunks completed before Cancel (no jump to 100%).
+                format!("Cancelled — {}/{} chunks ({:.0}%)", completed, total, frac * 100.0)
+            } else {
+                match &self.final_summary {
+                    Some(s) => format!("100% — {}/{} chunks completed · {}", total, total, s),
+                    None => format!("100% — {}/{} chunks completed · Total: {}", total, total, fmt_duration(total_secs)),
+                }
+            }
+        } else if busy && total > 0 {
+            if total_files > 1 {
+                format!("[File {}/{}] {:.0}% — {}/{} chunks | Elapsed: {}", current_file, total_files, frac * 100.0, completed, total, fmt_duration(elapsed_secs))
+            } else {
+                format!("{:.0}% — {}/{} chunks (Last VMAF: {:.1} | Elapsed: {})", frac * 100.0, completed, total, last_score.unwrap_or(0.0), fmt_duration(elapsed_secs))
+            }
+        } else if busy {
+            if !phase.is_empty() { phase.clone() } else { "Analyzing scenes...".to_string() }
+        } else {
+            "0% (0/0 chunks)".to_string()
+        };
+        s.horizontal(|h| {
+            // The default fill (selection bg_fill) has weak contrast on the light background, so
+            // use an explicit amber fill matching the primary action button in both themes.
+            h.add(egui::ProgressBar::new(frac)
+                .fill(if frac > 0.0 {
+                    if self.theme_dark {
+                        Color32::from_rgb(230, 126, 34)
+                    } else {
+                        Color32::from_rgb(217, 119, 6)
+                    }
+                } else {
+                    // At 0% the amber fill would draw a stray sliver behind the "0%" text.
+                    Color32::TRANSPARENT
+                })
+                .text(&status));
+        });
+    }
+
+    fn draw_bottom_buttons(&mut self, s: &mut Ui) {
+        let busy = self.busy.load(Ordering::Relaxed);
+        let resolved_out = Self::resolved_output(self.source_path.as_str(), CONTAINERS[self.format_idx], &self.output_path);
+        let out_dir = std::path::PathBuf::from(&resolved_out).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+        let out_exists = std::fs::metadata(&resolved_out).is_ok();
+        let src_label = self.source_info_label();
+        // Left group: Start / Cancel / Reset. Right group: Open Output Folder + source info,
+        // pushed to the right edge of the bar.
+        // Queue mode: while pending items exist the Start button drives the batch queue.
+        let queue_pending = self.queue.lock().unwrap()
+            .iter()
+            .filter(|it| matches!(it.status, QueueStatus::Pending))
+            .count();
+        // Both cells use with_layout (not g.horizontal) so they are measured against the same
+        // cell rect; combined with Align::Center this makes every widget share one vertical
+        // midline and keeps the left group left-aligned and the right group right-aligned.
+        egui::Grid::new("bottom_bar").num_columns(2).show(s, |g| {
+            g.with_layout(Layout::left_to_right(Align::Center), |h| {
+                if !busy {
+                    // Amber accent button: an explicit fill overrides egui's hover/press states,
+                    // so the slight brighten on hover is drawn as a translucent overlay on top.
+                    let start_label = if queue_pending > 0 { "Start Queue" } else { "Start Encode" };
+                    let response = h.add(egui::Button::new(RichText::new(start_label).color(Color32::WHITE))
+                        .fill(if self.theme_dark {
+                            Color32::from_rgb(230, 126, 34)
+                        } else {
+                            Color32::from_rgb(217, 119, 6)
+                        })
+                        .min_size(Vec2::new(130.0, 32.0)));
+                    if response.hovered() {
+                        h.painter().rect_filled(response.rect, 6.0, Color32::from_white_alpha(30));
+                    }
+                    if response.clicked() && (if queue_pending > 0 { self.start_queue() } else { self.start_encoding() }) {
+                        h.ctx().request_repaint();
+                    }
+                } else {
+                    if h.add(egui::Button::new("Cancel")
+                        .fill(Color32::from_rgb(195, 65, 65))
+                        .min_size(Vec2::new(130.0, 32.0)))
+                    .clicked() {
+                        self.cancelled.store(true, Ordering::Relaxed);
+                        if let Some(reg) = &self.cancel_registry { crate::ffmpeg::kill_active(reg); }
+                        // Mark remaining queue items as cancelled immediately.
+                        let mut q = self.queue.lock().unwrap();
+                        for it in q.iter_mut() {
+                            if matches!(it.status, QueueStatus::Pending) { it.status = QueueStatus::Cancelled; }
+                        }
+                        save_queue_state(&q);
+                        h.ctx().request_repaint();
+                    }
+                }
+                if h.add(egui::Button::new("Reset").min_size(Vec2::new(64.0, 32.0))).clicked() {
+                    self.reset_encoding();
+                    h.ctx().request_repaint();
+                }
+            });
+            g.with_layout(Layout::right_to_left(Align::Center), |h| {
+                if h.add_enabled(out_exists, egui::Button::new("Open Output Folder").min_size(Vec2::new(0.0, 32.0))).clicked() {
+                    open_folder(&out_dir);
+                    h.ctx().request_repaint();
+                }
+                if !src_label.is_empty() {
+                    // Exactly 32px tall like the buttons; text centers within that height.
+                    h.label(RichText::new(src_label).color(Color32::from_rgb(150, 150, 150)).line_height(Some(32.0)));
+                }
+            });
+            g.end_row();
+        });
+    }
+
+    fn source_info_label(&self) -> String {
+        match &self.source_info {
+            // Show the badge only when both dimensions were parsed; otherwise fall back to the
+            // plain "hide" path so a misparse (e.g. width==0) never renders "1080x1".
+            Some(info) if info.width > 0 && info.height > 0 => {
+                let fps = if info.fps_den > 0 && info.fps_num > 0 { info.fps_num as f64 / info.fps_den as f64 } else { 0.0 };
+                let fps_str = if fps > 0.0 { format!("{:.1} fps", fps) } else { String::new() };
+                if !fps_str.is_empty() {
+                    format!("{}x{} · {} · {}", info.width, info.height, fps_str, fmt_duration(info.duration))
+                } else {
+                    format!("{}x{} · {}", info.width, info.height, fmt_duration(info.duration))
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    // New-source runs default to MP4 (plays reliably across players); the dropdown still
+    // lets you pick mkv / webm / m4v per run.
+
+    fn choose_source(&mut self, ctx: &egui::Context) {
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        // Run the native file dialog on a background thread to avoid re-entrant Win32 message
+        // loops while eframe/winit is pumping its own loop; deliver the pick back over an mpsc.
+        let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+        self.source_dialog = Some(rx);
+        std::thread::spawn(move || {
+            let p = FileDialog::new()
+                .set_title("Select source video")
+                .add_filter("Video files", &QUEUE_VIDEO_EXTS)
+                .set_directory(&dir)
+                .pick_file();
+            let _ = tx.send(p);
+        });
+        ctx.request_repaint();
+    }
+
+    fn choose_output(&mut self, ctx: &egui::Context) {
+        let fmt = CONTAINERS[self.format_idx];
+        let default_out = Self::resolved_output(self.source_path.as_str(), fmt, &self.output_path);
+        let pbuf = PathBuf::from(&default_out);
+        let dir = pbuf.parent().map_or(PathBuf::from("."), |d| d.to_path_buf());
+        let fname = pbuf.file_name().and_then(|f| f.to_str()).map(|s| s.to_string()).unwrap_or_default();
+        let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+        self.output_dialog = Some(rx);
+        std::thread::spawn(move || {
+            let p = FileDialog::new()
+                .set_title("Choose output file")
+                .set_can_create_directories(true)
+                .add_filter(format!("{} files", fmt), &[fmt])
+                .set_directory(&dir)
+                .set_file_name(fname)
+                .save_file();
+            let _ = tx.send(p);
+        });
+        ctx.request_repaint();
+    }
+
+    /// Open the folder picker for the batch output directory on a background thread; the selection
+    /// arrives via mpsc and is handled in ui() the same way as source/output dialogs.
+    fn choose_batch_dir(&mut self, ctx: &egui::Context) {
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+        self.batch_dir_dialog = Some(rx);
+        std::thread::spawn(move || {
+            let p = FileDialog::new()
+                .set_title("Choose batch output directory")
+                .set_can_create_directories(true)
+                .set_directory(&dir)
+                .pick_folder();
+            let _ = tx.send(p);
+        });
+        ctx.request_repaint();
+    }
+
+    fn draw_console(&mut self, s: &mut Ui) {
+        let entries = { let log = self.shared_log.lock().unwrap(); log.entries.clone() };
+        let dirty = crate::ffmpeg::drain_dirty(&self.shared_log);
+        if self.busy.load(Ordering::Relaxed) || dirty { s.ctx().request_repaint_after_secs(0.15); }
+        // Console toolbar: copy all entries / clear log on the left, theme toggle on the right.
+        let copy_text = entries.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        egui::Grid::new("console_toolbar").num_columns(2).show(s, |g| {
+            g.horizontal(|h| {
+                if h.button("Copy").clicked() { h.ctx().copy_text(copy_text.clone()); }
+                if h.button("Clear").clicked() { crate::ffmpeg::clear_log(&self.shared_log); h.ctx().request_repaint(); }
+            });
+            g.with_layout(Layout::right_to_left(Align::TOP), |h| {
+                if h.button(if self.theme_dark {"Dark"} else {"Light"}).clicked() {
+                    self.theme_dark = !self.theme_dark;
+                    h.ctx().request_repaint();
+                }
+            });
+            g.end_row();
+        });
+        // Wrap the console in a subtle card so it reads as a distinct panel. In Light theme this
+        // is a lighter surface + 1px border; in Dark theme a darker charcoal fill + subtle border.
+        // Log colors are content-based and high-contrast in Light mode (level-based in Dark).
+        egui::Frame::canvas(s.style())
+            .inner_margin(egui::Margin::same(8))
+            .show(s, |c| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(egui::Vec2b::FALSE)
+                    .stick_to_bottom(true)
+                    .show(c, |inner| {
+                        for e in entries.into_iter() {
+                            let color = log_line_color(&e.msg, e.level, self.theme_dark);
+                            inner.label(RichText::new(e.msg).monospace().color(color));
+                        }
+                    });
+            });
+    }
+
+    #[allow(dead_code)]
+    fn draw_results(&self, s: &mut Ui, r: &EngineResult) {
+        s.horizontal(|h| { h.add_space(4.0); h.heading(RichText::new("Analysis results").strong()); });
+        if let Some(err) = &r.error {
+            s.label(RichText::new(format!("ERROR: {}", err)).monospace().color(Color32::from_rgb(235, 90, 90)));
+        }
+        s.label(format!("Encoder: {}   Quality: {}={:.2} (p5 {:.2})", r.encoder, r.quality.metric, r.quality.mean, r.quality.percentile5));
+        s.label(format!("Requested {}.1 kb/s -> Actual {}.1 kb/s", (r.final_requested_bps / 1000.0) as i64, (r.final_actual_bps / 1000.0) as i64));
+        s.label(format!("Passes: {} | Output: {}", r.num_passes, r.output));
+        for p in &r.passes {
+            let ok = if p.accepted { "OK" } else { "retry" };
+            s.label(format!("[{}] pass {} crf {:.0} score mean={:.3} p5={:.3}", p.pass, ok, p.crf, p.score_mean, p.score_p5));
+        }
+        if !r.distribution.is_empty() {
+            s.horizontal(|h| { h.label(format!("Scenes ({})", r.distribution.len())); h.add_space(2.0); });
+            for (i, d) in r.distribution.iter().enumerate() {
+                s.label(format!("[{}] scene {}-{}s bit={:.0}kb/s size={}B", i + 1, d.start as u32, d.end as u32, (d.bitrate_bps / 1000.0), d.size_bytes));
+            }
+        }
+        if let Some(src) = &r.source {
+            s.label(format!("Source: {:.2}s @ {:.0}kb/s {}", src.duration, (src.avg_bitrate_bps / 1000.0), format!("{}x{}", src.width, src.height)));
+        }
+    }
+}
+
+/// Encode every pending queue item sequentially with the given settings. Runs on a background
+/// thread and writes each item's outcome back into the shared queue. The last successful result
+/// is pushed to the result store so the UI can show total time and savings summary.
+fn run_queue_worker(
+    queue: Arc<Mutex<Vec<QueueItem>>>,
+    log: CmdLog,
+    progress: Arc<Mutex<LiveProgress>>,
+    store: Arc<Mutex<Option<EngineResult>>>,
+    busy: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    reg: crate::ffmpeg::ProcessRegistry,
+    encoder_name: String,
+    target_quality: f64,
+    min_bitrate_fraction: f64,
+    grain: bool,
+    ten_bit: bool,
+    backend: quality::MetricBackend,
+    metric_label: String,
+    workers: usize,
+    preset_idx: usize,
+    total_files: usize,
+    skip_existing: bool,
+) {
+    loop {
+        // Pick the next pending item (FIFO order), if any.
+        let idx = {
+            let q = queue.lock().unwrap();
+            q.iter().position(|it| matches!(it.status, QueueStatus::Pending))
+        };
+        let Some(idx) = idx else { break };
+        let (input, output) = {
+            let mut q = queue.lock().unwrap();
+            let it = match q.get_mut(idx) {
+                Some(it) => it,
+                None => continue,
+            };
+            // Report the current file so the progress bar can show [File X/Y] in multi-file queues.
+            {
+                let mut p = progress.lock().unwrap();
+                p.current_file = idx + 1;
+                p.total_files = total_files;
+            }
+            // Auto-skip items whose output already exists and is non-trivial (> 10 KB).
+            if skip_existing && output_exists_nontrivial(&it.output_path) {
+                it.status = QueueStatus::Done("Skipped (already exists)".to_string());
+                save_queue_state(&q);
+                continue;
+            }
+            it.status = QueueStatus::Running;
+            let input = it.input_path.to_string_lossy().into_owned();
+            let output = it.output_path.to_string_lossy().into_owned();
+            save_queue_state(&q);
+            (input, output)
+        };
+        let res = engine::run_workflow(
+            &input, &output, &encoder_name, target_quality, min_bitrate_fraction, grain, ten_bit, backend,
+            &log, Arc::clone(&progress), workers, preset_idx, Some(&cancelled), Some(&reg),
+        );
+        // Mark the item: cancel (if requested while in flight) wins over a failed result.
+        let status = if cancelled.load(Ordering::Relaxed) && res.error.is_some() {
+            QueueStatus::Cancelled
+        } else if res.error.is_some() {
+            QueueStatus::Failed(res.error.clone().unwrap_or_default())
+        } else {
+            let summary = match (std::fs::metadata(&res.input), std::fs::metadata(&res.output)) {
+                (Ok(src), Ok(out)) => {
+                    let src_mb = src.len() as f64 / (1024.0 * 1024.0);
+                    let out_mb = out.len() as f64 / (1024.0 * 1024.0);
+                    format!("{:.2}->{:.2} MB · {}={:.2}", src_mb, out_mb, metric_label, res.quality.mean)
+                }
+                _ => format!("{}={:.2}", metric_label, res.quality.mean),
+            };
+            QueueStatus::Done(summary)
+        };
+        let is_done = matches!(status, QueueStatus::Done(_));
+        {
+            let mut q = queue.lock().unwrap();
+            if let Some(it) = q.get_mut(idx) { it.status = status; }
+            save_queue_state(&q);
+        }
+        // Surface the most recent successful result so the UI can show total time + summary.
+        if is_done {
+            *store.lock().unwrap() = Some(res);
+        }
+    }
+    {
+        let mut p = progress.lock().unwrap();
+        if cancelled.load(Ordering::Relaxed) { p.cancel(); } else { p.finish(); }
+    }
+    busy.store(false, Ordering::Relaxed);
+}
+
+/// Open a folder in the OS file manager (Explorer on Windows, xdg-open elsewhere).
+fn open_folder(path: &str) {
+    if path.is_empty() { return; }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).status();
+    }
+}
+
+/// Register a panic hook that appends the panic payload + location to `crash.log` next to
+/// the executable, so panics are visible even with `windows_subsystem = "windows"` (which
+/// hides the console window) — otherwise the app would close silently.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let payload = info.payload();
+        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+            s.to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            format!("{:?}", payload)
+        };
+        let loc = info.location();
+        let loc_str = match loc {
+            Some(l) => format!("{}:{}:{}", l.file(), l.line(), l.column()),
+            None => "unknown".to_string(),
+        };
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = format!(
+            "[{}] PANIC: {}\n  location: {}\n  thread: {:?}\n\n",
+            ts, msg, loc_str, std::thread::current().name(),
+        );
+        if let Ok(exe) = std::env::current_exe() {
+            let parent = exe.parent().unwrap_or(std::path::Path::new("."));
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(parent.join("crash.log"))
+            {
+                let _ = writeln!(f, "{}", entry);
+            }
+        }
+        eprintln!("{}", entry);
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_preserves_values() {
+        // Round-trip: save, then read back exactly what was written.
+        let p = SavedPrefs {
+            format_idx: 3,
+            encoder_idx: 1,
+            preset_idx: 0,
+            workers: 5,
+            metric_idx: 2,
+            target_quality: 88.5,
+            enable_film_grain: true,
+            ten_bit: false,
+            floor_enabled: true,
+            floor_pct: 42.0,
+            theme_dark: true,
+            batch_output_dir: String::new(),
+            keep_av1_suffix: true,
+            skip_existing: false,
+        };
+        save_settings(&p);
+        let loaded = load_settings().expect("settings.json not written");
+        assert_eq!(loaded, p);
+
+        // Out-of-range values are clamped on load instead of panicking the UI.
+        let path = embed::exe_dir().join("settings.json");
+        let _ = std::fs::write(&path, "{\"format_idx\": 99, \"workers\": 17, \"target_quality\": 120.0}");
+        let loaded = load_settings().expect("should parse");
+        assert_eq!(loaded.format_idx, CONTAINERS.len() - 1);
+        assert_eq!(loaded.workers, 8);
+        assert_eq!(loaded.target_quality, 99.0);
+        assert_eq!(loaded.encoder_idx, 0);
+
+        // Garbage JSON degrades to None (defaults used).
+        let _ = std::fs::write(&path, "not json");
+        assert!(load_settings().is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn test_app() -> Av1App {
+        let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let app = Av1App::new(&ctx);
+        // Start with an empty queue regardless of any state persisted by other tests.
+        let _ = std::fs::remove_file(embed::exe_dir().join("queue_state.json"));
+        *app.queue.lock().unwrap() = Vec::new();
+        app
+    }
+
+    #[test]
+    fn queue_append_filters_video_extensions_and_dedupes() {
+        let mut app = test_app();
+        let p_mp4 = PathBuf::from("G:\\av1test\\tA.mp4");
+        let p_txt = PathBuf::from("G:\\av1test\\tB.txt"); // non-video extension, filtered out
+        let p_mkv = PathBuf::from("G:\\av1test\\tC.MKV"); // uppercase extension must still match
+        app.append_to_queue(&[(p_mp4.clone(), None), (p_txt, None), (p_mkv, None)]);
+        {
+            let q = app.queue.lock().unwrap();
+            assert_eq!(q.len(), 2, "expected video-only items, got: {:?}", q.iter().map(|it| it.input_path.as_path()).collect::<Vec<_>>());
+            assert!(q.iter().all(|it| matches!(it.status, QueueStatus::Pending)));
+        }
+        // Dedupe by input path.
+        app.append_to_queue(&[(p_mp4.clone(), None)]);
+        assert_eq!(app.queue.lock().unwrap().len(), 2);
+        // Output paths are auto-generated next to the source in the current container.
+        let first = {
+            let q = app.queue.lock().unwrap();
+            q.first().cloned().expect("queue empty")
+        };
+        let out = first.output_path.to_string_lossy().to_string();
+        assert!(out.ends_with("_av1.mp4") || out.ends_with("_av1.mkv"), "unexpected output path: {}", out);
+    }
+
+    #[test]
+    fn queue_cancel_marks_all_items_terminal() {
+        let input = "G:\\av1test\\tA.mp4";
+        assert!(std::path::Path::new(input).exists(), "short test source missing");
+        let mut app = test_app();
+        for i in 0..2 {
+            app.queue.lock().unwrap().push(QueueItem {
+                input_path: PathBuf::from(input),
+                output_path: PathBuf::from(format!("G:\\av1test\\_codegen_queue_cancel_{}.mp4", i)),
+                rel_subpath: None,
+                status: QueueStatus::Pending,
+            });
+        }
+        assert!(app.start_queue());
+        // Wait until the worker picks up the first item (Running). The queue is FIFO and
+        // sequential, so while the first item is running the second is guaranteed Pending.
+        for _ in 0..300 {
+            if app.queue.lock().unwrap().iter().any(|it| matches!(it.status, QueueStatus::Running)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // Mirror the UI cancel handler: set the flag, kill active ffmpeg, mark pending items.
+        app.cancelled.store(true, Ordering::Relaxed);
+        if let Some(reg) = &app.cancel_registry {
+            crate::ffmpeg::kill_active(reg);
+        }
+        {
+            let mut q = app.queue.lock().unwrap();
+            for it in q.iter_mut() {
+                if matches!(it.status, QueueStatus::Pending) {
+                    it.status = QueueStatus::Cancelled;
+                }
+            }
+        }
+        // Wait for the worker to drain the queue.
+        for _ in 0..240 {
+            if !app.busy.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let q = app.queue.lock().unwrap();
+        assert_eq!(q.len(), 2);
+        for it in q.iter() {
+            assert!(
+                matches!(it.status, QueueStatus::Cancelled | QueueStatus::Done(_) | QueueStatus::Failed(_)),
+                "item not in a terminal state: {:?}",
+                it.status
+            );
+        }
+        assert!(
+            q.iter().any(|it| matches!(it.status, QueueStatus::Cancelled)),
+            "expected at least one cancelled item after cancel"
+        );
+    }
+
+    #[test]
+    fn queue_encodes_pending_items_sequentially() {
+        let input = "G:\\av1test\\tA.mp4";
+        assert!(std::path::Path::new(input).exists(), "short test source missing");
+        let mut app = test_app();
+        let out1 = "G:\\av1test\\_codegen_queue_a.mp4";
+        let out2 = "G:\\av1test\\_codegen_queue_b.mkv";
+        for o in [out1, out2] {
+            if std::fs::metadata(o).is_ok() { let _ = std::fs::remove_file(o); }
+        }
+        app.queue.lock().unwrap().push(QueueItem {
+            input_path: PathBuf::from(input),
+            output_path: PathBuf::from(out1),
+            rel_subpath: None,
+            status: QueueStatus::Pending,
+        });
+        app.queue.lock().unwrap().push(QueueItem {
+            input_path: PathBuf::from(input),
+            output_path: PathBuf::from(out2),
+            rel_subpath: None,
+            status: QueueStatus::Pending,
+        });
+        assert!(app.start_queue());
+        // Wait for the worker to finish the full queue (two sequential full encodes).
+        for _ in 0..300 {
+            if !app.busy.load(Ordering::Relaxed) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        assert!(!app.busy.load(Ordering::Relaxed), "queue worker did not finish");
+        let q = app.queue.lock().unwrap();
+        assert_eq!(q.len(), 2);
+        for it in q.iter() {
+            assert!(matches!(it.status, QueueStatus::Done(_)), "item not done: {:?}", it.status);
+        }
+        assert!(std::fs::metadata(out1).is_ok(), "first queued output missing");
+        assert!(std::fs::metadata(out2).is_ok(), "second queued output missing");
+        // The last successful result must be stored so the UI can show total time + summary.
+        assert!(app.result_store.lock().unwrap().is_some(), "result store empty after queue");
+    }
+
+    #[test]
+    fn queued_output_path_respects_batch_dir_and_subfolders() {
+        let base = std::env::temp_dir().join(format!("chunk_encoder_qtest_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(&base).unwrap();
+        let input = base.join("sub").join("video.mp4");
+        let rel = base.join("sub");
+        // Batch dir set: output goes under it, preserving the source's relative subfolder.
+        assert_eq!(
+            queued_output_path(&input, &Some(rel.clone()), "mp4", true, &Some(base.clone())),
+            base.join("sub").join("video_av1.mp4")
+        );
+        // Batch dir set but no relative path (file dropped directly): output next to batch root.
+        assert_eq!(
+            queued_output_path(&input, &None, "mkv", true, &Some(base.clone())),
+            base.join("video_av1.mkv")
+        );
+        // No batch dir: output next to the source file; suffix can be disabled.
+        assert_eq!(
+            queued_output_path(&input, &None, "mp4", false, &None),
+            base.join("sub").join("video.mp4")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Regression: the bottom action bar renders as a two-column grid where BOTH cells use
+    // with_layout + Align::Center (not g.horizontal). That makes every widget share one vertical
+    // midline while keeping the left group at the left edge and the right group at the right edge.
+    // Previously mixing g.horizontal (left cell) with with_layout (right cell) offset the two
+    // groups by ~4px vertically. Guards against egui layout regressions.
+    #[test]
+    fn bottom_bar_widgets_share_vertical_center() {
+        let mut centers_y: Vec<f32> = Vec::new();
+        let mut left_x: Option<f32> = None;
+        let mut right_x: Option<f32> = None;
+        egui::__run_test_ui(|ui| {
+            Panel::bottom("action_bar_probe")
+                .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(12, 10)))
+                .show(ui, |s| {
+                    egui::Grid::new("bb").num_columns(2).show(s, |g| {
+                        g.with_layout(Layout::left_to_right(Align::Center), |h| {
+                            let r1 = h.add(egui::Button::new(RichText::new("Start Encode").color(Color32::WHITE))
+                                .fill(Color32::from_rgb(217, 119, 6)).min_size(Vec2::new(130.0, 32.0)));
+                            centers_y.push(r1.rect.center().y);
+                            left_x = Some(r1.rect.center().x);
+                            let r2 = h.add(egui::Button::new("Reset").min_size(Vec2::new(64.0, 32.0)));
+                            centers_y.push(r2.rect.center().y);
+                        });
+                        g.with_layout(Layout::right_to_left(Align::Center), |h| {
+                            let r3 = h.add_enabled(true, egui::Button::new("Open Output Folder").min_size(Vec2::new(0.0, 32.0)));
+                            centers_y.push(r3.rect.center().y);
+                            right_x = Some(r3.rect.center().x);
+                            let r4 = h.label(RichText::new("1920x1080 · 30.0 fps · 01:23:45")
+                                .color(Color32::from_rgb(150, 150, 150)).line_height(Some(32.0)));
+                            centers_y.push(r4.rect.center().y);
+                        });
+                        g.end_row();
+                    });
+                });
+        });
+        // Each layout pass appends the four widget centers in order (start, reset, open-folder, label).
+        assert!(centers_y.len() >= 4, "expected at least one layout pass");
+        let final_pass = &centers_y[centers_y.len() - 4..];
+        let min_y = final_pass.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max_y = final_pass.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_y - min_y < 1.0,
+            "bottom bar widgets not vertically aligned: min={} max={}", min_y, max_y);
+        assert!(left_x.is_some() && right_x.is_some(), "missing widget rects");
+        assert!(left_x.unwrap() < right_x.unwrap(), "left group should be left of right group");
+    }
+
+    #[test]
+    fn probe_labels() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 580.0)));
+        let mut src = String::from("source.mp4");
+        let mut out = String::from("output.mp4");
+        let mut auto = false;
+        let mut src_label_x = f32::NAN;
+        let mut out_label_x = f32::NAN;
+        let mut src_input_x = f32::NAN;
+        let mut out_input_x = f32::NAN;
+        let output = ctx.run_ui(input, |ui| {
+            let avail = ui.available_width();
+            let label_col_w = 110.0;
+            let cb_col_w = 110.0;
+            let input_w = (avail - label_col_w - cb_col_w - 90.0).max(120.0);
+            ui.horizontal(|h| {
+                h.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |inner| {
+                    let l = inner.add_sized(egui::Vec2::new(label_col_w, 28.0), egui::Label::new("Source video").halign(egui::Align::Min));
+                    src_label_x = l.rect.min.x;
+                    inner.add_sized(egui::Vec2::new(cb_col_w, 28.0), egui::Label::new(""));
+                    let t = inner.add(egui::TextEdit::singleline(&mut src).desired_width(input_w));
+                    src_input_x = t.rect.min.x;
+                    println!("SRC label={:?} textedit={:?} inner_max={:?}", l.rect, t.rect, inner.max_rect());
+                });
+            });
+            ui.horizontal(|h| {
+                h.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |inner| {
+                    let l = inner.add_sized(egui::Vec2::new(label_col_w, 28.0), egui::Label::new("Output file").halign(egui::Align::Min));
+                    out_label_x = l.rect.min.x;
+                    inner.add_sized(egui::Vec2::new(cb_col_w, 28.0), egui::Checkbox::new(&mut auto, "Auto-name"));
+                    let t = inner.add(egui::TextEdit::singleline(&mut out).desired_width(input_w));
+                    out_input_x = t.rect.min.x;
+                    println!("OUT label={:?} textedit={:?} inner_max={:?}", l.rect, t.rect, inner.max_rect());
+                });
+            });
+        });
+        output.drop_without_applying_deltas();
+        assert!(src_label_x < 20.0, "Source video label not flush with left margin (x={})", src_label_x);
+        assert!(out_label_x < 20.0, "Output file label not flush with left margin (x={})", out_label_x);
+        assert!((src_label_x - out_label_x).abs() < 1.0, "labels misaligned between rows (src={} out={})", src_label_x, out_label_x);
+        assert!((src_input_x - out_input_x).abs() < 1.0, "inputs misaligned between rows (src={} out={})", src_input_x, out_input_x);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless CLI mode (no GUI) — see `--help` for the flag reference.
+// ---------------------------------------------------------------------------
+
+/// Options parsed from the command line.
+struct CliOpts {
+    help: bool,
+    inputs: Vec<PathBuf>,
+    output: Option<String>,
+    resume: bool,
+    format: Option<String>,
+    encoder: Option<String>,
+    preset: Option<String>,
+    target: Option<f64>,
+    metric: Option<String>,
+    floor: Option<f64>,
+    workers: Option<usize>,
+    film_grain: Option<usize>,
+    ten_bit: Option<bool>,
+    no_av1_suffix: bool,
+    no_skip_existing: bool,
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
+    let mut opts = CliOpts {
+        help: false,
+        inputs: Vec::new(),
+        output: None,
+        resume: false,
+        format: None,
+        encoder: None,
+        preset: None,
+        target: None,
+        metric: None,
+        floor: None,
+        workers: None,
+        film_grain: None,
+        ten_bit: None,
+        no_av1_suffix: false,
+        no_skip_existing: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--cli" => {}
+            "-h" | "--help" => { opts.help = true; }
+            "-i" | "--input" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for -i/--input".into()); }
+                opts.inputs.push(PathBuf::from(&args[i]));
+            }
+            "-o" | "--output" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for -o/--output".into()); }
+                opts.output = Some(args[i].clone());
+            }
+            "--resume" => { opts.resume = true; }
+            "--format" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --format".into()); }
+                opts.format = Some(args[i].clone());
+            }
+            "--encoder" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --encoder".into()); }
+                opts.encoder = Some(args[i].clone());
+            }
+            "--preset" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --preset".into()); }
+                opts.preset = Some(args[i].clone());
+            }
+            "--target" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --target".into()); }
+                match args[i].parse::<f64>() {
+                    Ok(v) => opts.target = Some(v),
+                    Err(_) => return Err(format!("invalid --target '{}': expected a number", args[i])),
+                }
+            }
+            "--metric" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --metric".into()); }
+                opts.metric = Some(args[i].clone());
+            }
+            "--floor" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --floor".into()); }
+                match args[i].parse::<f64>() {
+                    Ok(v) => opts.floor = Some(v),
+                    Err(_) => return Err(format!("invalid --floor '{}': expected a number", args[i])),
+                }
+            }
+            "--workers" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --workers".into()); }
+                match args[i].parse::<usize>() {
+                    Ok(v) => opts.workers = Some(v),
+                    Err(_) => return Err(format!("invalid --workers '{}': expected an integer", args[i])),
+                }
+            }
+            "--film-grain" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --film-grain".into()); }
+                match args[i].parse::<usize>() {
+                    Ok(v) => opts.film_grain = Some(v),
+                    Err(_) => return Err(format!("invalid --film-grain '{}': expected an integer", args[i])),
+                }
+            }
+            "--8bit" => { opts.ten_bit = Some(false); }
+            "--10bit" => { opts.ten_bit = Some(true); }
+            "--no-av1-suffix" => { opts.no_av1_suffix = true; }
+            "--no-skip-existing" => { opts.no_skip_existing = true; }
+            other if !other.starts_with('-') => opts.inputs.push(PathBuf::from(other)),
+            other => return Err(format!("unknown flag '{}': try --help", other)),
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
+fn print_usage() {
+    println!(r#"ChunkEncoder — headless CLI mode (no GUI)
+
+Usage: chunk-encoder [options] [inputs...]
+
+Options:
+  --cli                    Run headless CLI mode (no GUI)
+  -i, --input <PATH>       Video file or directory (scanned recursively); repeatable
+                           (positional arguments are also treated as inputs)
+  -o, --output <PATH>      Single output file (for one input), or the batch output
+                           directory when the input is a directory or multiple files
+  --resume                 Continue the persisted queue (queue_state.json next to the executable)
+  --format <mp4|mkv|webm|m4v>  Output container (default: keep source container)
+  --encoder <libsvtav1|libaom-av1|av1_nvenc|av1_qsv>   Encoder (default: from settings.json)
+  --preset <0..13|Slow|Balanced|Fast>  Encoder preset (default: from settings.json)
+  --target <FLOAT>         Target quality, 70.0-99.0 (default: from settings.json)
+  --metric <vmaf|xpsnr|ssim>  Quality metric (default: from settings.json)
+  --floor <PCT>            Minimum bitrate floor percent (enables floor; default: from settings.json)
+  --workers <N>            Parallel workers, 1-8 (default: from settings.json)
+   --film-grain <N>         Enable film grain synthesis if N > 0 (0 disables it)
+   --10bit / --8bit         Force 10-bit (yuv420p10le) or 8-bit (yuv420p) encoding
+   --no-av1-suffix          Do not append the _av1 suffix to auto-generated output names
+  --no-skip-existing       Re-encode even if the output file already exists
+  -h, --help               Show this help and exit
+
+Options not specified here inherit defaults from settings.json next to the executable.
+Log lines and chunk progress are streamed to stdout in real time. Ctrl+C cancels the
+queue (killing active ffmpeg children; the queue stays persisted for --resume).
+Exit codes: 0 = all successful, 1 = error or cancellation.
+
+Examples:
+  chunk-encoder --cli -i video.mp4 -o out.mp4
+  chunk-encoder --cli -i ./videos -o ./encoded --encoder libsvtav1 --preset fast --target 90
+  chunk-encoder --cli --resume --no-skip-existing
+"#);
+}
+
+/// Shared state used by the headless CLI Ctrl+C handler.
+struct CliCtrlCState {
+    cancelled: Arc<AtomicBool>,
+    registry: Option<crate::ffmpeg::ProcessRegistry>,
+}
+
+static CLI_CTRL_C_STATE: OnceLock<Arc<Mutex<CliCtrlCState>>> = OnceLock::new();
+
+#[cfg(unix)]
+unsafe extern "C" fn cli_signal_handler() {
+    if let Some(state) = CLI_CTRL_C_STATE.get() {
+        let guard = state.lock().unwrap();
+        guard.cancelled.store(true, Ordering::Relaxed);
+        if let Some(reg) = &guard.registry {
+            crate::ffmpeg::kill_active(reg);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn cli_ctrl_c_handler(_ctrl_type: u32, _dw_handle: u32) {
+    if let Some(state) = CLI_CTRL_C_STATE.get() {
+        let guard = state.lock().unwrap();
+        guard.cancelled.store(true, Ordering::Relaxed);
+        if let Some(reg) = &guard.registry {
+            crate::ffmpeg::kill_active(reg);
+        }
+    }
+}
+
+/// Install a Ctrl+C (SIGINT / console ctrl-C) handler that sets the cancel flag and
+/// kills every tracked ffmpeg child process.
+fn install_cli_ctrl_c(cancelled: &Arc<AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) {
+    let state = Arc::new(Mutex::new(CliCtrlCState { cancelled: Arc::clone(cancelled), registry: registry.cloned() }));
+    CLI_CTRL_C_STATE.get_or_init(|| state.clone());
+    #[cfg(unix)]
+    unsafe {
+        unsafe extern "C" {
+            fn signal(signum: i32, handler: Option<unsafe extern "C" fn()>) -> Option<unsafe extern "C" fn()>;
+        }
+        let _ = signal(2, Some(cli_signal_handler)); // SIGINT
+    }
+    #[cfg(windows)]
+    unsafe {
+        unsafe extern "C" {
+            fn SetConsoleCtrlHandler(handler: Option<unsafe extern "C" fn(u32, u32)>, inherit: i32) -> i32;
+        }
+        let _ = SetConsoleCtrlHandler(Some(cli_ctrl_c_handler), 0);
+    }
+}
+
+fn fmt_secs(s: f64) -> String {
+    let m = (s / 60.0).floor() as u64;
+    let r = s - (m as f64) * 60.0;
+    if m == 0 { format!("{:.1}s", r) } else { format!("{}m{:.0}s", m, r) }
+}
+
+/// Runs headless CLI mode and returns the process exit code.
+fn run_cli(args: &[String]) -> i32 {
+    let opts = match parse_cli_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("[ERROR] {}", e);
+            return 1;
+        }
+    };
+    if opts.help {
+        print_usage();
+        return 0;
+    }
+
+    // Build the app: loads settings.json + queue_state.json next to the executable.
+    let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
+    let mut app = Av1App::new(&ctx);
+
+    // Print startup log entries (e.g. missing ffmpeg/ffprobe).
+    for e in crate::ffmpeg::take_entries(&app.shared_log) {
+        println!("{}", e.msg);
+    }
+
+    // Apply CLI overrides on top of the settings.json defaults.
+    if let Some(f) = &opts.format {
+        match CONTAINERS.iter().position(|&c| c.eq_ignore_ascii_case(f)) {
+            Some(idx) => { app.format_idx = idx; app.output_is_auto = false; }
+            None => { eprintln!("[ERROR] unknown format '{}': expected mp4/mkv/webm/m4v", f); return 1; }
+        }
+    }
+    if let Some(e) = &opts.encoder {
+        match crate::config::encoders().iter().position(|enc| enc.name == *e) {
+            Some(idx) => app.encoder_idx = idx,
+            None => {
+                let list: Vec<String> = crate::config::encoders().iter().map(|enc| enc.name.to_string()).collect();
+                eprintln!("[ERROR] unknown encoder '{}': expected one of {}", e, list.join(", "));
+                return 1;
+            }
+        }
+    }
+    if let Some(p) = &opts.preset {
+        match p.to_ascii_lowercase().as_str() {
+            "slow" => app.preset_idx = 0,
+            "balanced" => app.preset_idx = 1,
+            "fast" => app.preset_idx = 2,
+            _ => match p.parse::<usize>() {
+                Ok(n) => app.preset_idx = n.min(2),
+                Err(_) => { eprintln!("[ERROR] invalid preset '{}': expected 0-13 or Slow/Balanced/Fast", p); return 1; }
+            },
+        }
+    }
+    if let Some(t) = opts.target {
+        app.target_quality = (t as f32).clamp(70.0, 99.0);
+    }
+    if let Some(m) = &opts.metric {
+        match m.to_ascii_lowercase().as_str() {
+            "vmaf" => app.metric_idx = 0,
+            "xpsnr" => app.metric_idx = 1,
+            "ssim" => app.metric_idx = 2,
+            _ => { eprintln!("[ERROR] unknown metric '{}': expected vmaf/xpsnr/ssim", m); return 1; }
+        }
+    }
+    if let Some(f) = opts.floor {
+        app.floor_enabled = true;
+        app.floor_pct = (f as f32).clamp(10.0, 100.0);
+    }
+    if let Some(w) = opts.workers {
+        app.workers = w.clamp(1, 8);
+    }
+    if let Some(g) = opts.film_grain {
+        app.enable_film_grain = g > 0;
+    }
+    if let Some(t) = opts.ten_bit {
+        app.ten_bit = t;
+    }
+    if opts.no_av1_suffix { app.keep_av1_suffix = false; }
+    if opts.no_skip_existing { app.skip_existing = false; }
+
+    // Expand inputs: directories are scanned recursively, files are deduplicated by path.
+    let expanded = expand_drop_paths(&opts.inputs);
+    for (p, _) in &expanded {
+        if !p.exists() { eprintln!("[ERROR] input not found: {}", p.display()); return 1; }
+    }
+    if expanded.is_empty() {
+        println!("[ERROR] no video files to encode (use -i/--input or pass file/directory arguments)");
+        return 1;
+    }
+    // Without --resume: start with a fresh queue, ignoring the persisted one.
+    if !opts.resume {
+        *app.queue.lock().unwrap() = Vec::new();
+        app.persist_queue();
+    }
+    if expanded.len() == 1 && opts.output.is_some() {
+        // Single file + explicit output → encode to exactly that path.
+        let (input, _) = &expanded[0];
+        let output = PathBuf::from(opts.output.as_ref().unwrap());
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        app.queue.lock().unwrap().push(QueueItem {
+            input_path: input.clone(),
+            output_path: output,
+            rel_subpath: None,
+            status: QueueStatus::Pending,
+        });
+        app.persist_queue();
+    } else {
+        if let Some(out) = &opts.output {
+            app.batch_output_dir = Some(PathBuf::from(out));
+        }
+        app.append_to_queue(&expanded.iter().map(|(p, r)| (p.clone(), r.clone())).collect::<Vec<_>>());
+    }
+
+    // Start the queue worker.
+    if !app.start_queue() {
+        println!("[INFO] no pending items in the queue; nothing to do");
+        return 0;
+    }
+    let registry = app.cancel_registry.clone();
+    install_cli_ctrl_c(&app.cancelled, registry.as_ref());
+
+    // Polling loop: stream logs and progress to stdout until the worker finishes.
+    let metric_label = METRIC_LABELS[app.metric_idx].to_string();
+    let mut last_status = String::new();
+    while app.busy.load(Ordering::Relaxed) {
+        for e in crate::ffmpeg::take_entries(&app.shared_log) {
+            println!("{}", e.msg);
+        }
+        let p = app.progress.lock().unwrap();
+        let pct = if p.total_chunks > 0 { p.completed as f64 * 100.0 / p.total_chunks as f64 } else { 0.0 };
+        let status = if p.total_files > 1 {
+            format!("[File {}/{}] {:.0}% — {}/{} chunks | Elapsed: {}", p.current_file, p.total_files, pct, p.completed, p.total_chunks, fmt_secs(p.elapsed_secs()))
+        } else {
+            let score = p.last_score.map(|s| format!("{:.2}", s)).unwrap_or_else(|| "?".to_string());
+            format!("{:.0}% — {}/{} chunks (Last {}: {} | Elapsed: {})", pct, p.completed, p.total_chunks, metric_label, score, fmt_secs(p.elapsed_secs()))
+        };
+        drop(p);
+        if let Some(ref reg) = registry {
+            if app.cancelled.load(Ordering::Relaxed) {
+                crate::ffmpeg::kill_active(reg);
+            }
+        }
+        if last_status != status {
+            println!("{}", status);
+            last_status = status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    for e in crate::ffmpeg::take_entries(&app.shared_log) {
+        println!("{}", e.msg);
+    }
+
+    // Final summary + exit code.
+    let q = app.queue.lock().unwrap();
+    let done = q.iter().filter(|it| matches!(it.status, QueueStatus::Done(_))).count();
+    let failed = q.iter().filter(|it| matches!(it.status, QueueStatus::Failed(_))).count();
+    let cancelled_cnt = q.iter().filter(|it| matches!(it.status, QueueStatus::Cancelled)).count();
+    drop(q);
+    println!("[DONE] {} succeeded · {} failed · {} cancelled", done, failed, cancelled_cnt);
+    if failed > 0 || cancelled_cnt > 0 { 1 } else { 0 }
+}
+
+fn is_cli_flag(a: &str) -> bool {
+    matches!(
+        a,
+        "--cli" | "-h" | "--help" | "-i" | "--input" | "-o" | "--output" | "--resume"
+            | "--format" | "--encoder" | "--preset" | "--target" | "--metric" | "--floor"
+            | "--workers" | "--film-grain" | "--8bit" | "--10bit" | "--no-av1-suffix" | "--no-skip-existing"
+    )
+}
+
+/// Load the embedded app icon (vendor/icon.ico) and return egui icon data for the
+/// window title bar. Returns None if the bytes are missing or undecodable.
+fn window_icon() -> Option<egui::IconData> {
+    use image::{ImageFormat, ImageReader};
+    let bytes: &[u8] = include_bytes!("../vendor/icon.ico");
+    let img = ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Ico)
+        .decode()
+        .ok()?;
+    let rgba = img.to_rgba8();
+    Some(egui::IconData {
+        rgba: rgba.as_raw().to_vec(),
+        width: rgba.width() as u32,
+        height: rgba.height() as u32,
+    })
+}
+
+fn main() -> eframe::Result {
+    install_panic_hook();
+    let args: Vec<String> = std::env::args().collect();
+    // Headless CLI mode: any known CLI flag bypasses GUI initialization and runs the
+    // queue against the attached console (Windows).
+    if args.iter().any(|a| is_cli_flag(a)) {
+        #[cfg(windows)]
+        unsafe {
+            unsafe extern "C" {
+                fn AttachConsole(dwProcessId: u32) -> i32;
+            }
+            // ATTACH_PARENT_PROCESS: attach to the console of the invoking shell.
+            let _ = AttachConsole(0xFFFF_FFFF);
+        }
+        std::process::exit(run_cli(&args[1..]));
+    }
+    let mut native_options = eframe::NativeOptions::default();
+    native_options.viewport =
+        native_options.viewport.with_inner_size([880.0, 580.0]).with_min_inner_size([840.0, 520.0]);
+    if let Some(icon) = window_icon() {
+        native_options.viewport = native_options.viewport.with_icon(icon);
+    }
+    eframe::run_native("ChunkEncoder", native_options, Box::new(|cc| Ok(Box::new(Av1App::new(cc)))))
+}
