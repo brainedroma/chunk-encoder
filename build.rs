@@ -21,9 +21,11 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor/ffmpeg");
     println!("cargo:rerun-if-changed=vendor/ffprobe");
 
-    // Embed the Windows executable icon (taskbar/app icon). Only compiled on Windows,
-    // so non-Windows targets (e.g. musl cross-build) skip the resource compiler.
-    if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
+    // Embed the Windows executable icon (taskbar/app icon). Gated at compile time with #[cfg]
+    // (not a runtime CARGO_CFG_WINDOWS check) so that non-Windows targets (e.g. Linux or musl
+    // cross-builds) elide the reference entirely and don't require the embed-resource crate.
+    #[cfg(target_os = "windows")]
+    {
         embed_resource::compile("icon.rc", embed_resource::NONE)
             .manifest_optional()
             .expect("failed to embed Windows icon resource");
