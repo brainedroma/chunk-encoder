@@ -1192,7 +1192,24 @@ fn promote_chunk_file(src: &Path, dst: &Path) -> std::io::Result<u64> {
         ));
     }
 
-    // Derive a temp sibling (e.g. chunk_0.mp4 -> chunk_0.tmp.mp4), matching the cleanup convention.
+    // Fast path: a single rename is atomic and avoids copying the (potentially large) chunk. On
+    // WSL /mnt/* (DrvFs/9P NTFS) `fs::copy` calls `fchmod` and `sync_all` calls `fsync`, both of
+    // which return EPERM there; a plain rename sidesteps those entirely. Only when the rename is
+    // not possible do we fall back to the byte-streaming copy below.
+    let renamed = if fs::metadata(dst).is_ok() {
+        // Destination present: remove it first so the rename can take its place.
+        let _ = fs::remove_file(dst);
+        fs::rename(src, dst).is_ok()
+    } else {
+        fs::rename(src, dst).is_ok()
+    };
+    if renamed {
+        return verify_promoted(dst);
+    }
+
+    // Fallback: stream the bytes into a temp sibling without `fs::copy` (no internal `fchmod`),
+    // flush with a tolerant sync, then rename into place. Derive the temp name to match the
+    // cleanup convention.
     let tmp = match dst.file_name().and_then(|n| n.to_str()) {
         Some(name) => match name.rsplit_once('.') {
             Some((stem, ext)) => dst.with_file_name(format!("{}.tmp.{}", stem, ext)),
@@ -1201,20 +1218,35 @@ fn promote_chunk_file(src: &Path, dst: &Path) -> std::io::Result<u64> {
         None => dst.with_file_name("tmp"),
     };
 
-    // Copy to the temp path, flush to disk, then atomically rename into place.
-    fs::copy(src, &tmp)?;
-    fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+    // Stream src -> tmp (avoids `fs::copy`'s internal `fchmod`, which fails with EPERM on WSL).
+    let mut src_file = fs::File::open(src)?;
+    let mut tmp_file = fs::File::create(&tmp)?;
+    let _ = std::io::copy(&mut src_file, &mut tmp_file)?;
+    // Flush to disk, but tolerate EPERM on non-POSIX mounts (WSL Drvfs/NTFS).
+    let _ = tmp_file.sync_all();
+    // Close the handles before renaming (some filesystems reject renaming open files).
+    drop(src_file);
+    drop(tmp_file);
+
     match fs::rename(&tmp, dst) {
         Ok(()) => {}
         Err(_) => {
-            // Rename failed (e.g. target present on Windows): fall back to a direct copy.
+            // Rename failed again (e.g. cross-device or EPERM): stream directly into dst.
             let _ = fs::remove_file(dst);
-            fs::copy(src, dst)?;
-            fs::OpenOptions::new().write(true).open(dst)?.sync_all()?;
+            let mut src_file = fs::File::open(src)?;
+            let mut dst_file = fs::File::create(dst)?;
+            let _ = std::io::copy(&mut src_file, &mut dst_file)?;
+            let _ = dst_file.sync_all();
+            drop(dst_file);
+            drop(src_file);
             let _ = fs::remove_file(&tmp);
         }
     }
 
+    verify_promoted(dst)
+}
+
+fn verify_promoted(dst: &Path) -> std::io::Result<u64> {
     // Verify the promoted file is present and non-empty.
     let final_len = fs::metadata(dst)?.len();
     if final_len == 0 {
