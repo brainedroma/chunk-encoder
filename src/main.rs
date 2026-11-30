@@ -10,6 +10,7 @@ use rfd::FileDialog;
 use eframe::egui::{self, Align, CentralPanel, Color32, Layout, Panel, RichText, Ui, Vec2};
 use crate::ffmpeg::{CmdLog, LogLevel, LiveProgress, StreamInfo};
 use crate::engine::EngineResult;
+use crate::chunk_encode::FilmGrainMode;
 
 mod quality;
 mod engine;
@@ -189,7 +190,8 @@ struct SavedPrefs {
     workers: usize,
     metric_idx: usize,
     target_quality: f32,
-    enable_film_grain: bool,
+    film_grain_mode: FilmGrainMode,
+    film_grain_level: usize,
     ten_bit: bool,
     floor_enabled: bool,
     floor_pct: f32,
@@ -210,7 +212,15 @@ fn load_settings() -> Option<SavedPrefs> {
         workers: v.get("workers").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(2).clamp(1, 8),
         metric_idx: v.get("metric_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(METRIC_LABELS.len() - 1),
         target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(95.0).clamp(70.0, 99.0),
-        enable_film_grain: v.get("enable_film_grain").and_then(|x| x.as_bool()).unwrap_or(false),
+        film_grain_mode: match v.get("film_grain_mode") {
+            Some(m) => serde_json::from_value::<FilmGrainMode>(m.clone()).ok().unwrap_or(FilmGrainMode::Off),
+            None => if v.get("enable_film_grain").and_then(|x| x.as_bool()).unwrap_or(false) {
+                FilmGrainMode::Auto
+            } else {
+                FilmGrainMode::Off
+            },
+        },
+        film_grain_level: v.get("film_grain_level").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(8).clamp(1, 35),
         ten_bit: v.get("ten_bit").and_then(|x| x.as_bool()).unwrap_or(true),
         floor_enabled: v.get("floor_enabled").and_then(|x| x.as_bool()).unwrap_or(false),
         floor_pct: v.get("floor_pct").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(60.0).clamp(10.0, 100.0),
@@ -230,7 +240,8 @@ fn save_settings(p: &SavedPrefs) {
         "workers": p.workers,
         "metric_idx": p.metric_idx,
         "target_quality": p.target_quality,
-        "enable_film_grain": p.enable_film_grain,
+        "film_grain_mode": serde_json::to_value(&p.film_grain_mode).unwrap_or(serde_json::Value::Null),
+        "film_grain_level": p.film_grain_level,
         "ten_bit": p.ten_bit,
         "floor_enabled": p.floor_enabled,
         "floor_pct": p.floor_pct,
@@ -436,7 +447,8 @@ pub struct Av1App {
     format_idx: usize,
     metric_idx: usize,
     target_quality: f32,
-    enable_film_grain: bool,
+    film_grain_mode: FilmGrainMode,
+    film_grain_level: usize,
     ten_bit: bool,
     floor_enabled: bool,
     floor_pct: f32,
@@ -489,18 +501,18 @@ impl Av1App {
         };
         // Restore persisted UI settings from settings.json next to the executable (if present).
         let saved = load_settings();
-        let (encoder_idx, format_idx, target_quality, enable_film_grain, ten_bit, floor_enabled, floor_pct,
+        let (encoder_idx, format_idx, target_quality, film_grain_mode, film_grain_level, ten_bit, floor_enabled, floor_pct,
             theme_dark, preset_idx, workers, batch_output_dir, keep_av1_suffix, skip_existing, saved_prefs) =
             match saved {
                 Some(p) => {
                     let batch_output_dir = if p.batch_output_dir.is_empty() { None } else { Some(PathBuf::from(p.batch_output_dir.clone())) };
-                    (p.encoder_idx, p.format_idx, p.target_quality, p.enable_film_grain, p.ten_bit, p.floor_enabled,
+                    (p.encoder_idx, p.format_idx, p.target_quality, p.film_grain_mode, p.film_grain_level, p.ten_bit, p.floor_enabled,
                         p.floor_pct, p.theme_dark, p.preset_idx, p.workers,
                         batch_output_dir, p.keep_av1_suffix, p.skip_existing, p,
                     )
                 }
                 None => (
-                    0, 0, 95.0, false, true, false, 60.0, false, 1, 2, None, true, true,
+                    0, 0, 95.0, FilmGrainMode::Off, 8, true, false, 60.0, false, 1, 2, None, true, true,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
@@ -508,7 +520,8 @@ impl Av1App {
                         workers: 2,
                         metric_idx,
                         target_quality: 95.0,
-                        enable_film_grain: false,
+                        film_grain_mode: FilmGrainMode::Off,
+                        film_grain_level: 8,
                         ten_bit: true,
                         floor_enabled: false,
                         floor_pct: 60.0,
@@ -541,7 +554,8 @@ impl Av1App {
             format_idx,
             metric_idx,
             target_quality,
-            enable_film_grain,
+            film_grain_mode,
+            film_grain_level,
             ten_bit,
             floor_enabled,
             floor_pct,
@@ -599,7 +613,11 @@ impl Av1App {
         let output = Self::resolved_output(self.source_path.as_str(), CONTAINERS[self.format_idx], &self.output_path);
         let encoder_name = String::from(enc_list[self.encoder_idx].name);
         let tq = f64::from(self.target_quality);
-        let grain = if self.enable_film_grain { crate::chunk_encode::FilmGrainMode::Auto } else { crate::chunk_encode::FilmGrainMode::Off };
+        let grain = match &self.film_grain_mode {
+            FilmGrainMode::Off => FilmGrainMode::Off,
+            FilmGrainMode::Auto => FilmGrainMode::Auto,
+            FilmGrainMode::Fixed(_) => FilmGrainMode::Fixed(self.film_grain_level as u32),
+        };
         let ten_bit = self.ten_bit;
         let frac = if self.floor_enabled { f64::from(self.floor_pct) / 100.0 } else { 0.0 };
         let backend = match self.metric_idx {
@@ -754,7 +772,11 @@ impl Av1App {
         self.cached_result = None;
         let encoder_name = String::from(crate::config::encoders()[self.encoder_idx].name);
         let tq = f64::from(self.target_quality);
-        let grain = if self.enable_film_grain { crate::chunk_encode::FilmGrainMode::Auto } else { crate::chunk_encode::FilmGrainMode::Off };
+        let grain = match &self.film_grain_mode {
+            FilmGrainMode::Off => FilmGrainMode::Off,
+            FilmGrainMode::Auto => FilmGrainMode::Auto,
+            FilmGrainMode::Fixed(_) => FilmGrainMode::Fixed(self.film_grain_level as u32),
+        };
         let ten_bit = self.ten_bit;
         let frac = if self.floor_enabled { f64::from(self.floor_pct) / 100.0 } else { 0.0 };
         let backend = match self.metric_idx {
@@ -817,7 +839,8 @@ impl Av1App {
                 workers: self.workers,
                 metric_idx: self.metric_idx,
                 target_quality: self.target_quality,
-                enable_film_grain: self.enable_film_grain,
+                film_grain_mode: self.film_grain_mode,
+                film_grain_level: self.film_grain_level,
                 ten_bit: self.ten_bit,
                 floor_enabled: self.floor_enabled,
                 floor_pct: self.floor_pct,
@@ -1040,7 +1063,27 @@ impl Av1App {
             egui::ComboBox::from_id_salt("Preset").show_index(h, &mut self.preset_idx, preset_labels.len(), |i| RichText::new(preset_labels[i]));
             h.label("Workers");
             h.add(egui::DragValue::new(&mut self.workers).range(1..=8));
-            h.checkbox(&mut self.enable_film_grain, "Film grain");
+            h.label("Film grain");
+            let mut film_grain_idx = match &self.film_grain_mode {
+                FilmGrainMode::Off => 0,
+                FilmGrainMode::Auto => 1,
+                FilmGrainMode::Fixed(_) => 2,
+            };
+            let grain_labels = ["Off", "Auto (ISO)", "Fixed"];
+            let grain_combo = egui::ComboBox::from_id_salt("FilmGrain")
+                .show_index(h, &mut film_grain_idx, grain_labels.len(), |i| RichText::new(grain_labels[i]));
+            grain_combo.on_hover_text("Auto (ISO) analyzes each scene's sensor/film grain and adjusts SVT-AV1 film-grain per scene dynamically. Fixed uses a constant grain level.");
+            match film_grain_idx {
+                0 => self.film_grain_mode = FilmGrainMode::Off,
+                1 => self.film_grain_mode = FilmGrainMode::Auto,
+                2 => self.film_grain_mode = FilmGrainMode::Fixed(self.film_grain_level as u32),
+                _ => {}
+            }
+            if matches!(self.film_grain_mode, FilmGrainMode::Fixed(_)) {
+                h.label("Grain level");
+                h.add(egui::DragValue::new(&mut self.film_grain_level).range(1..=35));
+                self.film_grain_mode = FilmGrainMode::Fixed(self.film_grain_level as u32);
+            }
             h.checkbox(&mut self.ten_bit, "10-bit");
         });
         // Row 2: quality target. Each slider renders its own (editable) value, so no separate
@@ -1598,7 +1641,8 @@ mod tests {
             workers: 5,
             metric_idx: 2,
             target_quality: 88.5,
-            enable_film_grain: true,
+            film_grain_mode: FilmGrainMode::Fixed(12),
+            film_grain_level: 12,
             ten_bit: false,
             floor_enabled: true,
             floor_pct: 42.0,
@@ -1619,6 +1663,12 @@ mod tests {
         assert_eq!(loaded.workers, 8);
         assert_eq!(loaded.target_quality, 99.0);
         assert_eq!(loaded.encoder_idx, 0);
+
+        // Legacy fallback: an old settings.json with only the boolean flag maps to Auto.
+        let _ = std::fs::write(&path, "{\"enable_film_grain\": true}");
+        let loaded = load_settings().expect("should parse");
+        assert_eq!(loaded.film_grain_mode, FilmGrainMode::Auto);
+        assert_eq!(loaded.film_grain_level, 8);
 
         // Garbage JSON degrades to None (defaults used).
         let _ = std::fs::write(&path, "not json");
@@ -2015,7 +2065,7 @@ Options:
   --metric <vmaf|xpsnr|ssim>  Quality metric (default: from settings.json)
   --floor <PCT>            Minimum bitrate floor percent (enables floor; default: from settings.json)
   --workers <N>            Parallel workers, 1-8 (default: from settings.json)
-   --film-grain <N>         Enable film grain synthesis if N > 0 (0 disables it)
+   --film-grain <N>         Use a fixed film-grain level of N (0 disables, range 1..=35)
    --10bit / --8bit         Force 10-bit (yuv420p10le) or 8-bit (yuv420p) encoding
    --no-av1-suffix          Do not append the _av1 suffix to auto-generated output names
   --no-skip-existing       Re-encode even if the output file already exists
@@ -2160,7 +2210,8 @@ fn run_cli(args: &[String]) -> i32 {
         app.workers = w.clamp(1, 8);
     }
     if let Some(g) = opts.film_grain {
-        app.enable_film_grain = g > 0;
+        app.film_grain_level = g.clamp(1, 35);
+        app.film_grain_mode = if g > 0 { FilmGrainMode::Fixed(app.film_grain_level as u32) } else { FilmGrainMode::Off };
     }
     if let Some(t) = opts.ten_bit {
         app.ten_bit = t;

@@ -887,11 +887,19 @@ fn measure_frame_noise(input: &str, frame_idx: usize, log: &crate::ffmpeg::CmdLo
     if film_grain_mode.is_on() {
         match film_grain_mode {
             FilmGrainMode::Auto => {
+                let mut levels: Vec<u32> = Vec::with_capacity(ranges_owned.len());
                 for r in ranges_owned.iter_mut() {
                     let noise = estimate_chunk_noise(input, r.start_idx, r.end_idx, log);
                     let level = estimate_svtav1_grain(noise);
                     r.grain_level = level;
+                    levels.push(level);
                     crate::ffmpeg::log_push(log, format!("[CHUNK {}] scene noise={:.3} -> film-grain={}", r.start_idx, noise, level));
+                }
+                if !levels.is_empty() {
+                    let min = levels.iter().min().copied().unwrap_or(0);
+                    let max = levels.iter().max().copied().unwrap_or(0);
+                    let avg = levels.iter().sum::<u32>() as f64 / levels.len() as f64;
+                    crate::ffmpeg::log_push(log, format!("[SETUP] scene grain range: {}..{} (avg {:.1})", min, max, avg));
                 }
             }
             FilmGrainMode::Fixed(level) => {
