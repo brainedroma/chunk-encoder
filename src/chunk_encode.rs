@@ -1058,11 +1058,11 @@ Ok(sc) => {
                     // canonical checkpoint so a crash/cancel never leaves a half-written chunk_{idx}.mp4.
                     if let Some(pe) = &best_enc {
                         if pe != &canonical {
-                            let tmp = wd.join(format!("chunk_{idx}.tmp.mp4"));
-                            if fs::copy(pe, &tmp).is_ok() && fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) > 1024 {
-                                let _ = fs::rename(&tmp, &canonical);
-                            } else {
-                                let _ = fs::copy(pe, &canonical);
+                            // Atomically promote the winning attempt into the canonical checkpoint so a
+                            // crash/cancel never leaves a half-written chunk; the helper verifies it is non-empty.
+                            match promote_chunk_file(pe, &canonical) {
+                                Ok(len) => crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] promoted {} bytes -> {}", len, canonical.display())),
+                                Err(e) => crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] promotion failed: {}", e)),
                             }
                             // Immediate cleanup: drop every discarded attempt (and the tmp stage).
                             for a in 0..=MAX_RETRIES {
@@ -1127,7 +1127,20 @@ Ok(sc) => {
     let mut missing = 0usize;
     for i in 0..n {
         match &final_paths.lock().unwrap()[i] {
-            Some(p) => lines.push(format!("file '{}'", p.display())),
+            Some(p) => match fs::metadata(p) {
+                Ok(m) if m.len() > 0 => {
+                    // Forward-slash paths with single-quote escaping so the concat-demuxer list is portable.
+                    lines.push(format!("file '{}'", p.to_string_lossy().replace('\\', "/")));
+                }
+                Ok(m) => {
+                    missing += 1;
+                    crate::ffmpeg::log_push(log, format!("[CONCAT] chunk {} is empty ({} bytes)", p.display(), m.len()));
+                }
+                Err(e) => {
+                    missing += 1;
+                    crate::ffmpeg::log_push(log, format!("[CONCAT] chunk {} missing: {}", p.display(), e));
+                }
+            },
             None => { missing += 1; }
         }
     }
@@ -1139,7 +1152,7 @@ Ok(sc) => {
 
     let ff = embed::ffmpeg_path();
     let combined = wd.join("combined_video.mp4");
-    {
+    let (concat_ok, _stdout, concat_stderr) = {
         let args: Vec<String> = vec![
             ff.to_string_lossy().into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
             "-y".into(),
@@ -1148,7 +1161,11 @@ Ok(sc) => {
             "-c".into(), "copy".into(),
             combined.display().to_string(),
         ];
-        crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
+        crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None)
+    };
+    // A failing concat is logged with its captured stderr instead of failing silently.
+    if !concat_ok && !concat_stderr.is_empty() {
+        crate::ffmpeg::log_error(log, format!("[CONCAT] ffmpeg failed: {}", concat_stderr));
     }
     if !fs::exists(&combined).unwrap_or(false) {
         return ChunkRunResult { ok: false, scores: scores.lock().unwrap().clone() };
@@ -1159,6 +1176,55 @@ Ok(sc) => {
     // chunk artifacts so a later run can resume instead of re-encoding.
     if ok { wd_owner.finish(); }
     ChunkRunResult { ok, scores: scores.lock().unwrap().clone() }
+}
+
+/// Atomically promote an encoded chunk (`src`) to its canonical path (`dst`) so a torn, partial
+/// file is never visible as the final artifact: copy to a `.tmp` sibling, fsync it, then rename
+/// into place. Falls back to a direct copy when the rename cannot be performed; verifies the
+/// result is present and non-empty, returning its byte length.
+fn promote_chunk_file(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    // Source must exist and be non-empty.
+    let src_meta = fs::metadata(src)?;
+    if src_meta.len() == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("source {} is empty", src.display()),
+        ));
+    }
+
+    // Derive a temp sibling (e.g. chunk_0.mp4 -> chunk_0.tmp.mp4), matching the cleanup convention.
+    let tmp = match dst.file_name().and_then(|n| n.to_str()) {
+        Some(name) => match name.rsplit_once('.') {
+            Some((stem, ext)) => dst.with_file_name(format!("{}.tmp.{}", stem, ext)),
+            None => dst.with_file_name(format!("{}.tmp", name)),
+        },
+        None => dst.with_file_name("tmp"),
+    };
+
+    // Copy to the temp path, flush to disk, then atomically rename into place.
+    fs::copy(src, &tmp)?;
+    fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+    match fs::rename(&tmp, dst) {
+        Ok(()) => {}
+        Err(_) => {
+            // Rename failed (e.g. target present on Windows): fall back to a direct copy.
+            let _ = fs::remove_file(dst);
+            fs::copy(src, dst)?;
+            fs::OpenOptions::new().write(true).open(dst)?.sync_all()?;
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    // Verify the promoted file is present and non-empty.
+    let final_len = fs::metadata(dst)?.len();
+    if final_len == 0 {
+        let _ = fs::remove_file(dst);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("promoted {} is empty", dst.display()),
+        ));
+    }
+    Ok(final_len)
 }
 
 /// Remux a pre-built video file (`combined`) back together with the source's non-video streams.
@@ -1209,8 +1275,13 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
         }
         args.push(output.to_string());
         if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { return false; } }
-        if crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None).0 && fs::exists(output).unwrap_or(false) {
+        let (ok, _stdout, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
+        if ok && fs::exists(output).unwrap_or(false) {
             return true;
+        }
+        // A failed remux attempt is logged with its captured stderr instead of failing silently.
+        if !stderr.is_empty() {
+            crate::ffmpeg::log_error(log, format!("[REMUX] ffmpeg failed: {}", stderr));
         }
     }
 

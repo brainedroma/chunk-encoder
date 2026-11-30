@@ -791,6 +791,19 @@ impl Av1App {
 }
 
     impl eframe::App for Av1App {
+        // On window close, mark the run as cancelled and stop active work so no ffmpeg process
+        // leaks when the window goes away — mirrors the Cancel button behavior.
+        fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                self.cancelled.store(true, Ordering::Relaxed);
+                if let Some(reg) = &self.cancel_registry { crate::ffmpeg::kill_active(reg); }
+                let mut q = self.queue.lock().unwrap();
+                for it in q.iter_mut() {
+                    if matches!(it.status, QueueStatus::Pending) { it.status = QueueStatus::Cancelled; }
+                }
+                save_queue_state(&q);
+            }
+        }
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
             let ctx = &ui.ctx();
             ctx.set_theme(if self.theme_dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
@@ -2293,5 +2306,15 @@ fn main() -> eframe::Result {
     {
         native_options.renderer = eframe::Renderer::Glow;
     }
-    eframe::run_native("ChunkEncoder", native_options, Box::new(|cc| Ok(Box::new(Av1App::new(cc)))))
+    let result = eframe::run_native("ChunkEncoder", native_options, Box::new(|cc| Ok(Box::new(Av1App::new(cc)))));
+    // On Linux/WSLg, closing the window (or a compositor broken pipe during teardown) surfaces as a
+    // winit event-loop error rather than a clean return. Treat it as normal shutdown instead of a
+    // spurious failure so the app exits with status 0.
+    #[cfg(target_os = "linux")]
+    if let Err(ref e) = result {
+        if matches!(e, eframe::Error::WinitEventLoop(_)) {
+            return Ok(());
+        }
+    }
+    result
 }
