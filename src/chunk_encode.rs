@@ -151,6 +151,8 @@ pub struct VerifiedChunk {
     pub mean_score: f64,
     pub p5_score: f64,
     pub crf: f64,
+    #[serde(default)]
+    pub grain_level: u32,
 }
 
 impl JobState {
@@ -219,9 +221,9 @@ fn clean_orphan_files(wd: &Path) {
 
 /// Record a verified chunk in the shared job-state ledger and persist it atomically so the next run
 /// can resume instantly (zero recompute).
-fn record_chunk(job_state: &Arc<Mutex<JobState>>, wd: &Path, idx: usize, file_size: u64, frames: usize, mean_score: f64, p5_score: f64, crf: f64) {
+fn record_chunk(job_state: &Arc<Mutex<JobState>>, wd: &Path, idx: usize, file_size: u64, frames: usize, mean_score: f64, p5_score: f64, crf: f64, grain_level: u32) {
     let mut st = job_state.lock().unwrap();
-    st.completed_chunks.insert(idx, VerifiedChunk { file_size, frames, mean_score, p5_score, crf });
+    st.completed_chunks.insert(idx, VerifiedChunk { file_size, frames, mean_score, p5_score, crf, grain_level });
     JobState::save(wd, &st);
 }
 
@@ -807,70 +809,78 @@ pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog) -> Result<ChunkAnalysis
     Ok(ChunkAnalysis { n_frames: frames.len(), duration: total_dur, scenes })
 }
 
-/// Map a per-frame noise metric (0..1, higher = noisier) to an SVT-AV1 film-grain level.
+/// Map a per-frame noise metric (`(1 - SSIM_All) * 100`, higher = noisier) to an SVT-AV1
+/// film-grain level, interpolating linearly within each calibration band.
 pub fn estimate_svtav1_grain(noise_metric: f64) -> u32 {
-    if noise_metric < 0.03 { 0 }
-    else if noise_metric < 0.07 { 6 }
-    else if noise_metric < 0.12 { 14 }
-    else if noise_metric < 0.18 { 24 }
-    else { 30 }
-}
-
-/// Estimate high-frequency spatial noise (photon/ISO grain) in a frame range by comparing each
-/// sampled frame against a Gaussian-blurred copy via SSIM. Returns 0..1 where higher = noisier.
-fn estimate_chunk_noise(input: &str, start: usize, end: usize, log: &crate::ffmpeg::CmdLog) -> f64 {
-    let n = end.saturating_sub(start);
-    if n == 0 { return 0.0; }
-    let indices: Vec<usize> = if n <= 3 {
-        (start..end).collect()
+    let m = noise_metric.max(0.0);
+    let level = if m < 0.25 {
+        0.0
+    } else if m < 0.55 {
+        4.0 + (m - 0.25) / 0.30 * 4.0
+    } else if m < 1.10 {
+        10.0 + (m - 0.55) / 0.55 * 8.0
     } else {
-        vec![start, start + n / 3, start + 2 * n / 3]
+        (20.0 + (m - 1.10) / 9.9 * 15.0).min(35.0)
     };
-    let mut scores: Vec<f64> = Vec::new();
-    for idx in &indices {
-        if let Some(noise) = measure_frame_noise(input, *idx, log) {
-            if noise.is_finite() {
-                scores.push(noise);
-            }
-        }
-    }
-    if scores.is_empty() { return 0.0; }
-    scores.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    // 25th percentile: the worst-case noise in the chunk.
-    let p = ((scores.len() - 1) as f64 * 0.25) as usize;
-    scores[p.min(scores.len() - 1)]
+    level.round() as u32
 }
 
-/// Measure per-frame noise by comparing the frame with a Gaussian-blurred version via SSIM.
-fn measure_frame_noise(input: &str, frame_idx: usize, log: &crate::ffmpeg::CmdLog) -> Option<f64> {
+/// Estimate high-frequency spatial noise (photon/ISO grain) in a chunk by comparing each sampled
+/// frame of its reference clip against a Gaussian-blurred copy via SSIM. Returns `(1 - SSIM_All) * 100`
+/// at the 25th percentile (higher = noisier); 0.0 when nothing could be parsed. Extracts the
+/// reference clip first so the probe decodes a short segment instead of the whole input file.
+fn estimate_ref_noise(input: &str, start: usize, end: usize, ref_path: &Path, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize) -> f64 {
+    if fs::metadata(ref_path).map(|m| m.len()).unwrap_or(0) <= 1024 {
+        extract_reference(input, start, end, ref_path.to_path_buf(), log, cancelled, registry, threads_per_worker);
+    }
+    percentile_25(&probe_clip_noise(ref_path, log))
+}
+
+/// Probe an existing reference clip for per-frame noise via SSIM against a Gaussian-blurred copy.
+/// Runs ffmpeg and parses every `All:` line, returning `(1 - SSIM_All) * 100` for each sampled frame.
+fn probe_clip_noise(ref_path: &Path, log: &crate::ffmpeg::CmdLog) -> Vec<f64> {
     let ff = embed::ffmpeg_path();
-    let fc = format!(
-        "[0:v]select='eq(n\\,{})',setpts=PTS-STARTPTS,split[a][b];[a]gblur=sigma=1.2[bl];[b][bl]ssim=stat=tout",
-        frame_idx
-    );
     let args: Vec<String> = vec![
         ff.to_string_lossy().to_string(),
         "-hide_banner".into(),
-        "-loglevel".into(), "info".into(),
-        "-i".into(), input.into(),
-        "-filter_complex".into(), fc,
+        "-loglevel".into(), "error".into(),
+        "-i".into(), ref_path.to_string_lossy().into(),
+        "-vf".into(), "select='not(mod(n,3))',setpts=PTS-STARTPTS,split[a][b];[a]gblur=sigma=1.2[bl];[b][bl]ssim=stats_file=-".into(),
         "-an".into(), "-f".into(), "null".into(), "-".into(),
     ];
-    let (ok, _, err) = crate::ffmpeg::run_cmd(&args, log);
-    if !ok { return None; }
-    for line in err.lines() {
+    let (ok, stdout, stderr) = crate::ffmpeg::run_cmd(&args, log);
+    if !ok { return Vec::new(); }
+    parse_ssim_noise_metrics(&format!("{}\n{}", stdout, stderr))
+}
+
+/// Parse ffmpeg's per-frame SSIM stats output. For every line containing `All:<score>`, returns the
+/// noise metric `(1 - score) * 100` (higher = noisier).
+fn parse_ssim_noise_metrics(text: &str) -> Vec<f64> {
+    let mut out = Vec::new();
+    for line in text.lines() {
         let up = line.to_uppercase();
         if let Some(pos) = up.find("ALL:") {
-            let rest = &line[pos + 4..].trim_start();
-            let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            if !num.is_empty() {
-                if let Ok(v) = num.parse::<f64>() {
-                    return Some((1.0 - v).clamp(0.0, 1.0));
-                }
+            if let Some(v) = parse_leading_number(&line[pos + 4..]) {
+                out.push((1.0 - v).clamp(0.0, 1.0) * 100.0);
             }
         }
     }
-    None
+    out
+}
+
+/// Parse the leading decimal number of a string, e.g. `"0.967866 (14.93)"` -> `Some(0.967866)`.
+fn parse_leading_number(s: &str) -> Option<f64> {
+    let digits: String = s.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    digits.parse::<f64>().ok()
+}
+
+/// Return the 25th percentile of a slice of values (0.0 for an empty slice).
+fn percentile_25(vals: &[f64]) -> f64 {
+    if vals.is_empty() { return 0.0; }
+    let mut v = vals.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p = ((v.len() - 1) as f64 * 0.25) as usize;
+    v[p.min(v.len() - 1)]
 }
 
 /// Encode an explicit list of ChunkRanges in parallel with per-chunk verification and closed-loop
@@ -882,25 +892,14 @@ fn measure_frame_noise(input: &str, frame_idx: usize, log: &crate::ffmpeg::CmdLo
     if n == 0 {
         return ChunkRunResult::default();
     }
-    // Pre-pass: estimate per-scene noise and set grain_level on each range.
+    // Pre-pass: set the baseline film-grain level on each range. Fixed mode applies the user's level
+    // directly. Auto mode defers per-chunk noise measurement to the workers (on the short reference
+    // clip) so it runs in parallel with encoding instead of up-front over the whole input file.
     let mut ranges_owned: Vec<ChunkRange> = ranges.to_vec();
     if film_grain_mode.is_on() {
         match film_grain_mode {
             FilmGrainMode::Auto => {
-                let mut levels: Vec<u32> = Vec::with_capacity(ranges_owned.len());
-                for r in ranges_owned.iter_mut() {
-                    let noise = estimate_chunk_noise(input, r.start_idx, r.end_idx, log);
-                    let level = estimate_svtav1_grain(noise);
-                    r.grain_level = level;
-                    levels.push(level);
-                    crate::ffmpeg::log_push(log, format!("[CHUNK {}] scene noise={:.3} -> film-grain={}", r.start_idx, noise, level));
-                }
-                if !levels.is_empty() {
-                    let min = levels.iter().min().copied().unwrap_or(0);
-                    let max = levels.iter().max().copied().unwrap_or(0);
-                    let avg = levels.iter().sum::<u32>() as f64 / levels.len() as f64;
-                    crate::ffmpeg::log_push(log, format!("[SETUP] scene grain range: {}..{} (avg {:.1})", min, max, avg));
-                }
+                crate::ffmpeg::log_push(log, "[SETUP] film-grain auto — measuring noise per chunk".into());
             }
             FilmGrainMode::Fixed(level) => {
                 for r in ranges_owned.iter_mut() {
@@ -1029,6 +1028,29 @@ fn measure_frame_noise(input: &str, frame_idx: usize, log: &crate::ffmpeg::CmdLo
                             crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] state.json entry present but canonical missing — re-encoding"));
                         }
                     }
+                    // Determine this chunk's film-grain level. Auto mode measures high-frequency noise on
+                    // the reference clip and calibrates a level; Fixed uses the user's value; Off stays 0.
+                    let grain: u32 = match &film_grain_mode {
+                        FilmGrainMode::Fixed(level) => *level,
+                        FilmGrainMode::Off => 0,
+                        FilmGrainMode::Auto => {
+                            // Reuse the level persisted for this chunk when its on-disk file still matches
+                            // (instant resume / unchanged cache); otherwise probe the reference clip.
+                            let reuse = match (job_state.lock().unwrap().completed_chunks.get(&idx), fs::metadata(&canonical)) {
+                                (Some(rec), Ok(m)) if m.len() == rec.file_size && rec.frames == expected_frames => Some(rec.grain_level),
+                                _ => None,
+                            };
+                            match reuse {
+                                Some(level) => level,
+                                None => {
+                                    let noise = estimate_ref_noise(input, r.start_idx, r.end_idx, &ref_path, log, cancelled, registry, threads_per_worker);
+                                    let level = estimate_svtav1_grain(noise);
+                                    crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] scene noise={:.3} -> film-grain={level}", noise));
+                                    level
+                                }
+                            }
+                        }
+                    };
                     if best_enc.is_none() {
                         // Frame-count integrity: only reuse the cached chunk when its decoded
                         // frame/packet count exactly matches the expected scene length.
@@ -1039,7 +1061,7 @@ fn measure_frame_noise(input: &str, frame_idx: usize, log: &crate::ffmpeg::CmdLo
                                         best_enc = Some(canonical.clone());
                                         did_accept = true;
                                         crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] Resuming from cached chunk ({} bytes, {} frames)", m.len(), expected_frames));
-                                        if r.grain_level == 0 {
+                                        if grain == 0 {
                                             let have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024
                                                 || extract_reference(input, r.start_idx, r.end_idx, ref_path.clone(), log, cancelled, registry, threads_per_worker);
                                             if have_ref {
@@ -1059,7 +1081,7 @@ fn measure_frame_noise(input: &str, frame_idx: usize, log: &crate::ffmpeg::CmdLo
                                         if let Ok(mm) = fs::metadata(&canonical) {
                                             let mean = best_score.as_ref().map(|s| s.mean).unwrap_or(0.0);
                                             let p5 = best_score.as_ref().map(|s| s.p5).unwrap_or(0.0);
-                                            record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, r.crf as f64);
+                                            record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, r.crf as f64, grain);
                                         }
                                         crf_history.record(r.crf as f64);
                                     }
@@ -1076,7 +1098,7 @@ fn measure_frame_noise(input: &str, frame_idx: usize, log: &crate::ffmpeg::CmdLo
                     let will_encode = best_enc.is_none();
                     if best_enc.is_none() {
                         // Reference segment must exist before the first verification.
-                        let _have_ref = r.grain_level == 0 && extract_reference(input, r.start_idx, r.end_idx, ref_path.clone(), log, cancelled, registry, threads_per_worker);
+                        let _have_ref = grain == 0 && (fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024 || extract_reference(input, r.start_idx, r.end_idx, ref_path.clone(), log, cancelled, registry, threads_per_worker));
                         // Warm-start the initial CRF from the rolling mean of recent winning CRFs, blended
                         // with this chunk's relative scene-complexity offset vs. the base CRF.
                         let base_crf = quality_to_crf(target_quality) as f64;
@@ -1095,7 +1117,7 @@ fn measure_frame_noise(input: &str, frame_idx: usize, log: &crate::ffmpeg::CmdLo
                           progress.lock().unwrap().set_current_attempt(a as u32 + 1);
                          let enc_path = wd.join(format!("chunk_{idx}_{a}.mp4"));
                             last_enc = Some(enc_path.clone());
-                          let ok = encode_one(input, encoder, r.start_idx, r.end_idx, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, &hdr, &preset_args, threads_per_worker, r.grain_level);
+                          let ok = encode_one(input, encoder, r.start_idx, r.end_idx, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, &hdr, &preset_args, threads_per_worker, grain);
                                 // (attempt progress is recorded via log_push/log_retry below)
                             // Cancel check right after encoding.
                             if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { cancelled_mid = true; break; } }
@@ -1104,7 +1126,7 @@ fn measure_frame_noise(input: &str, frame_idx: usize, log: &crate::ffmpeg::CmdLo
                         }
                         
                         // Film-grain synthesis shifts pixel alignment (can lower VMAF/SSIM scores), so we accept the first successfully-encoded chunk instead of driving a closed-loop retry against reference frames.
-                        if r.grain_level > 0 {
+                        if grain > 0 {
                             best_score = None;
                             best_enc = Some(enc_path.clone());
                             did_accept = true;
@@ -1203,7 +1225,7 @@ Ok(sc) => {
                             if let Ok(mm) = fs::metadata(&canonical) {
                                 let mean = best_score.as_ref().map(|s| s.mean).unwrap_or(0.0);
                                 let p5 = best_score.as_ref().map(|s| s.p5).unwrap_or(0.0);
-                                record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, cur_crf);
+                                record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, cur_crf, grain);
                             }
                         }
                     }
@@ -1771,7 +1793,7 @@ use std::sync::{Arc, Mutex};
         // ledger intact — this is what makes instant resume work across runs.
         let mut state = super::current_job_state(
             "G:\\av1test\\tA.mp4", "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
-        state.completed_chunks.insert(0, super::VerifiedChunk { file_size: 12345, frames: 48, mean_score: 91.5, p5_score: 70.0, crf: 26.0 });
+        state.completed_chunks.insert(0, super::VerifiedChunk { file_size: 12345, frames: 48, mean_score: 91.5, p5_score: 70.0, crf: 26.0, grain_level: 12 });
         let json = serde_json::to_string_pretty(&state).unwrap();
         let parsed: super::JobState = serde_json::from_str(&json).expect("deserialization failed");
         assert_eq!(parsed.completed_chunks.len(), 1);
@@ -1781,6 +1803,7 @@ use std::sync::{Arc, Mutex};
         assert!((rec.mean_score - 91.5).abs() < 1e-6);
         assert!((rec.p5_score - 70.0).abs() < 1e-6);
         assert!((rec.crf - 26.0).abs() < 1e-6);
+        assert_eq!(rec.grain_level, 12);
         // The fingerprint (8 job-identity fields) must survive the round-trip too.
         assert!(parsed.matches_job_params(&state), "fingerprint must round-trip");
     }
@@ -1827,7 +1850,7 @@ use std::sync::{Arc, Mutex};
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let size = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
             let frames = r.end_idx.saturating_sub(r.start_idx);
-            state.completed_chunks.insert(i, super::VerifiedChunk { file_size: size, frames, mean_score: 0.0, p5_score: 0.0, crf: r.crf as f64 });
+            state.completed_chunks.insert(i, super::VerifiedChunk { file_size: size, frames, mean_score: 0.0, p5_score: 0.0, crf: r.crf as f64, grain_level: 0 });
         }
         super::JobState::save(&wd, &state);
 
@@ -1847,6 +1870,31 @@ use std::sync::{Arc, Mutex};
         // No chunk should fall through to the verify-based resume path on a clean instant resume.
         let fallback_lines = dump.lines().filter(|l| l.contains("Resuming from cached chunk")).count();
         assert_eq!(fallback_lines, 0, "no chunk should go through the verify-based resume path");
+    }
+
+    #[test]
+    fn ssim_noise_metrics_parse_and_calibrate() {
+        // A realistic per-frame SSIM stats line as emitted by `ssim=stats_file=-`.
+        let text = "n:1 Y:0.953276 U:0.997206 V:0.996887 All:0.967866 (14.930368)";
+        let metrics = super::parse_ssim_noise_metrics(text);
+        assert_eq!(metrics.len(), 1);
+        assert!((metrics[0] - ((1.0 - 0.967866) * 100.0)).abs() < 1e-6);
+        // Empty / non-matching lines are ignored.
+        assert!(super::parse_ssim_noise_metrics("").is_empty());
+        assert!(super::parse_ssim_noise_metrics("n/a\nno score here").is_empty());
+
+        // Calibration: below the light-noise threshold maps to off; band boundaries map linearly.
+        assert_eq!(super::estimate_svtav1_grain(0.0), 0);
+        assert_eq!(super::estimate_svtav1_grain(0.24), 0);
+        assert_eq!(super::estimate_svtav1_grain(0.25), 4);
+        assert_eq!(super::estimate_svtav1_grain(0.55), 10);
+        assert_eq!(super::estimate_svtav1_grain(1.10), 20);
+        assert_eq!(super::estimate_svtav1_grain(11.0), 35);
+        assert_eq!(super::estimate_svtav1_grain(100.0), 35);
+
+        // Percentile behavior.
+        assert!((super::percentile_25(&vec![0.0, 0.2, 0.4, 0.6, 0.8]) - 0.2).abs() < 1e-9);
+        assert_eq!(super::percentile_25(&[]), 0.0);
     }
 
 }
