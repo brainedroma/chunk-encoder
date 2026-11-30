@@ -48,13 +48,32 @@ pub struct ChunkAnalysis {
     pub scenes: Vec<ChunkScene>,
 }
 
+/// Per-scene film grain synthesis mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub enum FilmGrainMode {
+    #[default]
+    Auto,
+    Off,
+    Fixed(u32),
+}
+
+impl FilmGrainMode {
+    /// True when grain synthesis should be applied (Auto or Fixed).
+    pub fn is_on(&self) -> bool {
+        !matches!(self, FilmGrainMode::Off)
+    }
+}
+
 /// One half-open frame-index range to encode at a given CRF (initial value; retries adjust it).
+#[derive(Clone)]
 pub struct ChunkRange {
     pub start_idx: usize,
     pub end_idx: usize,
     pub crf: u32,
     /// Seconds (from real pts_time), needed to measure per-chunk output bitrate.
     pub duration_s: f64,
+    /// SVT-AV1 film-grain level (0 = off). Set during the noise-estimation pre-pass.
+    pub grain_level: u32,
 }
 
 const SCORE_THRESHOLD: f64 = 4.0;   // real cuts are high outliers (~>=4); uniform motion stays low
@@ -115,7 +134,7 @@ pub struct JobState {
     pub preset_args: Vec<String>,
     pub target_quality: f64,
     pub min_bitrate_fraction: f64,
-    pub enable_film_grain: bool,
+    pub film_grain_mode: FilmGrainMode,
     pub ten_bit: bool,
     /// Chunks verified in previous runs, keyed by chunk index. Persisted so a resumed run can skip
     /// both `extract_reference` and the VMAF/SSIM verification for these chunks (zero recompute).
@@ -145,7 +164,7 @@ impl JobState {
             "preset_args": self.preset_args,
             "target_quality": self.target_quality,
             "min_bitrate_fraction": self.min_bitrate_fraction,
-            "enable_film_grain": self.enable_film_grain,
+            "film_grain_mode": self.film_grain_mode,
             "ten_bit": self.ten_bit,
         })
     }
@@ -167,7 +186,7 @@ impl JobState {
 }
 
 /// Build the JobState for the current run from the given parameters + on-disk input size.
-fn current_job_state(input: &str, encoder: &str, preset_args: &[String], target_quality: f64, min_bitrate_fraction: f64, enable_film_grain: bool, ten_bit: bool) -> JobState {
+fn current_job_state(input: &str, encoder: &str, preset_args: &[String], target_quality: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool) -> JobState {
     let input_size = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
     JobState {
         input_path: input.to_string(),
@@ -176,7 +195,7 @@ fn current_job_state(input: &str, encoder: &str, preset_args: &[String], target_
         preset_args: preset_args.to_vec(),
         target_quality,
         min_bitrate_fraction,
-        enable_film_grain,
+        film_grain_mode,
         ten_bit,
         completed_chunks: std::collections::BTreeMap::new(),
     }
@@ -513,7 +532,7 @@ fn encoder_flags(encoder: &str, crf: u32) -> Vec<String> {
 }
 
 /// Encode one scene (frames [start..end)) to `out` using frame-exact trim. Video only.
-fn encode_one(input: &str, encoder: &str, start: usize, end: usize, crf: u32, out: PathBuf, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], threads_per_worker: usize) -> bool {
+fn encode_one(input: &str, encoder: &str, start: usize, end: usize, crf: u32, out: PathBuf, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], threads_per_worker: usize, grain_level: u32) -> bool {
     let ff = embed::ffmpeg_path();
     let mut a: Vec<String> = vec![
         ff.to_string_lossy().into(),
@@ -525,7 +544,7 @@ fn encode_one(input: &str, encoder: &str, start: usize, end: usize, crf: u32, ou
         "-c:v".into(), encoder.into(),
     ];
     if encoder == "libsvtav1" {
-        for p in &svtav1_params(preset_args, threads_per_worker, hdr) { a.push(p.clone()); }
+        for p in &svtav1_params(preset_args, threads_per_worker, hdr, grain_level) { a.push(p.clone()); }
     } else {
         for p in preset_args { a.push(p.clone()); }
     }
@@ -630,7 +649,7 @@ pub fn physical_core_count() -> usize {
 /// thread count into the params string (SVT-AV1 per-thread worker count). If an existing
 /// `-svtav1-params` entry is present its value is extended with `:lp=...` (unless already set);
 /// otherwise a fresh `-svtav1-params lp=...` pair is appended.
-fn svtav1_params(preset_args: &[String], threads: usize, hdr: &crate::ffmpeg::HdrMetadata) -> Vec<String> {
+fn svtav1_params(preset_args: &[String], threads: usize, hdr: &crate::ffmpeg::HdrMetadata, grain_level: u32) -> Vec<String> {
     let mut out: Vec<String> = preset_args.iter().cloned().collect();
     let hdr_flags: Vec<String> = hdr.svtav1_flags();
     match out.iter().position(|a| a == "-svtav1-params") {
@@ -651,6 +670,12 @@ fn svtav1_params(preset_args: &[String], threads: usize, hdr: &crate::ffmpeg::Hd
                     frags.push(flag.clone());
                 }
             }
+            // Inject per-scene film grain (overrides any preset-level setting).
+            if grain_level > 0 {
+                frags.retain(|f| !f.starts_with("film-grain=") && !f.starts_with("film-grain-denoise="));
+                frags.push(format!("film-grain={grain_level}"));
+                frags.push("film-grain-denoise=0".to_string());
+            }
             let merged = frags.join(":");
             if let Some(n) = out.get_mut(i + 1) {
                 *n = merged;
@@ -664,6 +689,10 @@ fn svtav1_params(preset_args: &[String], threads: usize, hdr: &crate::ffmpeg::Hd
                 if !frags.iter().any(|f| f == flag) {
                     frags.push(flag.clone());
                 }
+            }
+            if grain_level > 0 {
+                frags.push(format!("film-grain={grain_level}"));
+                frags.push("film-grain-denoise=0".to_string());
             }
             out.push("-svtav1-params".into());
             out.push(frags.join(":"));
@@ -778,18 +807,105 @@ pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog) -> Result<ChunkAnalysis
     Ok(ChunkAnalysis { n_frames: frames.len(), duration: total_dur, scenes })
 }
 
+/// Map a per-frame noise metric (0..1, higher = noisier) to an SVT-AV1 film-grain level.
+pub fn estimate_svtav1_grain(noise_metric: f64) -> u32 {
+    if noise_metric < 0.03 { 0 }
+    else if noise_metric < 0.07 { 6 }
+    else if noise_metric < 0.12 { 14 }
+    else if noise_metric < 0.18 { 24 }
+    else { 30 }
+}
+
+/// Estimate high-frequency spatial noise (photon/ISO grain) in a frame range by comparing each
+/// sampled frame against a Gaussian-blurred copy via SSIM. Returns 0..1 where higher = noisier.
+fn estimate_chunk_noise(input: &str, start: usize, end: usize, log: &crate::ffmpeg::CmdLog) -> f64 {
+    let n = end.saturating_sub(start);
+    if n == 0 { return 0.0; }
+    let indices: Vec<usize> = if n <= 3 {
+        (start..end).collect()
+    } else {
+        vec![start, start + n / 3, start + 2 * n / 3]
+    };
+    let mut scores: Vec<f64> = Vec::new();
+    for idx in &indices {
+        if let Some(noise) = measure_frame_noise(input, *idx, log) {
+            if noise.is_finite() {
+                scores.push(noise);
+            }
+        }
+    }
+    if scores.is_empty() { return 0.0; }
+    scores.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // 25th percentile: the worst-case noise in the chunk.
+    let p = ((scores.len() - 1) as f64 * 0.25) as usize;
+    scores[p.min(scores.len() - 1)]
+}
+
+/// Measure per-frame noise by comparing the frame with a Gaussian-blurred version via SSIM.
+fn measure_frame_noise(input: &str, frame_idx: usize, log: &crate::ffmpeg::CmdLog) -> Option<f64> {
+    let ff = embed::ffmpeg_path();
+    let fc = format!(
+        "[0:v]select='eq(n\\,{})',setpts=PTS-STARTPTS,split[a][b];[a]gblur=sigma=1.2[bl];[b][bl]ssim=stat=tout",
+        frame_idx
+    );
+    let args: Vec<String> = vec![
+        ff.to_string_lossy().to_string(),
+        "-hide_banner".into(),
+        "-loglevel".into(), "info".into(),
+        "-i".into(), input.into(),
+        "-filter_complex".into(), fc,
+        "-an".into(), "-f".into(), "null".into(), "-".into(),
+    ];
+    let (ok, _, err) = crate::ffmpeg::run_cmd(&args, log);
+    if !ok { return None; }
+    for line in err.lines() {
+        let up = line.to_uppercase();
+        if let Some(pos) = up.find("ALL:") {
+            let rest = &line[pos + 4..].trim_start();
+            let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            if !num.is_empty() {
+                if let Ok(v) = num.parse::<f64>() {
+                    return Some((1.0 - v).clamp(0.0, 1.0));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Encode an explicit list of ChunkRanges in parallel with per-chunk verification and closed-loop
 /// retry, then join via concat demuxer and remux with the source's non-video streams into `output`.
-    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, enable_film_grain: bool, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String]) -> ChunkRunResult {
+    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String]) -> ChunkRunResult {
     let wd_owner = new_workdir(output);
     let wd = wd_owner.path.clone();
     let n = ranges.len();
     if n == 0 {
         return ChunkRunResult::default();
     }
+    // Pre-pass: estimate per-scene noise and set grain_level on each range.
+    let mut ranges_owned: Vec<ChunkRange> = ranges.to_vec();
+    if film_grain_mode.is_on() {
+        match film_grain_mode {
+            FilmGrainMode::Auto => {
+                for r in ranges_owned.iter_mut() {
+                    let noise = estimate_chunk_noise(input, r.start_idx, r.end_idx, log);
+                    let level = estimate_svtav1_grain(noise);
+                    r.grain_level = level;
+                    crate::ffmpeg::log_push(log, format!("[CHUNK {}] scene noise={:.3} -> film-grain={}", r.start_idx, noise, level));
+                }
+            }
+            FilmGrainMode::Fixed(level) => {
+                for r in ranges_owned.iter_mut() {
+                    r.grain_level = level;
+                }
+                crate::ffmpeg::log_push(log, format!("[SETUP] film-grain fixed level={level}"));
+            }
+            FilmGrainMode::Off => {}
+        }
+    }
     // Job-state fingerprint: validate cached chunks against encoding parameters + input identity
     // before resuming; clear the stale cache when anything changed and write state.json atomically.
-    let mut current_state = current_job_state(input, encoder, preset_args, target_quality, min_bitrate_fraction, enable_film_grain, ten_bit);
+    let mut current_state = current_job_state(input, encoder, preset_args, target_quality, min_bitrate_fraction, film_grain_mode, ten_bit);
     let state_path = wd.join("state.json");
     // Resume only when the input/encoder/quality fingerprint matches. Parse the persisted ledger so
     // we can trust its completed_chunks (a richer ledger never invalidates an otherwise-matching job).
@@ -825,7 +941,7 @@ pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog) -> Result<ChunkAnalysis
     // the chronological chunk index so concat/resume ordering stays 0..n.
     let mut schedule: Vec<usize> = (0..n).collect();
     schedule.sort_by(|&a, &b| {
-        ranges[b].duration_s.total_cmp(&ranges[a].duration_s)
+        ranges_owned[b].duration_s.total_cmp(&ranges_owned[a].duration_s)
             .then_with(|| a.cmp(&b))
     });
     // Per-chunk bitrate floor: never compress below this fraction of source average bitrate.
@@ -870,7 +986,7 @@ pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog) -> Result<ChunkAnalysis
                     // Stop starting new chunks once cancelled.
                     if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { break; } }
                     let idx = schedule[pos];
-                    let r = &ranges[idx];
+                    let r = &ranges_owned[idx];
                     // Reference segment (exact same trim+setpts filter as the encoded chunk).
                     let ref_path = wd.join(format!("ref_{idx}.mp4"));
                     // Canonical chunk path used for checkpoint/resume across runs.
@@ -915,7 +1031,7 @@ pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog) -> Result<ChunkAnalysis
                                         best_enc = Some(canonical.clone());
                                         did_accept = true;
                                         crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] Resuming from cached chunk ({} bytes, {} frames)", m.len(), expected_frames));
-                                        if !enable_film_grain {
+                                        if r.grain_level == 0 {
                                             let have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024
                                                 || extract_reference(input, r.start_idx, r.end_idx, ref_path.clone(), log, cancelled, registry, threads_per_worker);
                                             if have_ref {
@@ -952,7 +1068,7 @@ pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog) -> Result<ChunkAnalysis
                     let will_encode = best_enc.is_none();
                     if best_enc.is_none() {
                         // Reference segment must exist before the first verification.
-                        let _have_ref = !enable_film_grain && extract_reference(input, r.start_idx, r.end_idx, ref_path.clone(), log, cancelled, registry, threads_per_worker);
+                        let _have_ref = r.grain_level == 0 && extract_reference(input, r.start_idx, r.end_idx, ref_path.clone(), log, cancelled, registry, threads_per_worker);
                         // Warm-start the initial CRF from the rolling mean of recent winning CRFs, blended
                         // with this chunk's relative scene-complexity offset vs. the base CRF.
                         let base_crf = quality_to_crf(target_quality) as f64;
@@ -971,7 +1087,7 @@ pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog) -> Result<ChunkAnalysis
                           progress.lock().unwrap().set_current_attempt(a as u32 + 1);
                          let enc_path = wd.join(format!("chunk_{idx}_{a}.mp4"));
                             last_enc = Some(enc_path.clone());
-                          let ok = encode_one(input, encoder, r.start_idx, r.end_idx, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, &hdr, &preset_args, threads_per_worker);
+                          let ok = encode_one(input, encoder, r.start_idx, r.end_idx, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, &hdr, &preset_args, threads_per_worker, r.grain_level);
                                 // (attempt progress is recorded via log_push/log_retry below)
                             // Cancel check right after encoding.
                             if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { cancelled_mid = true; break; } }
@@ -980,7 +1096,7 @@ pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog) -> Result<ChunkAnalysis
                         }
                         
                         // Film-grain synthesis shifts pixel alignment (can lower VMAF/SSIM scores), so we accept the first successfully-encoded chunk instead of driving a closed-loop retry against reference frames.
-                        if enable_film_grain {
+                        if r.grain_level > 0 {
                             best_score = None;
                             best_enc = Some(enc_path.clone());
                             did_accept = true;
@@ -1321,7 +1437,7 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
 }
 
 /// Encode the entire input at a CRF (no trim), then remux non-video streams into `output`.
-pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String]) -> bool {
+pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], grain_level: u32) -> bool {
     let wd_owner = new_workdir(output);
     let wd = wd_owner.path.clone();
     let ff = embed::ffmpeg_path();
@@ -1339,7 +1455,7 @@ pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log
             "-c:v".into(), encoder.into(),
         ];
         if encoder == "libsvtav1" {
-            for p in &svtav1_params(preset_args, threads, hdr) { a.push(p.clone()); }
+            for p in &svtav1_params(preset_args, threads, hdr, grain_level) { a.push(p.clone()); }
         } else {
             for p in preset_args { a.push(p.clone()); }
         }
@@ -1364,7 +1480,7 @@ pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log
     #[cfg(test)]
     mod tests {
 use std::sync::{Arc, Mutex};
-    use super::ChunkRange;
+    use super::{ChunkRange, FilmGrainMode};
 
     #[test]
     fn warm_start_crf_and_adaptive_tolerance_work() {
@@ -1401,7 +1517,7 @@ use std::sync::{Arc, Mutex};
 
         // Mirror the app's default target-quality -> CRF mapping.
         let crf = crate::chunk_encode::quality_to_crf(90.0);
-        let ok = crate::chunk_encode::encode_whole_file(input, output, "libsvtav1", crf, &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[]);
+        let ok = crate::chunk_encode::encode_whole_file(input, output, "libsvtav1", crf, &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 0);
         let dump = if !ok {
             log.lock().unwrap()
                 .entries
@@ -1489,7 +1605,7 @@ use std::sync::{Arc, Mutex};
             ok_ref,
             std::fs::metadata(&refp).map(|m| m.is_file()).unwrap_or(false)
         );
-        super::encode_one(input, "libsvtav1", 0, 52, 31, encp.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1);
+        super::encode_one(input, "libsvtav1", 0, 52, 31, encp.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0);
         println!("ENC enc_exists={}", std::fs::metadata(&encp).map(|m| m.is_file()).unwrap_or(false));
         match crate::quality::verify_chunk(
             &encp.to_string_lossy(),
@@ -1532,6 +1648,7 @@ use std::sync::{Arc, Mutex};
             end_idx: sc.end_idx,
             crf: initial_crf,
             duration_s: sc.duration_s,
+            grain_level: 0,
         }).collect();
         let backend = crate::quality::detect_metric_backend(&log);
         let output = "G:\\av1test\\_codegen_chunk_e2e.mp4";
@@ -1547,7 +1664,7 @@ use std::sync::{Arc, Mutex};
             .unwrap_or(0.0);
 
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, false, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress.clone(), 2, 1, None, None, &[],
+            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress.clone(), 2, 1, None, None, &[],
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -1586,6 +1703,7 @@ use std::sync::{Arc, Mutex};
             end_idx: sc.end_idx,
             crf: initial_crf,
             duration_s: sc.duration_s,
+            grain_level: 0,
         }).collect();
         let backend = crate::quality::detect_metric_backend(&log);
         let output = "G:\\av1test\\_codegen_resume_test.mp4";
@@ -1605,18 +1723,18 @@ use std::sync::{Arc, Mutex};
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let refp = wd.join(format!("ref_{i}.mp4"));
-            assert!(super::encode_one(input, "libsvtav1", r.start_idx, r.end_idx, initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1), "pre-encode failed for chunk {i}");
+            assert!(super::encode_one(input, "libsvtav1", r.start_idx, r.end_idx, initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0), "pre-encode failed for chunk {i}");
             assert!(std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0) > 1024, "cached chunk too small");
             assert!(super::extract_reference(input, r.start_idx, r.end_idx, refp, &log, None, None, 1), "pre-reference failed for chunk {i}");
         }
         // Write the matching job-state fingerprint so the resume run keeps (rather than clears) the cache.
-        let state = super::current_job_state(input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, false, false);
+        let state = super::current_job_state(input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
         let _ = std::fs::write(wd.join("state.json"), serde_json::to_string_pretty(&state.to_json()).unwrap());
 
         // Second run over the same ranges must resume from the cached chunks and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, false, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
+            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -1644,7 +1762,7 @@ use std::sync::{Arc, Mutex};
         // state.json must survive a serialize/deserialize round-trip with the completed_chunks
         // ledger intact — this is what makes instant resume work across runs.
         let mut state = super::current_job_state(
-            "G:\\av1test\\tA.mp4", "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, false, false);
+            "G:\\av1test\\tA.mp4", "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
         state.completed_chunks.insert(0, super::VerifiedChunk { file_size: 12345, frames: 48, mean_score: 91.5, p5_score: 70.0, crf: 26.0 });
         let json = serde_json::to_string_pretty(&state).unwrap();
         let parsed: super::JobState = serde_json::from_str(&json).expect("deserialization failed");
@@ -1674,6 +1792,7 @@ use std::sync::{Arc, Mutex};
             end_idx: sc.end_idx,
             crf: initial_crf,
             duration_s: sc.duration_s,
+            grain_level: 0,
         }).collect();
         let backend = crate::quality::detect_metric_backend(&log);
         let output = "G:\\av1test\\_codegen_instant_resume_test.mp4";
@@ -1692,10 +1811,10 @@ use std::sync::{Arc, Mutex};
         std::fs::create_dir_all(&wd).ok();
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
-            assert!(super::encode_one(input, "libsvtav1", r.start_idx, r.end_idx, initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1), "pre-encode failed for chunk {i}");
+            assert!(super::encode_one(input, "libsvtav1", r.start_idx, r.end_idx, initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0), "pre-encode failed for chunk {i}");
             assert!(std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0) > 1024, "cached chunk too small");
         }
-        let mut state = super::current_job_state(input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, false, false);
+        let mut state = super::current_job_state(input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let size = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
@@ -1708,7 +1827,7 @@ use std::sync::{Arc, Mutex};
         // VMAF verification) and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, false, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
+            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))

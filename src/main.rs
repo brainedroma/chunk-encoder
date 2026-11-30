@@ -599,7 +599,7 @@ impl Av1App {
         let output = Self::resolved_output(self.source_path.as_str(), CONTAINERS[self.format_idx], &self.output_path);
         let encoder_name = String::from(enc_list[self.encoder_idx].name);
         let tq = f64::from(self.target_quality);
-        let grain = self.enable_film_grain;
+        let grain = if self.enable_film_grain { crate::chunk_encode::FilmGrainMode::Auto } else { crate::chunk_encode::FilmGrainMode::Off };
         let ten_bit = self.ten_bit;
         let frac = if self.floor_enabled { f64::from(self.floor_pct) / 100.0 } else { 0.0 };
         let backend = match self.metric_idx {
@@ -754,7 +754,7 @@ impl Av1App {
         self.cached_result = None;
         let encoder_name = String::from(crate::config::encoders()[self.encoder_idx].name);
         let tq = f64::from(self.target_quality);
-        let grain = self.enable_film_grain;
+        let grain = if self.enable_film_grain { crate::chunk_encode::FilmGrainMode::Auto } else { crate::chunk_encode::FilmGrainMode::Off };
         let ten_bit = self.ten_bit;
         let frac = if self.floor_enabled { f64::from(self.floor_pct) / 100.0 } else { 0.0 };
         let backend = match self.metric_idx {
@@ -1453,7 +1453,7 @@ fn run_queue_worker(
     encoder_name: String,
     target_quality: f64,
     min_bitrate_fraction: f64,
-    grain: bool,
+    grain: crate::chunk_encode::FilmGrainMode,
     ten_bit: bool,
     backend: quality::MetricBackend,
     metric_label: String,

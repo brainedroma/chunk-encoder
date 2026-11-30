@@ -50,7 +50,7 @@ pub fn run_workflow(
     encoder_in: &str,
     target_quality: f64,
     min_bitrate_fraction: f64,
-    enable_film_grain: bool,
+    film_grain_mode: crate::chunk_encode::FilmGrainMode,
     ten_bit: bool,
     backend: MetricBackend,
     log: &crate::ffmpeg::CmdLog,
@@ -124,7 +124,7 @@ pub fn run_workflow(
         scene_crf.push(crf);
         crate::ffmpeg::log_push(log, "[PHASE] Encoding entire file".to_string());
         { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding entire file".into(); }
-        let ok = chunk_encode::encode_whole_file(input, output, &encoder, crf, log, cancelled, registry, ten_bit, &hdr, &preset_args);
+        let ok = chunk_encode::encode_whole_file(input, output, &encoder, crf, log, cancelled, registry, ten_bit, &hdr, &preset_args, 0);
         if ok {
             ok_passes += 1;
         }
@@ -153,15 +153,15 @@ pub fn run_workflow(
          let scene_crfs: Vec<u32> = analysis.crfs_at_base(initial_crf as f64);
           let ranges: Vec<chunk_encode::ChunkRange> = analysis.scenes.iter()
               .zip(scene_crfs.iter())
-              .map(|(sc, crf)| chunk_encode::ChunkRange { start_idx: sc.start_idx, end_idx: sc.end_idx, crf: *crf, duration_s: sc.duration_s })
+              .map(|(sc, crf)| chunk_encode::ChunkRange { start_idx: sc.start_idx, end_idx: sc.end_idx, crf: *crf, duration_s: sc.duration_s, grain_level: 0 })
               .collect();
          scene_crf = scene_crfs.clone();
 
          crate::ffmpeg::log_push(log, "[PHASE] Encoding & checking scenes".to_string());
          { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding & checking scenes".into(); }
-           let res = chunk_encode::run_chunked(
-                 input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, enable_film_grain, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args,
-           );
+            let res = chunk_encode::run_chunked(
+                  input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args,
+            );
         if res.ok {
             ok_passes += 1;
         }
@@ -181,7 +181,7 @@ pub fn run_workflow(
         for (i, sc) in res.scores.iter().enumerate() {
             let smean = match sc { Some(s) => s.mean, None => 0.0 };
             let sp5 = match sc { Some(s) => s.p5, None => 0.0 };
-            let acc = enable_film_grain || (smean >= target_quality && sp5 >= target_quality);
+            let acc = film_grain_mode.is_on() || (smean >= target_quality && sp5 >= target_quality);
             passes.push(PassRecord { pass: i as u32 + 1, crf: ranges[i].crf, score_mean: smean, score_p5: sp5, accepted: acc });
         }
     }
