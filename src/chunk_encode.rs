@@ -1015,12 +1015,17 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     if let Some(record) = job_state.lock().unwrap().completed_chunks.get(&idx) {
                         if let Ok(m) = fs::metadata(&canonical) {
                             if m.len() > 1024 && m.len() == record.file_size && record.frames == expected_frames {
-                                best_enc = Some(canonical.clone());
-                                did_accept = true;
-                                best_score = Some(crate::quality::ChunkScore { mean: record.mean_score, p5: record.p5_score });
-                                progress.lock().unwrap().set_last_score(record.mean_score);
-                                crf_history.record(record.crf);
-                                crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] instant resume from state.json ({} bytes, {} frames, mean={:.2}, p5={:.2})", m.len(), expected_frames, record.mean_score, record.p5_score));
+                                if record.mean_score > 0.0 {
+                                    best_enc = Some(canonical.clone());
+                                    did_accept = true;
+                                    best_score = Some(crate::quality::ChunkScore { mean: record.mean_score, p5: record.p5_score });
+                                    progress.lock().unwrap().set_last_score(record.mean_score);
+                                    crf_history.record(record.crf);
+                                    crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] instant resume from state.json ({} bytes, {} frames, mean={:.2}, p5={:.2})", m.len(), expected_frames, record.mean_score, record.p5_score));
+                                } else {
+                                    // Legacy entry with no measured score (e.g. old grain-bypass chunks): don't trust it — leave best_enc unset so the cached-chunk path below re-verifies on disk and re-persists real mean/p5.
+                                    crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] legacy state.json entry (mean={:.2}, p5={:.2}) — re-verifying cached chunk", record.mean_score, record.p5_score));
+                                }
                             } else {
                                 crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] state.json entry does not match on-disk file (size {} vs {}) — re-verifying", m.len(), record.file_size));
                             }
@@ -1061,20 +1066,18 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                         best_enc = Some(canonical.clone());
                                         did_accept = true;
                                         crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] Resuming from cached chunk ({} bytes, {} frames)", m.len(), expected_frames));
-                                        if grain == 0 {
-                                            let have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024
-                                                || extract_reference(input, r.start_idx, r.end_idx, ref_path.clone(), log, cancelled, registry, threads_per_worker);
-                                            if have_ref {
-                                                match crate::quality::verify_chunk(&canonical.to_string_lossy(), &ref_path.to_string_lossy(), backend, ten_bit, log, cancelled, registry, &wd, vmaf_threads) {
-                                                    Ok(sc) => {
-                                                        let m = sc.mean;
-                                                        let p = sc.p5;
-                                                        best_score = Some(sc);
-                                                        progress.lock().unwrap().set_last_score(m);
-                                                        crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] cached chunk verified mean={:.2} p5={:.2}", m, p));
-                                                    }
-                                                    Err(e) => crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] cached chunk verify failed ({e}) — keeping cached result")),
+                                        let have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024
+                                            || extract_reference(input, r.start_idx, r.end_idx, ref_path.clone(), log, cancelled, registry, threads_per_worker);
+                                        if have_ref {
+                                            match crate::quality::verify_chunk(&canonical.to_string_lossy(), &ref_path.to_string_lossy(), backend, ten_bit, log, cancelled, registry, &wd, vmaf_threads) {
+                                                Ok(sc) => {
+                                                    let m = sc.mean;
+                                                    let p = sc.p5;
+                                                    best_score = Some(sc);
+                                                    progress.lock().unwrap().set_last_score(m);
+                                                    crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] cached chunk verified mean={:.2} p5={:.2}", m, p));
                                                 }
+                                                Err(e) => crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] cached chunk verify failed ({e}) — keeping cached result")),
                                             }
                                         }
                                         // Record the verified chunk so the next run resumes instantly.
@@ -1098,7 +1101,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     let will_encode = best_enc.is_none();
                     if best_enc.is_none() {
                         // Reference segment must exist before the first verification.
-                        let _have_ref = grain == 0 && (fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024 || extract_reference(input, r.start_idx, r.end_idx, ref_path.clone(), log, cancelled, registry, threads_per_worker));
+                        let _have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024 || extract_reference(input, r.start_idx, r.end_idx, ref_path.clone(), log, cancelled, registry, threads_per_worker);
                         // Warm-start the initial CRF from the rolling mean of recent winning CRFs, blended
                         // with this chunk's relative scene-complexity offset vs. the base CRF.
                         let base_crf = quality_to_crf(target_quality) as f64;
@@ -1125,14 +1128,6 @@ fn percentile_25(vals: &[f64]) -> f64 {
                             break;
                         }
                         
-                        // Film-grain synthesis shifts pixel alignment (can lower VMAF/SSIM scores), so we accept the first successfully-encoded chunk instead of driving a closed-loop retry against reference frames.
-                        if grain > 0 {
-                            best_score = None;
-                            best_enc = Some(enc_path.clone());
-                            did_accept = true;
-                            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] attempt {a} crf={cur_crf:.0} encoded (grain bypass - no strict loop)"));
-                            break;
-                        }
                           match crate::quality::verify_chunk(&enc_path.to_string_lossy(), &ref_path.to_string_lossy(), backend, ten_bit, log, cancelled, registry, &wd, vmaf_threads) {
 Ok(sc) => {
     let m = sc.mean;
@@ -1850,7 +1845,7 @@ use std::sync::{Arc, Mutex};
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let size = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
             let frames = r.end_idx.saturating_sub(r.start_idx);
-            state.completed_chunks.insert(i, super::VerifiedChunk { file_size: size, frames, mean_score: 0.0, p5_score: 0.0, crf: r.crf as f64, grain_level: 0 });
+            state.completed_chunks.insert(i, super::VerifiedChunk { file_size: size, frames, mean_score: 91.5, p5_score: 70.0, crf: r.crf as f64, grain_level: 0 });
         }
         super::JobState::save(&wd, &state);
 
@@ -1870,6 +1865,135 @@ use std::sync::{Arc, Mutex};
         // No chunk should fall through to the verify-based resume path on a clean instant resume.
         let fallback_lines = dump.lines().filter(|l| l.contains("Resuming from cached chunk")).count();
         assert_eq!(fallback_lines, 0, "no chunk should go through the verify-based resume path");
+    }
+
+    #[test]
+    fn grain_chunks_persist_real_vmaf_scores() {
+        // With film-grain fixed, every chunk is verified against its reference and must persist a
+        // real VMAF mean/p5 score in state.json — never the legacy 0.0 placeholder that the old
+        // grain bypass produced.
+        let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
+            Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
+        let input = "G:\\av1test\\tA.mp4";
+        assert!(std::path::Path::new(input).exists(), "short test source missing");
+        let analysis = crate::chunk_encode::analyze(input, &log).expect("pre-analysis failed");
+        assert!(!analysis.scenes.is_empty(), "expected detected scenes for tA.mp4");
+        let initial_crf = crate::chunk_encode::quality_to_crf(90.0);
+        let ranges: Vec<ChunkRange> = analysis.scenes.iter().map(|sc| ChunkRange {
+            start_idx: sc.start_idx,
+            end_idx: sc.end_idx,
+            crf: initial_crf,
+            duration_s: sc.duration_s,
+            grain_level: 0,
+        }).collect();
+        let backend = crate::quality::detect_metric_backend(&log);
+        let output = "G:\\av1test\\_codegen_grain_score_test.mp4";
+        if std::fs::metadata(output).is_ok() { let _ = std::fs::remove_file(output); }
+        let src_bps = crate::ffmpeg::probe_stream_info(input, &log)
+            .map(|s| {
+                if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps }
+                else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration }
+                else { 0.0 }
+            })
+            .unwrap_or(0.0);
+
+        let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
+        let res = crate::chunk_encode::run_chunked(
+            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
+        );
+        let dump = log.lock().unwrap()
+            .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
+            .collect::<Vec<_>>().join("\n");
+        assert!(res.ok, "grain encode run failed\n{}", dump);
+        // No chunk may fall through to the legacy bypass (which skipped verification).
+        let bypass_lines = dump.lines().filter(|l| l.contains("grain bypass - no strict loop")).count();
+        assert_eq!(bypass_lines, 0, "grain chunks must not bypass verification");
+
+        // Every grain chunk must carry a real (non-zero) VMAF score — the old bypass left it None/0.0.
+        // These are exactly the values record_chunk persists to state.json.
+        assert_eq!(res.scores.len(), ranges.len());
+        for s in &res.scores {
+            assert!(s.is_some(), "every grain chunk must have a measured VMAF score");
+            let sc = s.as_ref().unwrap();
+            assert!(sc.mean > 0.0, "mean_score must be a real VMAF score, got {}", sc.mean);
+            assert!(sc.p5 > 0.0, "p5_score must be a real VMAF score, got {}", sc.p5);
+        }
+    }
+
+    #[test]
+    fn legacy_zero_score_chunks_are_reverified_on_resume() {
+        // Chunks recorded with the legacy 0.0 placeholder (from old grain-bypass runs) must not be
+        // trusted blindly on resume: they are re-verified on disk and their real mean/p5 scores are
+        // persisted, so the overall video average never feeds 0.0.
+        let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
+            Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
+        let input = "G:\\av1test\\tA.mp4";
+        assert!(std::path::Path::new(input).exists(), "short test source missing");
+        let analysis = crate::chunk_encode::analyze(input, &log).expect("pre-analysis failed");
+        assert!(!analysis.scenes.is_empty(), "expected detected scenes for tA.mp4");
+        let initial_crf = crate::chunk_encode::quality_to_crf(90.0);
+        let ranges: Vec<ChunkRange> = analysis.scenes.iter().map(|sc| ChunkRange {
+            start_idx: sc.start_idx,
+            end_idx: sc.end_idx,
+            crf: initial_crf,
+            duration_s: sc.duration_s,
+            grain_level: 0,
+        }).collect();
+        let backend = crate::quality::detect_metric_backend(&log);
+        let output = "G:\\av1test\\_codegen_legacy_zero_resume_test.mp4";
+        if std::fs::metadata(output).is_ok() { let _ = std::fs::remove_file(output); }
+        let src_bps = crate::ffmpeg::probe_stream_info(input, &log)
+            .map(|s| {
+                if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps }
+                else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration }
+                else { 0.0 }
+            })
+            .unwrap_or(0.0);
+
+        // Pre-encode every chunk plus its reference (as a cancelled run would leave them), then write
+        // the job-state ledger with legacy 0.0 scores but correct sizes/frames.
+        let wd = crate::embed::job_tmp_dir(std::path::Path::new(output));
+        std::fs::create_dir_all(&wd).ok();
+        for (i, r) in ranges.iter().enumerate() {
+            let canonical = wd.join(format!("chunk_{i}.mp4"));
+            let refp = wd.join(format!("ref_{i}.mp4"));
+            assert!(super::encode_one(input, "libsvtav1", r.start_idx, r.end_idx, initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0), "pre-encode failed for chunk {i}");
+            assert!(std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0) > 1024, "cached chunk too small");
+            assert!(super::extract_reference(input, r.start_idx, r.end_idx, refp, &log, None, None, 1), "pre-reference failed for chunk {i}");
+        }
+        let mut state = super::current_job_state(input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false);
+        for (i, r) in ranges.iter().enumerate() {
+            let canonical = wd.join(format!("chunk_{i}.mp4"));
+            let size = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
+            let frames = r.end_idx.saturating_sub(r.start_idx);
+            state.completed_chunks.insert(i, super::VerifiedChunk { file_size: size, frames, mean_score: 0.0, p5_score: 0.0, crf: r.crf as f64, grain_level: 4 });
+        }
+        super::JobState::save(&wd, &state);
+
+        // Resume run with the same fixed grain level: every legacy-0.0 chunk must be re-verified and
+        // re-persisted with a real score.
+        let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
+        let res = crate::chunk_encode::run_chunked(
+            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
+        );
+        let dump = log.lock().unwrap()
+            .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
+            .collect::<Vec<_>>().join("\n");
+        assert!(res.ok, "legacy-zero resume run failed\n{}", dump);
+        let legacy_lines = dump.lines().filter(|l| l.contains("legacy state.json entry")).count();
+        assert_eq!(legacy_lines, ranges.len(), "expected legacy-entry path for every chunk, got {}/{}", legacy_lines, ranges.len());
+        let resume_lines = dump.lines().filter(|l| l.contains("Resuming from cached chunk")).count();
+        assert_eq!(resume_lines, ranges.len(), "expected resume from every cached chunk, got {}/{}", resume_lines, ranges.len());
+
+        // Every legacy-0.0 chunk must now carry a real (non-zero) score — these are the values
+        // record_chunk persists back into state.json after re-verification.
+        assert_eq!(res.scores.len(), ranges.len());
+        for s in &res.scores {
+            assert!(s.is_some(), "every legacy chunk must have been re-verified and scored");
+            let sc = s.as_ref().unwrap();
+            assert!(sc.mean > 0.0, "mean_score must be re-verified and non-zero, got {}", sc.mean);
+            assert!(sc.p5 > 0.0, "p5_score must be re-verified and non-zero, got {}", sc.p5);
+        }
     }
 
     #[test]
