@@ -533,7 +533,7 @@ fn encoder_flags(encoder: &str, crf: u32) -> Vec<String> {
 }
 
 /// Encode one scene (frames [start..end)) to `out` using frame-exact trim. Video only.
-fn encode_one(input: &str, encoder: &str, start: usize, end: usize, crf: u32, out: PathBuf, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], threads_per_worker: usize, grain_level: u32) -> bool {
+fn encode_one(input: &str, encoder: &str, start: usize, end: usize, crf: u32, out: PathBuf, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], threads_per_worker: usize, grain_level: u32, grain_enabled: bool) -> bool {
     let ff = embed::ffmpeg_path();
     let mut a: Vec<String> = vec![
         ff.to_string_lossy().into(),
@@ -545,7 +545,7 @@ fn encode_one(input: &str, encoder: &str, start: usize, end: usize, crf: u32, ou
         "-c:v".into(), encoder.into(),
     ];
     if encoder == "libsvtav1" {
-        for p in &svtav1_params(preset_args, threads_per_worker, hdr, grain_level) { a.push(p.clone()); }
+        for p in &svtav1_params(preset_args, threads_per_worker, hdr, grain_level, grain_enabled) { a.push(p.clone()); }
     } else {
         for p in preset_args { a.push(p.clone()); }
     }
@@ -650,7 +650,7 @@ pub fn physical_core_count() -> usize {
 /// thread count into the params string (SVT-AV1 per-thread worker count). If an existing
 /// `-svtav1-params` entry is present its value is extended with `:lp=...` (unless already set);
 /// otherwise a fresh `-svtav1-params lp=...` pair is appended.
-fn svtav1_params(preset_args: &[String], threads: usize, hdr: &crate::ffmpeg::HdrMetadata, grain_level: u32) -> Vec<String> {
+fn svtav1_params(preset_args: &[String], threads: usize, hdr: &crate::ffmpeg::HdrMetadata, grain_level: u32, grain_enabled: bool) -> Vec<String> {
     let mut out: Vec<String> = preset_args.iter().cloned().collect();
     let hdr_flags: Vec<String> = hdr.svtav1_flags();
     match out.iter().position(|a| a == "-svtav1-params") {
@@ -672,7 +672,7 @@ fn svtav1_params(preset_args: &[String], threads: usize, hdr: &crate::ffmpeg::Hd
                 }
             }
             // Inject per-scene film grain (overrides any preset-level setting).
-            if grain_level > 0 {
+            if grain_enabled {
                 frags.retain(|f| !f.starts_with("film-grain=") && !f.starts_with("film-grain-denoise="));
                 frags.push(format!("film-grain={grain_level}"));
                 frags.push("film-grain-denoise=0".to_string());
@@ -691,7 +691,7 @@ fn svtav1_params(preset_args: &[String], threads: usize, hdr: &crate::ffmpeg::Hd
                     frags.push(flag.clone());
                 }
             }
-            if grain_level > 0 {
+            if grain_enabled {
                 frags.push(format!("film-grain={grain_level}"));
                 frags.push("film-grain-denoise=0".to_string());
             }
@@ -1119,7 +1119,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                           progress.lock().unwrap().set_current_attempt(a as u32 + 1);
                          let enc_path = wd.join(format!("chunk_{idx}_{a}.mp4"));
                             last_enc = Some(enc_path.clone());
-                          let ok = encode_one(input, encoder, r.start_idx, r.end_idx, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, &hdr, &preset_args, threads_per_worker, grain);
+                          let ok = encode_one(input, encoder, r.start_idx, r.end_idx, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, &hdr, &preset_args, threads_per_worker, grain, film_grain_mode.is_on());
                                 // (attempt progress is recorded via log_push/log_retry below)
                             // Cancel check right after encoding.
                             if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { cancelled_mid = true; break; } }
@@ -1290,16 +1290,9 @@ Ok(sc) => {
     fs::write(&list_path, lines.join("\n")).ok();
 
     let ff = embed::ffmpeg_path();
-    let combined = wd.join("combined_video.mp4");
+    let combined = wd.join("combined_video.mkv");
     let (concat_ok, _stdout, concat_stderr) = {
-        let args: Vec<String> = vec![
-            ff.to_string_lossy().into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
-            "-y".into(),
-            "-f".into(), "concat".into(), "-safe".into(), "0".into(),
-            "-i".into(), list_path.display().to_string(),
-            "-c".into(), "copy".into(),
-            combined.display().to_string(),
-        ];
+        let args = concat_args(&ff, &list_path, &combined);
         crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None)
     };
     // A failing concat is logged with its captured stderr instead of failing silently.
@@ -1398,10 +1391,63 @@ fn verify_promoted(dst: &Path) -> std::io::Result<u64> {
     Ok(final_len)
 }
 
-/// Remux a pre-built video file (`combined`) back together with the source's non-video streams.
+/// Build the concat-demuxer arguments that join per-chunk MP4 files into one intermediate MKV.
+/// `-fflags +genpts` regenerates presentation timestamps so the concatenated stream stays
+/// monotonic across chunk boundaries (the primary cause of A/V drift after multi-chunk concat).
+fn concat_args(ff: &Path, list_path: &Path, combined: &Path) -> Vec<String> {
+    vec![
+        ff.to_string_lossy().into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
+        "-y".into(),
+        "-f".into(), "concat".into(), "-safe".into(), "0".into(),
+        "-i".into(), list_path.display().to_string(),
+        "-c".into(), "copy".into(),
+        "-fflags".into(), "+genpts".into(),
+        combined.display().to_string(),
+    ]
+}
+
+/// Build the remux arguments that re-attach the source's non-video streams to the encoded video.
 /// Optional stream mapping (`a?` / `s?`) keeps every audio and subtitle track when present and
 /// gracefully skips it when the source has none; `-map_chapters 1` carries chapters over.
 /// Falls back progressively (audio+subtitles -> audio -> video only) rather than dropping tracks.
+/// `-avoid_negative_ts make_zero` normalizes any negative timestamps to zero so the final output
+/// starts at t=0 cleanly.
+fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &str, hdr: &crate::ffmpeg::HdrMetadata, output: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        ff.to_string_lossy().into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
+        "-y".into(),
+        "-i".into(), combined.display().to_string(),
+        "-i".into(), input.to_string(),
+        "-map".into(), "0:v:0".into(),
+    ];
+    args.extend(maps.iter().cloned());
+    args.extend(hdr.container_color_flags());
+    // A .m4v filename makes ffmpeg pick the restrictive IPoD muxer, which rejects AV1;
+    // force the permissive MP4 muxer instead (identical MOV-family layout). Same for
+    // MKV: name the target muxer explicitly so the final write always uses the same
+    // matroska path as a clean copy-remux of the encoded MP4.
+    match ext {
+        "m4v" => { args.push("-f".into()); args.push("mp4".into()); },
+        "mkv" => { args.push("-f".into()); args.push("matroska".into()); },
+        _ => {}
+    }
+    args.push("-c".into());
+    args.push("copy".into());
+    args.push("-avoid_negative_ts".into());
+    args.push("make_zero".into());
+
+    // Raw SRT/ASS can't be copied into MP4/M4V or WebM; convert subtitles so they're
+    // kept with the video instead of silently dropping to a video-only remux.
+    match ext {
+        "mp4" | "m4v" => args.extend(["-c:s".into(), "mov_text".into()]),
+        "webm" => args.extend(["-c:s".into(), "srt".into()]),
+        _ => {}
+    }
+    args.push(output.to_string());
+    args
+}
+
+/// Run `join_and_remux` over the candidate stream maps and return true when the output exists.
 fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, hdr: &crate::ffmpeg::HdrMetadata) -> bool {
     let ff = embed::ffmpeg_path();
     let ext = output.rsplit_once('.').map(|(_, p)| p.to_lowercase()).unwrap_or_default();
@@ -1416,35 +1462,7 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
     ];
 
     for maps in &candidates {
-        let mut args: Vec<String> = vec![
-            ff.to_string_lossy().into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
-            "-y".into(),
-            "-i".into(), combined.display().to_string(),
-            "-i".into(), input.to_string(),
-            "-map".into(), "0:v:0".into(),
-        ];
-        args.extend(maps.iter().cloned());
-        args.extend(hdr.container_color_flags());
-        // A .m4v filename makes ffmpeg pick the restrictive IPoD muxer, which rejects AV1;
-        // force the permissive MP4 muxer instead (identical MOV-family layout). Same for
-        // MKV: name the target muxer explicitly so the final write always uses the same
-        // matroska path as a clean copy-remux of the encoded MP4.
-        match ext.as_str() {
-            "m4v" => { args.push("-f".into()); args.push("mp4".into()); },
-            "mkv" => { args.push("-f".into()); args.push("matroska".into()); },
-            _ => {}
-        }
-        args.push("-c".into());
-        args.push("copy".into());
-
-        // Raw SRT/ASS can't be copied into MP4/M4V or WebM; convert subtitles so they're
-        // kept with the video instead of silently dropping to a video-only remux.
-        match ext.as_str() {
-            "mp4" | "m4v" => args.extend(["-c:s".into(), "mov_text".into()]),
-            "webm" => args.extend(["-c:s".into(), "srt".into()]),
-            _ => {}
-        }
-        args.push(output.to_string());
+        let args = remux_args(&ff, combined, input, maps, &ext, hdr, output);
         if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { return false; } }
         let (ok, _stdout, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
         if ok && fs::exists(output).unwrap_or(false) {
@@ -1478,7 +1496,7 @@ pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log
             "-c:v".into(), encoder.into(),
         ];
         if encoder == "libsvtav1" {
-            for p in &svtav1_params(preset_args, threads, hdr, grain_level) { a.push(p.clone()); }
+            for p in &svtav1_params(preset_args, threads, hdr, grain_level, grain_level > 0) { a.push(p.clone()); }
         } else {
             for p in preset_args { a.push(p.clone()); }
         }
@@ -1643,7 +1661,7 @@ use std::sync::{Arc, Mutex};
             ok_ref,
             std::fs::metadata(&refp).map(|m| m.is_file()).unwrap_or(false)
         );
-        super::encode_one(input, "libsvtav1", 0, 52, 31, encp.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0);
+        super::encode_one(input, "libsvtav1", 0, 52, 31, encp.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false);
         println!("ENC enc_exists={}", std::fs::metadata(&encp).map(|m| m.is_file()).unwrap_or(false));
         match crate::quality::verify_chunk(
             &encp.to_string_lossy(),
@@ -1761,7 +1779,7 @@ use std::sync::{Arc, Mutex};
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let refp = wd.join(format!("ref_{i}.mp4"));
-            assert!(super::encode_one(input, "libsvtav1", r.start_idx, r.end_idx, initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0), "pre-encode failed for chunk {i}");
+            assert!(super::encode_one(input, "libsvtav1", r.start_idx, r.end_idx, initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false), "pre-encode failed for chunk {i}");
             assert!(std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0) > 1024, "cached chunk too small");
             assert!(super::extract_reference(input, r.start_idx, r.end_idx, refp, &log, None, None, 1), "pre-reference failed for chunk {i}");
         }
@@ -1850,7 +1868,7 @@ use std::sync::{Arc, Mutex};
         std::fs::create_dir_all(&wd).ok();
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
-            assert!(super::encode_one(input, "libsvtav1", r.start_idx, r.end_idx, initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0), "pre-encode failed for chunk {i}");
+            assert!(super::encode_one(input, "libsvtav1", r.start_idx, r.end_idx, initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false), "pre-encode failed for chunk {i}");
             assert!(std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0) > 1024, "cached chunk too small");
         }
         let mut state = super::current_job_state(input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
@@ -1970,7 +1988,7 @@ use std::sync::{Arc, Mutex};
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let refp = wd.join(format!("ref_{i}.mp4"));
-            assert!(super::encode_one(input, "libsvtav1", r.start_idx, r.end_idx, initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0), "pre-encode failed for chunk {i}");
+            assert!(super::encode_one(input, "libsvtav1", r.start_idx, r.end_idx, initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false), "pre-encode failed for chunk {i}");
             assert!(std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0) > 1024, "cached chunk too small");
             assert!(super::extract_reference(input, r.start_idx, r.end_idx, refp, &log, None, None, 1), "pre-reference failed for chunk {i}");
         }
@@ -2034,4 +2052,63 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::percentile_25(&[]), 0.0);
     }
 
+    #[test]
+    fn svtav1_params_grain_enabled_consistency() {
+        // When grain is enabled, the film-grain parameter is always present (even at level 0) so
+        // every chunk in a job carries an identical sequence-header structure after concat.
+        let params = super::svtav1_params(&[], 4, &crate::ffmpeg::HdrMetadata::default(), 0, true);
+        let joined = params.join(" ");
+        assert!(joined.contains("film-grain=0"), "enabled grain must emit film-grain=0: {}", joined);
+        assert!(joined.contains("film-grain-denoise=0"), "enabled grain must emit film-grain-denoise=0: {}", joined);
+
+        // A non-zero level still emits the concrete value.
+        let params = super::svtav1_params(&[], 4, &crate::ffmpeg::HdrMetadata::default(), 7, true);
+        let joined = params.join(" ");
+        assert!(joined.contains("film-grain=7"), "expected film-grain=7: {}", joined);
+
+        // Disabled grain emits no film-grain parameter at all.
+        let params = super::svtav1_params(&[], 4, &crate::ffmpeg::HdrMetadata::default(), 0, false);
+        let joined = params.join(" ");
+        assert!(!joined.contains("film-grain="), "disabled grain must omit film-grain: {}", joined);
+
+        // A preset already carrying film-grain must have it overridden when enabled.
+        let params = super::svtav1_params(&["-svtav1-params".into(), "film-grain=3".into()], 4, &crate::ffmpeg::HdrMetadata::default(), 5, true);
+        let joined = params.join(" ");
+        assert!(joined.contains("film-grain=5"), "enabled grain must override preset film-grain: {}", joined);
+        assert!(!joined.contains("film-grain=3"), "old preset film-grain=3 must be replaced: {}", joined);
+    }
+
+    #[test]
+    fn concat_args_emit_mkv_with_genpts() {
+        let ff = std::path::PathBuf::from("ffmpeg");
+        let list = std::path::PathBuf::from("list.txt");
+        let combined = std::path::PathBuf::from("combined_video.mkv");
+        let args = super::concat_args(&ff, &list, &combined);
+        let joined = args.join(" ");
+        assert!(joined.contains("combined_video.mkv"), "intermediate must be mkv: {}", joined);
+        assert!(joined.contains("-fflags"), "concat must set -fflags: {}", joined);
+        assert!(joined.contains("+genpts"), "concat must set +genpts: {}", joined);
+        assert!(joined.contains("-c"), "concat must use copy: {}", joined);
+        assert!(joined.contains("copy"), "concat must use copy: {}", joined);
+    }
+
+    #[test]
+    fn remux_args_set_avoid_negative_ts_and_container_flags() {
+        let ff = std::path::PathBuf::from("ffmpeg");
+        let combined = std::path::PathBuf::from("combined_video.mkv");
+        // MP4 output forces the mp4 muxer (no explicit -f) plus mov_text subtitle conversion.
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4");
+        let joined = args.join(" ");
+        assert!(joined.contains("-avoid_negative_ts"), "remux must set -avoid_negative_ts: {}", joined);
+        assert!(joined.contains("make_zero"), "remux must set make_zero: {}", joined);
+        assert!(joined.contains("-map"), "remux must map video: {}", joined);
+        assert!(joined.contains("0:v:0"), "remux must map 0:v:0: {}", joined);
+        assert!(joined.contains("mov_text"), "mp4 remux must convert subtitles to mov_text: {}", joined);
+
+        // MKV output forces the matroska muxer and skips subtitle conversion.
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv");
+        let joined = args.join(" ");
+        assert!(joined.contains("matroska"), "mkv remux must force matroska muxer: {}", joined);
+        assert!(!joined.contains("mov_text"), "mkv remux must not convert to mov_text: {}", joined);
+    }
 }

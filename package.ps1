@@ -42,7 +42,7 @@ if ($NoBump) {
     $version = $currentVersion
 } else {
     $version = Get-BumpedVersion $currentVersion
-    $newContent = (Get-Content -Raw $Cargo.toml).Replace("`"$currentVersion`"", "`"$version`"")
+    $newContent = (Get-Content -Raw $CargoToml).Replace("`"$currentVersion`"", "`"$version`"")
     [System.IO.File]::WriteAllText($CargoToml, $newContent, [System.Text.UTF8Encoding]::new())
     Write-Host "Bumped version: $currentVersion -> $version"
 }
@@ -149,8 +149,9 @@ $defaultSettings = @{
     preset_idx = 1
     workers = 2
     metric_idx = 0
-    target_quality = 95.0
-    enable_film_grain = $false
+    target_quality = 94.0
+    film_grain_mode = "Auto"
+    film_grain_level = 8
     ten_bit = $true
     floor_enabled = $false
     floor_pct = 60.0

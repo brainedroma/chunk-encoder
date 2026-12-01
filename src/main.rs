@@ -211,13 +211,13 @@ fn load_settings() -> Option<SavedPrefs> {
         preset_idx: v.get("preset_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(2),
         workers: v.get("workers").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(2).clamp(1, 8),
         metric_idx: v.get("metric_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(METRIC_LABELS.len() - 1),
-        target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(95.0).clamp(70.0, 99.0),
+        target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(94.0).clamp(70.0, 99.0),
         film_grain_mode: match v.get("film_grain_mode") {
-            Some(m) => serde_json::from_value::<FilmGrainMode>(m.clone()).ok().unwrap_or(FilmGrainMode::Off),
+            Some(m) => serde_json::from_value::<FilmGrainMode>(m.clone()).ok().unwrap_or(FilmGrainMode::Auto),
             None => if v.get("enable_film_grain").and_then(|x| x.as_bool()).unwrap_or(false) {
                 FilmGrainMode::Auto
             } else {
-                FilmGrainMode::Off
+                FilmGrainMode::Auto
             },
         },
         film_grain_level: v.get("film_grain_level").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(8).clamp(1, 35),
@@ -516,15 +516,15 @@ impl Av1App {
                     )
                 }
                 None => (
-                    0, 0, 95.0, FilmGrainMode::Off, 8, true, false, 60.0, false, 1, 2, None, true, true,
+                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 1, 2, None, true, true,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
                         preset_idx: 1,
                         workers: 2,
                         metric_idx,
-                        target_quality: 95.0,
-                        film_grain_mode: FilmGrainMode::Off,
+                        target_quality: 94.0,
+                        film_grain_mode: FilmGrainMode::Auto,
                         film_grain_level: 8,
                         ten_bit: true,
                         floor_enabled: false,
