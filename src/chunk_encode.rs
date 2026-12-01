@@ -502,6 +502,25 @@ fn crf_to_record(used_crf: f64, base_crf: f64, attempt_zero: bool, mean: f64, ta
     }
 }
 
+/// Map the measured VMAF deficit below `target_quality` to a discrete CRF reduction step for the
+/// closed-loop retry. A small deficit (quality already met, only the bitrate floor failed) gets a
+/// surgical single-CRF nudge; larger deficits jump far enough to cover complex/high-motion scenes in
+/// one retry instead of burning through the whole budget with tiny steps.
+fn adaptive_retry_step(mean: f64, p5: f64, target_quality: f64, met_bits: bool) -> f64 {
+    let mean_gap = (target_quality - mean).max(0.0);
+    let p5_gap = (target_quality - p5).max(0.0) * 0.5;
+    let deficit = mean_gap.max(p5_gap);
+    if deficit <= 0.6 {
+        if !met_bits { 2.0 } else { 1.0 }
+    } else if deficit <= 2.0 {
+        2.0
+    } else if deficit <= 4.0 {
+        3.0
+    } else {
+        4.0
+    }
+}
+
 /// Adaptive tolerance for the first-attempt early-exit: the VMAF scale compresses near the
 /// top end, so high targets get a tighter mean tolerance.
 pub fn warm_tolerance(target_quality: f64) -> f64 {
@@ -1195,9 +1214,10 @@ Ok(sc) => {
                                          best_score = Some(sc.clone());
                                         best_enc = Some(enc_path.clone());
                                     }
-                                     cur_crf = (cur_crf - RETRY_STEP).clamp(HARD_CRF_FLOOR, 52.0);
-                                     progress.lock().unwrap().retry();
-                                      crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt {a} crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k (floor {min_kbps:.0}k) -> retry (target {target_quality:.0})"));
+                                      let step = adaptive_retry_step(m, p, target_quality, met_bits);
+                                      cur_crf = (cur_crf - step).clamp(HARD_CRF_FLOOR, 52.0);
+                                      progress.lock().unwrap().retry();
+                                       crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt {a} mean={m:.2} p5={p:.2} bits={kbps:.0}k (floor {min_kbps:.0}k) -> retry crf={cur_crf:.0} (step -{step:.0}, target {target_quality:.0})"));
                                 }
                             }
                             Err(e) => {
@@ -1589,6 +1609,20 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::crf_to_record(30.0, 34.0, true, 96.0, 96.0), 30.0);
         // No upward adjustment on a retry attempt (only the first attempt qualifies).
         assert_eq!(super::crf_to_record(30.0, 34.0, false, 98.0, 96.0), 30.0);
+    }
+
+    #[test]
+    fn adaptive_retry_step_scales_with_vmaf_deficit() {
+        // Within 0.6 VMAF of target and the bitrate floor is met: surgical single-CRF nudge.
+        assert_eq!(super::adaptive_retry_step(95.5, 95.5, 96.0, true), 1.0);
+        // Quality already at target but only the bitrate floor failed: a 2.0 step.
+        assert_eq!(super::adaptive_retry_step(96.0, 96.0, 96.0, false), 2.0);
+        // Deficit in (0.6, 2.0] -> 2.0.
+        assert_eq!(super::adaptive_retry_step(94.0, 94.0, 96.0, true), 2.0);
+        // Deficit in (2.0, 4.0] -> 3.0.
+        assert_eq!(super::adaptive_retry_step(92.0, 92.0, 96.0, true), 3.0);
+        // Deficit > 4.0 -> fast jump of 4.0 for complex/high-motion scenes.
+        assert_eq!(super::adaptive_retry_step(91.0, 91.0, 96.0, true), 4.0);
     }
 
     #[test]
