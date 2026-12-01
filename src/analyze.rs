@@ -51,14 +51,14 @@ fn detect_scenes(input: &str) -> Vec<f64> {
 }
 
 /// Get all video packets (pts_time + size) via ffprobe -show_packets.
-pub fn get_video_packets(input: &str, log: &crate::ffmpeg::CmdLog) -> Vec<(f64, u64)> {
+pub fn get_video_packets(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Vec<(f64, u64)> {
     let ff = crate::embed::ffprobe_path();
     let args: Vec<String> = vec![
         ff.to_string_lossy().to_string(), "-v".into(), "error".into(),
         "-select_streams".into(), "v:0".into(),
         "-show_packets".into(), "-of".into(), "json".into(), input.into(),
     ];
-    let (ok, out, _) = crate::ffmpeg::run_cmd(&args, log);
+    let (ok, out, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
     if !ok { return vec![]; }
     // ffprobe -show_packets JSON: "packets" array; pts_time and size are quoted strings.
     let mut pkts = Vec::new();
@@ -80,7 +80,7 @@ pub fn get_video_packets(input: &str, log: &crate::ffmpeg::CmdLog) -> Vec<(f64, 
 #[allow(dead_code)]
 pub fn analyze_bitrate_distribution(input: &str, log: &crate::ffmpeg::CmdLog) -> Vec<Segment> {
     // 1. Overall duration (for the last segment's end).
-    let dur = crate::ffmpeg::probe_stream_info(input, log).map(|s| s.duration).unwrap_or(0.0);
+    let dur = crate::ffmpeg::probe_stream_info(input, log, None, None).map(|s| s.duration).unwrap_or(0.0);
     if dur <= 0.0 { return vec![]; }
 
     // 2. Scene boundaries.
@@ -97,7 +97,7 @@ pub fn analyze_bitrate_distribution(input: &str, log: &crate::ffmpeg::CmdLog) ->
     if bounds.len() < 2 { return vec![]; }
 
     // 4. Packet data for accurate per-segment bitrates.
-    let pkts = get_video_packets(input, log);
+    let pkts = get_video_packets(input, log, None, None);
 
     let mut segments = Vec::new();
     for i in 0..bounds.len().saturating_sub(1) {

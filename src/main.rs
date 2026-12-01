@@ -488,6 +488,10 @@ pub struct Av1App {
     skip_existing: bool,
     // Pending batch-directory dialog result, resolved on a background thread and polled each frame.
     batch_dir_dialog: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    // Render-path snapshots: cached copies read by draw_* via try_lock(), so the UI never blocks
+    // on a worker-held mutex (avoids "Not Responding" when ffmpeg runs at 100% CPU).
+    progress_snapshot: LiveProgress,
+    log_snapshot: std::collections::VecDeque<crate::ffmpeg::LogEntry>,
 }
 
 impl Av1App {
@@ -585,6 +589,8 @@ impl Av1App {
             final_summary: None,
             queue: Arc::new(Mutex::new(load_queue_state())),
             queue_dialog: None,
+            progress_snapshot: LiveProgress::default(),
+            log_snapshot: std::collections::VecDeque::new(),
         }
     }
 
@@ -941,12 +947,12 @@ impl Av1App {
             if self.source_path != self.probed_source_path {
                 self.probed_source_path = self.source_path.clone();
                 self.source_info = if !self.source_path.trim().is_empty() && std::fs::metadata(&self.source_path).is_ok() {
-                    crate::ffmpeg::probe_stream_info(&self.source_path, &self.shared_log)
+                    crate::ffmpeg::probe_stream_info(&self.source_path, &self.shared_log, None, None)
                 } else {
                     None
                 };
             }
-            if self.busy.load(Ordering::Relaxed) { ctx.request_repaint_after_secs(0.25); }
+            if self.busy.load(Ordering::Relaxed) { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
             // Force one immediate repaint right after launch so the startup probe log is visible.
             if !self.startup_repainted && !self.busy.load(Ordering::Relaxed) {
                 self.startup_repainted = true;
@@ -1223,17 +1229,21 @@ impl Av1App {
     }
 
     fn draw_progress_bar(&mut self, s: &mut Ui) {
-        let (frac, total, completed, finished, phase, last_score, current_file, total_files) = {
-            let p = self.progress.lock().unwrap();
-            let frac = p.fraction();
-            (frac, p.total_chunks, p.completed, p.finished, p.current_phase.clone(), p.last_score, p.current_file, p.total_files)
-        };
+        // Read live progress without blocking: fall back to the last cached snapshot when the
+        // worker thread briefly holds the progress mutex so the UI stays responsive at 100% CPU.
+        match self.progress.try_lock() {
+            Ok(guard) => { self.progress_snapshot = (*guard).clone(); }
+            Err(_) => {}
+        }
+        let p = &self.progress_snapshot;
+        let (frac, total, completed, finished, phase, last_score, current_file, total_files) =
+            (p.fraction(), p.total_chunks, p.completed, p.finished, p.current_phase.clone(), p.last_score, p.current_file, p.total_files);
         let busy = self.busy.load(Ordering::Relaxed);
         // Live elapsed time measured from the Start click; falls back to the worker's clock
         // when the app-level timer is not set (e.g. before a run starts).
         let elapsed_secs = self.encode_started_at
             .map(|start| start.elapsed().as_secs_f64())
-            .unwrap_or_else(|| self.progress.lock().unwrap().elapsed_secs());
+            .unwrap_or_else(|| p.elapsed_secs());
         // Total time of the last run, captured in ui() the moment the result was taken.
         let total_secs = self.final_elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0);
         let status = if finished {
@@ -1421,9 +1431,14 @@ impl Av1App {
     }
 
     fn draw_console(&mut self, s: &mut Ui) {
-        let entries = { let log = self.shared_log.lock().unwrap(); log.entries.clone() };
+        // Read log entries without blocking: fall back to the last cached snapshot when the worker
+        // thread briefly holds the log mutex so the UI stays responsive at 100% CPU.
+        let entries = match self.shared_log.try_lock() {
+            Ok(guard) => { self.log_snapshot = guard.entries.clone(); self.log_snapshot.clone() }
+            Err(_) => self.log_snapshot.clone(),
+        };
         let dirty = crate::ffmpeg::drain_dirty(&self.shared_log);
-        if self.busy.load(Ordering::Relaxed) || dirty { s.ctx().request_repaint_after_secs(0.15); }
+        if self.busy.load(Ordering::Relaxed) || dirty { s.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
         // Console toolbar: copy all entries / clear log on the left, theme toggle on the right.
         let copy_text = entries.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
         egui::Grid::new("console_toolbar").num_columns(2).show(s, |g| {

@@ -61,7 +61,7 @@ pub fn run_workflow(
     registry: Option<&crate::ffmpeg::ProcessRegistry>,
 ) -> EngineResult {
     // 1. Probe source (for display + fallback duration).
-    let src = ffmpeg::probe_stream_info(input, log);
+    let src = ffmpeg::probe_stream_info(input, log, cancelled, registry);
     let src_avg_bps = src.as_ref().map(|s| {
         if s.avg_bitrate_bps > 0.0 {
             s.avg_bitrate_bps
@@ -73,7 +73,7 @@ pub fn run_workflow(
     }).unwrap_or(0.0);
 
     // Probe HDR (PQ/HLG) colorimetry so we can force 10-bit and propagate metadata downstream.
-    let hdr = ffmpeg::probe_hdr(input, log);
+    let hdr = ffmpeg::probe_hdr(input, log, cancelled, registry);
 
     // 2. Resolve + validate encoder against this ffmpeg build.
     let available = config::detect_available(&embed::ffmpeg_path().to_string_lossy(), log);
@@ -94,7 +94,7 @@ pub fn run_workflow(
     crate::ffmpeg::log_push(log, format!("[PHASE] Analyzing video & detecting scenes"));
     { let mut p = progress.lock().unwrap(); p.current_phase = "Analyzing video & detecting scenes".into(); }
     // 3. Scene pre-analysis.
-    let analysis = match chunk_encode::analyze(input, log) {
+    let analysis = match chunk_encode::analyze(input, log, cancelled, registry) {
         Ok(a) => a,
         Err(e) => {
             crate::ffmpeg::log_push(log, format!("[ANALYZE] error: {}", e));
@@ -189,7 +189,7 @@ pub fn run_workflow(
     crate::ffmpeg::log_push(log, "[PHASE] Measuring final bitrate".to_string());
     { let mut p = progress.lock().unwrap(); p.current_phase = "Measuring final bitrate".into(); }
     // Measure final actual bitrate of the real output.
-    let out_info = ffmpeg::probe_stream_info(output, log);
+    let out_info = ffmpeg::probe_stream_info(output, log, cancelled, registry);
     let actual_bps = out_info.as_ref().map(|s| {
         if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps } else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration } else { 0.0 }
     }).unwrap_or(0.0);

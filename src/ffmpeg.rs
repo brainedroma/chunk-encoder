@@ -83,7 +83,7 @@ pub fn log_success(log: &CmdLog, msg: String) {
 }
 
 /// Live progress state shared between the encode worker thread(s) and the GUI.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct LiveProgress {
     pub total_chunks: usize,
     pub completed: usize,
@@ -300,7 +300,7 @@ fn find_side_data_entries(json: &serde_json::Value) -> Vec<&serde_json::Value> {
 }
 
 /// Probe the source's HDR10 colorimetry + mastering display / content light level via ffprobe.
-pub fn probe_hdr(input: &str, log: &CmdLog) -> HdrMetadata {
+pub fn probe_hdr(input: &str, log: &CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&ProcessRegistry>) -> HdrMetadata {
     let ff = crate::embed::ffprobe_path();
     let args: Vec<String> = vec![
         ff.to_string_lossy().to_string(),
@@ -316,7 +316,7 @@ pub fn probe_hdr(input: &str, log: &CmdLog) -> HdrMetadata {
         "json".into(),
         input.into(),
     ];
-    let out = run_cmd(&args, log);
+    let out = run_cmd_cancelled(&args, log, cancelled, registry, None);
     if !out.0 || out.1.trim().is_empty() {
         return HdrMetadata::default();
     }
@@ -362,14 +362,14 @@ pub struct StreamInfo {
 }
 
 /// Probe stream info for a single file. Returns None on error.
-pub fn probe_stream_info(path: &str, log: &CmdLog) -> Option<StreamInfo> {
+pub fn probe_stream_info(path: &str, log: &CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&ProcessRegistry>) -> Option<StreamInfo> {
     let ff = crate::embed::ffprobe_path();
     let args: Vec<String> = vec![
         ff.to_string_lossy().to_string(), "-v".into(), "error".into(),
         "-show_entries".into(), "stream=codec_name,width,height,r_frame_rate,duration:format=duration".into(),
         "-of".into(), "json".into(), path.into(),
     ];
-    let out = run_cmd(&args, log);
+    let out = run_cmd_cancelled(&args, log, cancelled, registry, None);
     if !out.0 || out.1.trim().is_empty() { return None; }
     let json: serde_json::Value = match serde_json::from_str::<serde_json::Value>(&out.1) {
         Ok(v) => v,
@@ -459,8 +459,21 @@ pub fn spawn_cmd(args: &[String], cwd: Option<&std::path::Path>) -> Result<std::
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    // Run ffmpeg/ffprobe at below-normal OS priority so the GUI thread (normal priority) is
+    // preempted first and the window never goes "Not Responding" when ffmpeg hits 100% CPU.
     #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
+    cmd.creation_flags(0x08000000 | 0x00004000); // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe extern "C" { fn setpriority(priority: i32, pid: i32, nice: i32) -> i32; }
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = setpriority(0, 0, 10);
+                Ok(())
+            });
+        }
+    }
     cmd.spawn()
 }
 
@@ -561,7 +574,7 @@ mod tests {
         let fixture = r"G:\av1test\tA.mp4";
         assert!(std::fs::metadata(fixture).is_ok(), "fixture missing: {}", fixture);
         let log: CmdLog = std::sync::Arc::new(std::sync::Mutex::new(LogStore::default()));
-        let info = probe_stream_info(fixture, &log).expect("probe returned None (ffprobe failed or empty output)");
+        let info = probe_stream_info(fixture, &log, None, None).expect("probe returned None (ffprobe failed or empty output)");
         assert!(info.width > 0 && info.height > 0, "expected non-zero dimensions, got {}x{}", info.width, info.height);
         assert!(info.fps_num > 0, "expected non-zero fps_num (r_frame_rate must parse), got {}", info.fps_num);
         // The fixture is ~8s; ffprobe reports duration as a quoted string with leading

@@ -271,7 +271,7 @@ fn parse_count(text: &str) -> Option<usize> {
 }
 
 /// Probe per-frame data (pts_time, size, si/ti, scdet score) using lavfi.
-fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog) -> Vec<FrameData> {
+fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Vec<FrameData> {
     let file = Path::new(input);
     let cwd = match file.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -294,17 +294,8 @@ fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog) -> Vec<FrameData> {
             "-show_entries".into(), "frame=pts_time,pict_type,pkt_size,tags:frame_tags".into(),
         "-of".into(), "json".into(),
     ];
-    crate::ffmpeg::log_push(log, args.join(" "));
-    let out = match crate::ffmpeg::spawn_cmd(&args, Some(&cwd))
-    {
-        Ok(c) => c,
-        Err(_) => return vec![],
-    };
-    let output = match out.wait_with_output() {
-        Ok(o) => o,
-        Err(_) => return vec![],
-    };
-    let json = String::from_utf8_lossy(&output.stdout).to_string();
+    let (_ok, stdout, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
+    let json = stdout;
     if json.trim().is_empty() {
         return vec![];
     }
@@ -346,15 +337,10 @@ fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog) -> Vec<FrameData> {
             "-f".into(), "null".into(),
             "-".into(),
         ];
-        crate::ffmpeg::log_push(log, args.join(" "));
-        let out = match crate::ffmpeg::spawn_cmd(&args, Some(&cwd)) {
-            Ok(c) => c.wait_with_output(),
-            Err(_) => return frames,
-        };
-        let stderr = match out {
-            Ok(o) => String::from_utf8_lossy(&o.stderr).to_string(),
-            Err(_) => return frames,
-        };
+        let (ok, _, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
+        if !ok {
+            return frames;
+        }
         let mut events: Vec<(f64, f64)> = Vec::new();
         for line in stderr.lines() {
             if !line.contains("[Parsed_scdet") { continue; }
@@ -724,8 +710,8 @@ pub struct ChunkRunResult {
 }
 
 /// Run the pre-analysis: frame probe + scene detection + complexity + CRF assignment.
-pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog) -> Result<ChunkAnalysis, String> {
-    let frames = probe_frames(input, log);
+pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Result<ChunkAnalysis, String> {
+    let frames = probe_frames(input, log, cancelled, registry);
     if frames.is_empty() {
         return Ok(ChunkAnalysis { n_frames: 0, duration: 0.0, scenes: vec![] });
     }
@@ -733,7 +719,7 @@ pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog) -> Result<ChunkAnalysis
     let total_dur = frames.last().unwrap().pts + fd;
     let boundaries = detect_scenes(&frames, fd);
     // Real per-packet sizes (lavfi `pkt_size` is unreliable for container streams).
-    let pkts = crate::analyze::get_video_packets(input, log);
+    let pkts = crate::analyze::get_video_packets(input, log, cancelled, registry);
     let mut bounds = vec![0usize];
     for b in boundaries {
         if b <= *bounds.last().unwrap() || b >= frames.len() {
@@ -1595,7 +1581,7 @@ use std::sync::{Arc, Mutex};
         let input = "G:\\av1test\\tA.mp4";
         assert!(std::path::Path::new(input).exists(), "short test source '{}' missing", input);
 
-        let frames = crate::chunk_encode::probe_frames(input, &log);
+        let frames = crate::chunk_encode::probe_frames(input, &log, None, None);
         assert!(!frames.is_empty(), "no frames parsed");
 
         // The active detector must now see real per-frame scores (not all-zero),
@@ -1656,7 +1642,7 @@ use std::sync::{Arc, Mutex};
         let input = "G:\\av1test\\tA.mp4";
         assert!(std::path::Path::new(input).exists(), "short test source missing");
         // Drive scene detection exactly like the GUI/engine path does, then feed real ranges.
-        let analysis = crate::chunk_encode::analyze(input, &log).expect("pre-analysis failed");
+        let analysis = crate::chunk_encode::analyze(input, &log, None, None).expect("pre-analysis failed");
         assert!(!analysis.scenes.is_empty(), "expected detected scenes for tA.mp4");
         // Validate the per-scene CRF path the engine now uses (crfs_at_base):
         // length must match scene count and every value stay within [CRF_FLOOR..=CRF_CEIL].
@@ -1680,7 +1666,7 @@ use std::sync::{Arc, Mutex};
         if std::fs::metadata(output).is_ok() { let _ = std::fs::remove_file(output); }
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         // Source average bitrate (bps) for the min-bitrate-floor check in run_chunked.
-        let src_bps = crate::ffmpeg::probe_stream_info(input, &log)
+        let src_bps = crate::ffmpeg::probe_stream_info(input, &log, None, None)
             .map(|s| {
                 if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps }
                 else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration }
@@ -1720,7 +1706,7 @@ use std::sync::{Arc, Mutex};
         let input = "G:\\av1test\\tA.mp4";
         assert!(std::path::Path::new(input).exists(), "short test source missing");
         // Drive scene detection exactly like the GUI/engine path does.
-        let analysis = crate::chunk_encode::analyze(input, &log).expect("pre-analysis failed");
+        let analysis = crate::chunk_encode::analyze(input, &log, None, None).expect("pre-analysis failed");
         assert!(!analysis.scenes.is_empty(), "expected detected scenes for tA.mp4");
         let initial_crf = crate::chunk_encode::quality_to_crf(90.0);
         let ranges: Vec<ChunkRange> = analysis.scenes.iter().map(|sc| ChunkRange {
@@ -1733,7 +1719,7 @@ use std::sync::{Arc, Mutex};
         let backend = crate::quality::detect_metric_backend(&log);
         let output = "G:\\av1test\\_codegen_resume_test.mp4";
         if std::fs::metadata(output).is_ok() { let _ = std::fs::remove_file(output); }
-        let src_bps = crate::ffmpeg::probe_stream_info(input, &log)
+        let src_bps = crate::ffmpeg::probe_stream_info(input, &log, None, None)
             .map(|s| {
                 if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps }
                 else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration }
@@ -1810,7 +1796,7 @@ use std::sync::{Arc, Mutex};
         let input = "G:\\av1test\\tA.mp4";
         assert!(std::path::Path::new(input).exists(), "short test source missing");
         // Drive scene detection exactly like the GUI/engine path does.
-        let analysis = crate::chunk_encode::analyze(input, &log).expect("pre-analysis failed");
+        let analysis = crate::chunk_encode::analyze(input, &log, None, None).expect("pre-analysis failed");
         assert!(!analysis.scenes.is_empty(), "expected detected scenes for tA.mp4");
         let initial_crf = crate::chunk_encode::quality_to_crf(90.0);
         let ranges: Vec<ChunkRange> = analysis.scenes.iter().map(|sc| ChunkRange {
@@ -1823,7 +1809,7 @@ use std::sync::{Arc, Mutex};
         let backend = crate::quality::detect_metric_backend(&log);
         let output = "G:\\av1test\\_codegen_instant_resume_test.mp4";
         if std::fs::metadata(output).is_ok() { let _ = std::fs::remove_file(output); }
-        let src_bps = crate::ffmpeg::probe_stream_info(input, &log)
+        let src_bps = crate::ffmpeg::probe_stream_info(input, &log, None, None)
             .map(|s| {
                 if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps }
                 else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration }
@@ -1876,7 +1862,7 @@ use std::sync::{Arc, Mutex};
             Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
         let input = "G:\\av1test\\tA.mp4";
         assert!(std::path::Path::new(input).exists(), "short test source missing");
-        let analysis = crate::chunk_encode::analyze(input, &log).expect("pre-analysis failed");
+        let analysis = crate::chunk_encode::analyze(input, &log, None, None).expect("pre-analysis failed");
         assert!(!analysis.scenes.is_empty(), "expected detected scenes for tA.mp4");
         let initial_crf = crate::chunk_encode::quality_to_crf(90.0);
         let ranges: Vec<ChunkRange> = analysis.scenes.iter().map(|sc| ChunkRange {
@@ -1889,7 +1875,7 @@ use std::sync::{Arc, Mutex};
         let backend = crate::quality::detect_metric_backend(&log);
         let output = "G:\\av1test\\_codegen_grain_score_test.mp4";
         if std::fs::metadata(output).is_ok() { let _ = std::fs::remove_file(output); }
-        let src_bps = crate::ffmpeg::probe_stream_info(input, &log)
+        let src_bps = crate::ffmpeg::probe_stream_info(input, &log, None, None)
             .map(|s| {
                 if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps }
                 else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration }
@@ -1929,7 +1915,7 @@ use std::sync::{Arc, Mutex};
             Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
         let input = "G:\\av1test\\tA.mp4";
         assert!(std::path::Path::new(input).exists(), "short test source missing");
-        let analysis = crate::chunk_encode::analyze(input, &log).expect("pre-analysis failed");
+        let analysis = crate::chunk_encode::analyze(input, &log, None, None).expect("pre-analysis failed");
         assert!(!analysis.scenes.is_empty(), "expected detected scenes for tA.mp4");
         let initial_crf = crate::chunk_encode::quality_to_crf(90.0);
         let ranges: Vec<ChunkRange> = analysis.scenes.iter().map(|sc| ChunkRange {
@@ -1942,7 +1928,7 @@ use std::sync::{Arc, Mutex};
         let backend = crate::quality::detect_metric_backend(&log);
         let output = "G:\\av1test\\_codegen_legacy_zero_resume_test.mp4";
         if std::fs::metadata(output).is_ok() { let _ = std::fs::remove_file(output); }
-        let src_bps = crate::ffmpeg::probe_stream_info(input, &log)
+        let src_bps = crate::ffmpeg::probe_stream_info(input, &log, None, None)
             .map(|s| {
                 if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps }
                 else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration }
