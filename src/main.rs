@@ -1270,7 +1270,7 @@ impl Av1App {
         s.horizontal(|h| {
             // The default fill (selection bg_fill) has weak contrast on the light background, so
             // use an explicit amber fill matching the primary action button in both themes.
-            h.add(egui::ProgressBar::new(frac)
+            let resp = h.add(egui::ProgressBar::new(frac)
                 .fill(if frac > 0.0 {
                     if self.theme_dark {
                         Color32::from_rgb(230, 126, 34)
@@ -1280,8 +1280,33 @@ impl Av1App {
                 } else {
                     // At 0% the amber fill would draw a stray sliver behind the "0%" text.
                     Color32::TRANSPARENT
-                })
-                .text(&status));
+                }));
+            let rect = resp.rect;
+            // Overlay a dark rounded chip carrying the status text so the label is legible over the
+            // fill in both themes (the default foreground has weak contrast against the amber).
+            if !status.is_empty() && rect.height() > 0.0 {
+                let galley = egui::WidgetText::from(
+                    RichText::new(status.clone()).color(Color32::WHITE).strong(),
+                )
+                .into_galley(h, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::default());
+                let text_size = galley.size();
+                let pad_x = 14.0;
+                let pad_y = 8.0;
+                let badge_w = (text_size.x + pad_x * 2.0).min(rect.width());
+                let badge_h = text_size.y + pad_y * 2.0;
+                let center_x = rect.min.x + rect.width() / 2.0;
+                let center_y = rect.min.y + rect.height() / 2.0;
+                let badge = egui::Rect::from_min_size(
+                    egui::Pos2::new(center_x - badge_w / 2.0, center_y - badge_h / 2.0),
+                    egui::Vec2::new(badge_w, badge_h),
+                );
+                h.painter().rect_filled(badge, 6.0, Color32::from_black_alpha(165));
+                let pos = egui::Pos2::new(
+                    center_x - text_size.x / 2.0,
+                    center_y - text_size.y / 2.0,
+                );
+                h.painter().with_clip_rect(badge).galley(pos, galley, Color32::WHITE);
+            }
         });
     }
 
@@ -1321,8 +1346,8 @@ impl Av1App {
                         h.ctx().request_repaint();
                     }
                 } else {
-                    if h.add(egui::Button::new("Cancel")
-                        .fill(Color32::from_rgb(195, 65, 65))
+                    if h.add(egui::Button::new(RichText::new("Cancel").color(Color32::WHITE).strong())
+                        .fill(Color32::from_rgb(185, 28, 28))
                         .min_size(Vec2::new(130.0, 32.0)))
                     .clicked() {
                         self.cancelled.store(true, Ordering::Relaxed);

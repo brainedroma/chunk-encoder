@@ -489,6 +489,19 @@ fn warm_start_crf(rolling_avg: f64, r_crf: u32, base_crf: f64) -> f64 {
     (rolling_avg + (r_crf as f64 - base_crf)).clamp(CRF_FLOOR, CRF_CEIL)
 }
 
+/// CRF value recorded into the shared history after an accepted chunk. When the very first
+/// attempt already overshoots the target by more than 1.5 VMAF points, the chunk needed less
+/// compression than requested: record a nudged-up CRF (one retry step higher, capped at the
+/// base CRF and the allowed range) so the next chunk's warm start does not drift lower than
+/// what this chunk actually required.
+fn crf_to_record(used_crf: f64, base_crf: f64, attempt_zero: bool, mean: f64, target_quality: f64) -> f64 {
+    if attempt_zero && mean > target_quality + 1.5 {
+        ((used_crf + 2.0).min(base_crf)).clamp(CRF_FLOOR, CRF_CEIL)
+    } else {
+        used_crf
+    }
+}
+
 /// Adaptive tolerance for the first-attempt early-exit: the VMAF scale compresses near the
 /// top end, so high targets get a tighter mean tolerance.
 pub fn warm_tolerance(target_quality: f64) -> f64 {
@@ -1141,6 +1154,10 @@ Ok(sc) => {
         } else {
             crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] attempt {a} crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED"));
         }
+        // Record the winning CRF into the shared history (with upward recovery when the first attempt
+        // already overshoots the target) so the next chunk's warm start does not drift lower than what
+        // this chunk actually required.
+        crf_history.record(crf_to_record(cur_crf, base_crf, a == 0, m, target_quality));
         break;
     } else {
                                     // Keep this attempt as the current best while retrying lower-CRF variants.
@@ -1167,11 +1184,6 @@ Ok(sc) => {
                                 cur_crf = (cur_crf - RETRY_STEP).clamp(HARD_CRF_FLOOR, 52.0);
                             }
                         }
-                        }
-                        // Record the winning CRF of a freshly encoded, accepted chunk into the shared history
-                        // (cached/resumed chunks skip this branch, so they never skew the warm-start window).
-                        if did_accept {
-                            crf_history.record(cur_crf);
                         }
                     }
                     // Cancelled mid-attempt: drop the partial attempt file + reference clip and stop this worker.
@@ -1515,6 +1527,21 @@ use std::sync::{Arc, Mutex};
         // Adaptive tolerance tightens near the top of the VMAF scale.
         assert_eq!(super::warm_tolerance(95.0), 0.40);
         assert_eq!(super::warm_tolerance(97.0), 0.25);
+    }
+
+    #[test]
+    fn crf_to_record_upward_recovery() {
+        // Attempt-0 overshoot: the recorded CRF nudges up so the next chunk does not warm-start lower
+        // than what this chunk actually required (capped at the base CRF, clamped to [CRF_FLOOR, CRF_CEIL]).
+        assert_eq!(super::crf_to_record(30.0, 34.0, true, 98.0, 96.0), 32.0);
+        // Capped at the base CRF.
+        assert_eq!(super::crf_to_record(35.0, 36.0, true, 98.0, 96.0), 36.0);
+        // Clamped to CRF_CEIL.
+        assert_eq!(super::crf_to_record(37.0, 40.0, true, 98.0, 96.0), super::CRF_CEIL);
+        // No upward adjustment when the mean is within tolerance of the target (no overshoot).
+        assert_eq!(super::crf_to_record(30.0, 34.0, true, 96.0, 96.0), 30.0);
+        // No upward adjustment on a retry attempt (only the first attempt qualifies).
+        assert_eq!(super::crf_to_record(30.0, 34.0, false, 98.0, 96.0), 30.0);
     }
 
     #[test]
