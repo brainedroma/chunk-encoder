@@ -599,6 +599,35 @@ fn worker_count(encoder: &str) -> usize {
 
 static PHYS_CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
+/// Count unique physical cores in `/proc/cpuinfo` text by pairing each processor block's
+/// `physical id` with its `core id`. Returns the number of distinct `(physical id, core id)`
+/// pairs (i.e. physical cores across all sockets). Returns 0 when the sample contains no
+/// complete pair (e.g. hypervisors that omit or zero the `core id`).
+#[cfg(any(target_os = "linux", test))]
+fn unique_physical_core_count(cpuinfo: &str) -> usize {
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut phys: Option<String> = None;
+    let mut core: Option<String> = None;
+    for line in cpuinfo.lines() {
+        let mut parts = line.splitn(2, ':');
+        let k = match parts.next() { Some(k) => k.trim(), None => continue };
+        let v = match parts.next() { Some(v) => v.trim().to_string(), None => continue };
+        if k == "processor" {
+            if let (Some(p), Some(c)) = (phys.take(), core.take()) {
+                seen.insert((p, c));
+            }
+        } else if k == "physical id" {
+            phys = Some(v);
+        } else if k == "core id" {
+            core = Some(v);
+        }
+    }
+    if let (Some(p), Some(c)) = (phys, core) {
+        seen.insert((p, c));
+    }
+    seen.len()
+}
+
 /// Physical core count using std only; falls back to `(logical / 2).max(1)` when the OS-specific
 /// query fails. Cached so repeated calls don't re-scan /proc or spawn PowerShell.
 pub fn physical_core_count() -> usize {
@@ -606,17 +635,17 @@ pub fn physical_core_count() -> usize {
         #[cfg(target_os = "linux")]
         {
             if let Ok(content) = fs::read_to_string("/proc/cpuinfo") {
-                let ids: std::collections::HashSet<String> = content.lines()
-                    .filter_map(|l| {
-                        let mut parts = l.splitn(2, ':');
-                        let k = parts.next()?;
-                        let v = parts.next()?;
-                        (k.trim() == "physical id").then(|| v.trim().to_string())
-                    })
-                    .collect();
-                if !ids.is_empty() {
-                    return ids.len();
+                let cores = unique_physical_core_count(&content);
+                if cores > 1 {
+                    return cores;
                 }
+                // Fewer than two distinct physical cores — typical on single-socket machines and
+                // hypervisors/VMs where every vCPU reports `core id : 0` or omits it entirely.
+                // Prefer the real parallelism count so a 4-vCPU VM reports 4 cores rather than 1.
+                return std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .max(1);
             }
         }
         #[cfg(target_os = "macos")]
@@ -2110,5 +2139,23 @@ use std::sync::{Arc, Mutex};
         let joined = args.join(" ");
         assert!(joined.contains("matroska"), "mkv remux must force matroska muxer: {}", joined);
         assert!(!joined.contains("mov_text"), "mkv remux must not convert to mov_text: {}", joined);
+    }
+
+    #[test]
+    fn unique_physical_core_count_parses_proc_cpuinfo() {
+        // A real 4-core single-socket system (no HT): each processor block has a distinct
+        // (physical id, core id). The old code counted unique `physical id` values (sockets)
+        // and returned 1 here; the fixed parser must return the physical core count (4).
+        let four_core = "processor\t: 0\ncore id\t: 0\nphysical id\t: 0\nsiblings\t: 4\nprocessor\t: 1\ncore id\t: 1\nphysical id\t: 0\nsiblings\t: 4\nprocessor\t: 2\ncore id\t: 2\nphysical id\t: 0\nsiblings\t: 4\nprocessor\t: 3\ncore id\t: 3\nphysical id\t: 0\nsiblings\t: 4\n";
+        assert_eq!(super::unique_physical_core_count(four_core), 4, "must count distinct (physical id, core id) pairs");
+
+        // A hypervisor/VM where every vCPU reports the same `core id : 0`: only one distinct pair,
+        // so the caller falls back to available_parallelism() (see physical_core_count).
+        let vm_zero_core_id = "processor\t: 0\ncore id\t: 0\nphysical id\t: 0\nprocessor\t: 1\ncore id\t: 0\nphysical id\t: 0\nprocessor\t: 2\ncore id\t: 0\nphysical id\t: 0\nprocessor\t: 3\ncore id\t: 0\nphysical id\t: 0\n";
+        assert_eq!(super::unique_physical_core_count(vm_zero_core_id), 1, "all-zero core ids collapse to a single pair");
+
+        // A VM that omits `core id` entirely: no complete (physical id, core id) pairs at all.
+        let vm_no_core_id = "processor\t: 0\nphysical id\t: 0\nprocessor\t: 1\nphysical id\t: 0\n";
+        assert_eq!(super::unique_physical_core_count(vm_no_core_id), 0, "missing core id yields no pairs");
     }
 }
