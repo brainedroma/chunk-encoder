@@ -2368,6 +2368,13 @@ fn window_icon() -> Option<egui::IconData> {
     })
 }
 
+/// Short display version for the window title (e.g. Cargo "0.54.0" -> "v0.54"). The patch
+/// component is dropped so the title and release assets stay consistent across increments.
+fn display_version() -> String {
+    let v = env!("CARGO_PKG_VERSION");
+    format!("v{}", v.strip_suffix(".0").unwrap_or(v))
+}
+
 fn main() -> eframe::Result {
     install_panic_hook();
     // On WSLg, winit's Wayland backend can drop the compositor socket during rapid surface
@@ -2415,7 +2422,8 @@ fn main() -> eframe::Result {
     {
         native_options.renderer = eframe::Renderer::Glow;
     }
-    let result = eframe::run_native("ChunkEncoder", native_options, Box::new(|cc| Ok(Box::new(Av1App::new(cc)))));
+    let app_title = format!("ChunkEncoder {}", display_version());
+    let result = eframe::run_native(app_title.as_str(), native_options, Box::new(|cc| Ok(Box::new(Av1App::new(cc)))));
     // On Linux/WSLg, closing the window (or a compositor broken pipe during teardown) surfaces as a
     // winit event-loop error rather than a clean return. Treat it as normal shutdown instead of a
     // spurious failure so the app exits with status 0.

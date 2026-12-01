@@ -1,21 +1,68 @@
 # Builds the release binary for Windows (native cargo) and for Linux (native cargo inside WSL
-# Debian), and packages both into dist\chunk-encoder.zip together with ffmpeg/ffprobe for each
-# platform (from vendor/). The package is therefore self-contained on Windows and Linux.
+# Debian), and packages each platform into its own self-contained release zip:
+#   dist/chunk-encoder-v<VERSION>-windows.zip  -> chunk-encoder.exe + Windows bin/ tools
+#   dist/chunk-encoder-v<VERSION>-linux.zip    -> Linux ELF chunk-encoder + Linux bin/ tools
+# Before building, the version in Cargo.toml is bumped by +0.01 (e.g. 0.54 -> 0.55) unless the
+# -NoBump switch is passed, in which case the current version is packaged as-is.
+param([switch]$NoBump)
+
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ReleaseDir = Join-Path $Root "target\release"
 $VendorDir  = Join-Path $Root "vendor"
 $DistDir    = Join-Path $Root "dist"
-$StageDir   = Join-Path $DistDir "chunk-encoder"
-$PkgBin     = Join-Path $StageDir "bin"
-$ZipPath    = Join-Path $DistDir "chunk-encoder.zip"
-$LinuxExe   = Join-Path $StageDir "chunk-encoder"
+$CargoToml  = Join-Path $Root "Cargo.toml"
 
-# The staging directory is preserved between runs so a binary already staged for one platform
-# stays in the package; the per-platform files staged below are force-overwritten each run.
-New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
-New-Item -ItemType Directory -Path $PkgBin -Force | Out-Null
+function Get-CargoVersion {
+    param([string]$path)
+    $content = Get-Content -Raw $path
+    if ($content -match '(?m)^version\s*=\s*"([^"]+)"') { return $Matches[1] }
+    throw "Could not parse version from $path"
+}
+
+# Render a semver string like "0.54.0" as its short display form "0.54" (for titles + zip names).
+function Get-DisplayVersion {
+    param([string]$version)
+    if ($version.EndsWith(".0")) { return $version.Substring(0, $version.Length - 2) }
+    return $version
+}
+
+# Bump the version by +0.01 (increment minor, reset patch): "0.54.0" -> "0.55.0".
+function Get-BumpedVersion {
+    param([string]$version)
+    $parts = $version.Split(".")
+    $major = [int]$parts[0]
+    $minor = if ($parts.Count -gt 1) { [int]$parts[1] } else { 0 }
+    "$major.$($minor + 1).0"
+}
+
+$currentVersion = Get-CargoVersion $CargoToml
+if ($NoBump) {
+    $version = $currentVersion
+} else {
+    $version = Get-BumpedVersion $currentVersion
+    $newContent = (Get-Content -Raw $Cargo.toml).Replace("`"$currentVersion`"", "`"$version`"")
+    [System.IO.File]::WriteAllText($CargoToml, $newContent, [System.Text.UTF8Encoding]::new())
+    Write-Host "Bumped version: $currentVersion -> $version"
+}
+$displayVersion = Get-DisplayVersion $version
+Write-Host "Packaging chunk-encoder v$displayVersion (Windows + Linux)"
+
+$WinStage = Join-Path $DistDir ("chunk-encoder-v{0}-windows" -f $displayVersion)
+$LinuxStage = Join-Path $DistDir ("chunk-encoder-v{0}-linux" -f $displayVersion)
+$WinBin = Join-Path $WinStage "bin"
+$LinuxBin = Join-Path $LinuxStage "bin"
+$WinZip = Join-Path $DistDir ("chunk-encoder-v{0}-windows.zip" -f $displayVersion)
+$LinuxZip = Join-Path $DistDir ("chunk-encoder-v{0}-linux.zip" -f $displayVersion)
+$LinuxExe = Join-Path $LinuxStage "chunk-encoder"
+
+# Fresh staging directories each run so every zip reflects only the freshly built binaries.
+foreach ($dir in @($WinStage, $LinuxStage)) {
+    if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $dir "bin") -Force | Out-Null
+}
 
 Write-Host "=== [1/5] Building Windows release binary ..."
 # Run the native build via Start-Process so its stdout does not surface as a
@@ -28,7 +75,7 @@ if (-not (Test-Path $Exe)) { throw "Release binary not found: $Exe" }
 # the runtime looks for the binaries in <exe_dir>\bin before falling back to PATH.
 $ExeBinDir = Join-Path $ReleaseDir "bin"
 New-Item -ItemType Directory -Path $ExeBinDir -Force | Out-Null
-foreach ($name in @("ffmpeg.exe", "ffprobe.exe", "ffmpeg", "ffprobe")) {
+foreach ($name in @("ffmpeg.exe", "ffprobe.exe")) {
     $src = Join-Path $VendorDir $name
     if (Test-Path $src) { Copy-Item $src $ExeBinDir -Force }
 }
@@ -41,7 +88,7 @@ $wslRepo = & wsl -d Debian wslpath -u $repoFwd
 if ([string]::IsNullOrWhiteSpace($wslRepo) -or -not $wslRepo.StartsWith("/mnt/")) {
     throw "Unexpected WSL repo path: '$wslRepo'"
 }
-$stageWsl = "$wslRepo/dist/chunk-encoder"
+$stageWsl = "$wslRepo/dist/chunk-encoder-v$displayVersion-linux"
 # The WSL side runs this script: it syncs the minimal set of project files into a native build
 # directory, compiles the release binary there, and stages the resulting ELF back into the package
 # staging directory (via /mnt/... on the 9P mount). The build directory is wiped each run so the
@@ -85,10 +132,14 @@ for ($i = 0; $i -lt 30; $i++) {
 if (-not $staged) { throw "Linux ELF not staged after WSL build: $LinuxExe" }
 
 Write-Host "=== [3/5] Staging package contents ..."
-Copy-Item $Exe (Join-Path $StageDir "chunk-encoder.exe") -Force
-foreach ($name in @("ffmpeg.exe", "ffprobe.exe", "ffmpeg", "ffprobe")) {
+Copy-Item $Exe (Join-Path $WinStage "chunk-encoder.exe") -Force
+foreach ($name in @("ffmpeg.exe", "ffprobe.exe")) {
     $src = Join-Path $VendorDir $name
-    if (Test-Path $src) { Copy-Item $src (Join-Path $PkgBin $name) -Force }
+    if (Test-Path $src) { Copy-Item $src (Join-Path $WinBin $name) -Force }
+}
+foreach ($name in @("ffmpeg", "ffprobe")) {
+    $src = Join-Path $VendorDir $name
+    if (Test-Path $src) { Copy-Item $src (Join-Path $LinuxBin $name) -Force }
 }
 
 # Default settings.json (matches the app defaults when the file is absent).
@@ -108,17 +159,23 @@ $defaultSettings = @{
     keep_av1_suffix = $true
     skip_existing = $true
 } | ConvertTo-Json
-Set-Content -Path (Join-Path $StageDir "settings.json") -Value $defaultSettings
+Set-Content -Path (Join-Path $WinStage "settings.json") -Value $defaultSettings
+Set-Content -Path (Join-Path $LinuxStage "settings.json") -Value $defaultSettings
 
 Write-Host "=== [4/5] Verifying staging ..."
+if ((Get-Item (Join-Path $WinStage "chunk-encoder.exe")).Length -le 0) { throw "Windows executable is empty" }
+if (-not (Test-Path (Join-Path $WinBin "ffmpeg.exe"))) { throw "ffmpeg.exe not staged in Windows bin/" }
 if ((Get-Item $LinuxExe).Length -le 0) { throw "Linux ELF is empty: $LinuxExe" }
 if ((Get-Item $LinuxExe).LastWriteTime -lt (Get-Date).AddMinutes(-5)) {
     throw "Linux ELF appears stale (LastWriteTime older than 5 minutes): $LinuxExe"
 }
-if (-not (Test-Path (Join-Path $StageDir "chunk-encoder.exe"))) { throw "Windows executable not staged" }
-if (-not (Test-Path (Join-Path $PkgBin "ffmpeg"))) { throw "ffmpeg not staged in bin/" }
+if (-not (Test-Path (Join-Path $LinuxBin "ffmpeg"))) { throw "ffmpeg not staged in Linux bin/" }
 
 Write-Host "=== [5/5] Zipping ..."
-if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
-Compress-Archive -Path $StageDir -DestinationPath $ZipPath -Force
-Write-Host "Done: $ZipPath"
+if (Test-Path $WinZip) { Remove-Item $WinZip -Force }
+if (Test-Path $LinuxZip) { Remove-Item $LinuxZip -Force }
+Compress-Archive -Path $WinStage -DestinationPath $WinZip -Force
+Compress-Archive -Path $LinuxStage -DestinationPath $LinuxZip -Force
+Write-Host "Done:"
+Write-Host "  $WinZip"
+Write-Host "  $LinuxZip"
