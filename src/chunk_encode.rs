@@ -84,9 +84,9 @@ pub const CRF_CEIL: f64 = 38.0;
 pub const MIN_BITRATE_FRACTION: f64 = 0.6;
     // Closed-loop retry parameters. Budget must let CRF sweep from CRF_CEIL down to HARD_CRF_FLOOR
     // before giving up, so the per-chunk bitrate floor has a real chance to be reached.
-    const MAX_RETRIES: usize = 16;
+    const MAX_RETRIES: usize = 6;
     const RETRY_STEP: f64 = 2.0;
-const HARD_CRF_FLOOR: f64 = 8.0;
+const HARD_CRF_FLOOR: f64 = 14.0;
 
 fn tag_val(tags: &serde_json::Value, key: &str) -> f64 {
     tags.get(key).and_then(|v| v.as_str()).map_or(0.0, |s| s.parse::<f64>().unwrap_or(0.0))
@@ -518,6 +518,25 @@ fn adaptive_retry_step(mean: f64, p5: f64, target_quality: f64, met_bits: bool) 
         3.0
     } else {
         4.0
+    }
+}
+
+/// Decide whether an encoded attempt meets the quality/bitrate acceptance criteria. When the mean already
+/// overshoots the target by >= 2.0 points, the worst-case p5 margin is widened so a single end-credit or
+/// fade-to-black frame does not force endless retries down to near-lossless CRF; otherwise the strict
+/// per-attempt thresholds apply.
+fn would_accept(m: f64, p: f64, met_bits: bool, attempt: usize, target_quality: f64, tol: f64) -> bool {
+    let p_threshold = if m >= target_quality + 2.0 {
+        target_quality - 3.5
+    } else if attempt == 0 {
+        target_quality - 0.2
+    } else {
+        target_quality
+    };
+    if attempt == 0 {
+        m >= target_quality - tol && p >= p_threshold && met_bits
+    } else {
+        m >= target_quality && p >= p_threshold && met_bits
     }
 }
 
@@ -1187,11 +1206,7 @@ Ok(sc) => {
     let met_bits = min_kbps <= 0.0 || kbps >= min_kbps;
     // First-attempt early-exit: accept when the mean is within the adaptive tolerance and the worst-case
     // percentile + bitrate floor are still protected. Retries use the strict acceptance rule.
-    let accepted = if a == 0 {
-        m >= target_quality - tol && p >= target_quality - 0.2 && met_bits
-    } else {
-        m >= target_quality && p >= target_quality && met_bits
-    };
+    let accepted = would_accept(m, p, met_bits, a, target_quality, tol);
     // (per-attempt mean/p5/bits/accept decision is recorded via log_success/log_retry below)
     if accepted {
         best_score = Some(sc.clone());
@@ -1215,7 +1230,14 @@ Ok(sc) => {
                                         best_enc = Some(enc_path.clone());
                                     }
                                       let step = adaptive_retry_step(m, p, target_quality, met_bits);
-                                      cur_crf = (cur_crf - step).clamp(HARD_CRF_FLOOR, 52.0);
+                                      let next_crf = (cur_crf - step).clamp(HARD_CRF_FLOOR, 52.0);
+                                      // Anti-duplicate guard: once CRF has hit HARD_CRF_FLOOR the next value clamps back to the
+                                      // same CRF, so break out and keep the best attempt instead of re-encoding identical files.
+                                      if (next_crf as u32) >= (cur_crf as u32) {
+                                          crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt {a} mean={m:.2} p5={p:.2} bits={kbps:.0}k (floor {min_kbps:.0}k) -> CRF at floor {cur_crf:.0}, stopping retries (best kept)"));
+                                          break;
+                                      }
+                                      cur_crf = next_crf;
                                       progress.lock().unwrap().retry();
                                        crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt {a} mean={m:.2} p5={p:.2} bits={kbps:.0}k (floor {min_kbps:.0}k) -> retry crf={cur_crf:.0} (step -{step:.0}, target {target_quality:.0})"));
                                 }
@@ -1623,6 +1645,59 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::adaptive_retry_step(92.0, 92.0, 96.0, true), 3.0);
         // Deficit > 4.0 -> fast jump of 4.0 for complex/high-motion scenes.
         assert_eq!(super::adaptive_retry_step(91.0, 91.0, 96.0, true), 4.0);
+    }
+
+    #[test]
+    fn retry_loop_breaks_at_crf_floor_without_duplicates() {
+        // Starting already at the floor: the first attempt's next CRF clamps back to the floor, so the
+        // guard breaks immediately and exactly one encode happens (no duplicate CRF).
+        let target = 94.0;
+        let mut cur_crf = super::HARD_CRF_FLOOR;
+        let mut crfs = Vec::new();
+        for _ in 0..=super::MAX_RETRIES {
+            crfs.push(cur_crf);
+            let step = super::adaptive_retry_step(target - 0.5, target - 0.5, target, false);
+            let next_crf = (cur_crf - step).clamp(super::HARD_CRF_FLOOR, 52.0);
+            if (next_crf as u32) >= (cur_crf as u32) {
+                break;
+            }
+            cur_crf = next_crf;
+        }
+        assert_eq!(crfs.len(), 1, "must encode once at the floor, not repeat the same CRF");
+        assert_eq!(crfs[0], super::HARD_CRF_FLOOR);
+
+        // Starting one retry-step above the floor still terminates exactly at the floor with no duplicate
+        // consecutive CRF.
+        let mut cur_crf = super::HARD_CRF_FLOOR + 2.0;
+        let mut crfs = Vec::new();
+        for _ in 0..=super::MAX_RETRIES {
+            crfs.push(cur_crf);
+            let step = super::adaptive_retry_step(target - 0.5, target - 0.5, target, false);
+            let next_crf = (cur_crf - step).clamp(super::HARD_CRF_FLOOR, 52.0);
+            if (next_crf as u32) >= (cur_crf as u32) {
+                break;
+            }
+            cur_crf = next_crf;
+        }
+        for w in crfs.windows(2) {
+            assert_ne!(w[0] as u32, w[1] as u32, "duplicate consecutive CRF encode detected");
+        }
+        assert_eq!(*crfs.last().unwrap(), super::HARD_CRF_FLOOR, "must terminate exactly at the floor");
+    }
+
+    #[test]
+    fn high_mean_chunks_accept_minor_p5_dips() {
+        let target = 94.0;
+        // Mean well above the target with only a minor p5 dip: accepted on both attempt 0 and retries.
+        assert!(super::would_accept(97.74, 90.90, true, 0, target, 1.0));
+        assert!(super::would_accept(97.74, 90.90, true, 3, target, 1.0));
+        // A p5 dipping to exactly target - 3.5 is the widened acceptance boundary: still accepted.
+        assert!(super::would_accept(97.74, 90.5, true, 0, target, 1.0));
+        // A p5 dipping below target - 3.5 is rejected even when the mean is high.
+        assert!(!super::would_accept(97.74, 90.0, true, 0, target, 1.0));
+        // Low-mean chunks keep the strict thresholds (attempt 0: -0.2, retries: 0).
+        assert!(!super::would_accept(93.5, 93.5, true, 0, target, 1.0));
+        assert!(!super::would_accept(93.5, 93.5, true, 3, target, 1.0));
     }
 
     #[test]
