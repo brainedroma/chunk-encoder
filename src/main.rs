@@ -430,9 +430,9 @@ fn log_line_color(msg: &str, level: LogLevel, dark: bool) -> Color32 {
         };
     }
     if dark {
-        // Neutral [CHUNK ...] status lines (warm-start, promoted, instant resume, scene noise, …)
+        // Neutral [CHUNK ...] / [REF ...] status lines (warm-start, promoted, instant resume, scene noise, …)
         // get a distinct cyan accent; level-based colors keep their precedence for the rest.
-        if level == LogLevel::Info && lower.starts_with("[chunk") {
+        if level == LogLevel::Info && (lower.starts_with("[chunk") || lower.starts_with("[ref")) {
             return Color32::from_rgb(80, 220, 255);
         }
         match level {
@@ -453,8 +453,8 @@ fn log_line_color(msg: &str, level: LogLevel, dark: bool) -> Color32 {
             Color32::from_rgb(180, 83, 9)
         } else if lower.contains("[phase]") || lower.contains("[setup]") {
             Color32::from_rgb(29, 78, 216)
-        } else if lower.starts_with("[chunk") {
-            // Neutral [CHUNK ...] status lines (warm-start, promoted, instant resume, scene noise, …):
+        } else if lower.starts_with("[chunk") || lower.starts_with("[ref") {
+            // Neutral [CHUNK ...] / [REF ...] status lines (warm-start, promoted, instant resume, scene noise, …):
             // distinct light-blue accent on the light card, keeping green/amber/red for the levels above.
             Color32::from_rgb(0, 124, 206)
         } else {
@@ -619,7 +619,7 @@ impl Av1App {
             crate::ffmpeg::log_error(&log, format!("[ERROR] ffprobe.exe not found (looked in {} and PATH)", embed::bin_dir().display()));
         }
         Av1App {
-            source_path: "input.mp4".to_string(),
+            source_path: String::new(),
             output_path: String::new(),
             encoder_idx,
             format_idx,
@@ -671,8 +671,13 @@ impl Av1App {
         queued_output_path(&PathBuf::from(src), &None, fmt, self.add_av1_suffix, &None).display().to_string()
     }
 
+    /// The single-file encode can start only when a source video is set AND exists on disk.
+    fn source_valid(&self) -> bool {
+        !self.source_path.trim().is_empty() && std::fs::metadata(&self.source_path).is_ok()
+    }
+
     pub fn start_encoding(&mut self) -> bool {
-        if self.busy.load(Ordering::Relaxed) || self.source_path.trim().is_empty() { return false; }
+        if self.busy.load(Ordering::Relaxed) || !self.source_valid() { return false; }
         self.encode_started_at = Some(std::time::Instant::now());
         self.final_elapsed = None;
         self.final_summary = None;
@@ -815,6 +820,8 @@ impl Av1App {
             q.retain(|it| !matches!(it.status, QueueStatus::Done(_) | QueueStatus::Failed(_)));
         } else {
             q.clear();
+            // Clear All also resets the batch output directory selection.
+            self.batch_output_dir = None;
         }
         save_queue_state(&q);
     }
@@ -1455,7 +1462,9 @@ impl Av1App {
                     // Amber accent button: an explicit fill overrides egui's hover/press states,
                     // so the slight brighten on hover is drawn as a translucent overlay on top.
                     let start_label = if queue_pending > 0 { "Start Queue" } else { "Start Encode" };
-                    let response = h.add(egui::Button::new(RichText::new(start_label).color(Color32::WHITE))
+                    // Single-file encode needs a source video that exists; the queue path only needs pending items.
+                    let start_enabled = queue_pending > 0 || self.source_valid();
+                    let response = h.add_enabled(start_enabled, egui::Button::new(RichText::new(start_label).color(Color32::WHITE))
                         .fill(if self.theme_dark {
                             Color32::from_rgb(230, 126, 34)
                         } else {
@@ -1893,6 +1902,21 @@ mod tests {
             r"C:\Users\x\temp\myffmpeg.exe -hide_banner -y -i in.mp4"
         ));
         assert!(!crate::ffmpeg::is_ffmpeg_command_line(""));
+        // [REF]/[PHASE] status lines must stay visible even with the Hide FFmpeg cmds filter on.
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
+            "[REF] Extracted 5/5 reference chunks"
+        ));
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
+            "[PHASE] Pre-extracting 120 reference chunks in a single pass..."
+        ));
+    }
+
+    #[test]
+    fn clear_all_resets_output_dir() {
+        let mut app = test_app();
+        app.batch_output_dir = Some(PathBuf::from("out"));
+        app.clear_queue(false);
+        assert!(app.batch_output_dir.is_none(), "Clear All must reset the batch output directory");
     }
 
     #[test]
