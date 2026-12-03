@@ -1,11 +1,12 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 /// Color-coded log entry for the GUI console.
 #[derive(Debug, Clone)]
-pub struct LogEntry { pub msg: String, pub level: LogLevel }
+pub struct LogEntry { pub msg: String, pub level: LogLevel, pub id: u64 }
 
 #[derive(Debug, Clone, PartialEq, Copy)]
 pub enum LogLevel { Info, Warning, Retry, Error, Success }
@@ -26,11 +27,16 @@ impl LogLevel {
 /// Thread-safe in-memory log store backing the GUI console.
 #[derive(Default)]
 pub struct LogStore {
-pub entries: VecDeque<LogEntry>,
+    pub entries: VecDeque<LogEntry>,
+    /// Monotonically increasing id assigned on push (never reset on clear/take) so that
+    /// save_job_log can append only the entries it has not written to a file yet.
+    next_id: u64,
+    /// Maximum entry id already written to each per-job log file (for save_job_log dedup).
+    written_to: HashMap<std::path::PathBuf, u64>,
 }
 
 impl LogStore {
-    fn push(&mut self, level: LogLevel, msg: &str) {
+    pub fn push(&mut self, level: LogLevel, msg: &str) {
         if self.entries.len() > 500 {
             let mut drop = (self.entries.len() as usize - 500).max(1);
             while drop > 0 && !self.entries.is_empty() {
@@ -38,7 +44,8 @@ impl LogStore {
                 drop -= 1;
             }
         }
-        self.entries.push_back(LogEntry { msg: msg.to_string(), level });
+        self.next_id += 1;
+        self.entries.push_back(LogEntry { msg: msg.to_string(), level, id: self.next_id });
     }
 }
 
@@ -80,6 +87,62 @@ pub fn log_retry(log: &CmdLog, msg: String) {
 pub fn log_success(log: &CmdLog, msg: String) {
     let mut s = log.lock().unwrap();
     s.push(LogLevel::Success, &msg);
+}
+
+/// Per-job log file path: `<output_path>.log` next to the output file itself
+/// (e.g. `Episode.mkv` -> `Episode.mkv.log`).
+pub fn job_log_path(output_path: &std::path::Path) -> std::path::PathBuf {
+    let p = std::path::Path::new(output_path);
+    let name = match p.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => p.to_string_lossy().into_owned(),
+    };
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(format!("{name}.log")),
+        _ => std::path::PathBuf::from(format!("{name}.log")),
+    }
+}
+
+/// Persist every log entry for a job to `<output_path>.log` (created as needed, appended when
+/// the file already exists). Non-fatal: missing parents and I/O errors are ignored so log
+/// writing never interrupts an encode. Entries already written to this file are skipped so a
+/// batch queue writes each job's own lines to its own log exactly once.
+pub fn save_job_log(log: &CmdLog, output_path: &str) {
+    let path = job_log_path(std::path::Path::new(output_path));
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let mut s = log.lock().unwrap();
+    let mut max_written = s.written_to.get(&path).copied().unwrap_or(0);
+    for e in &s.entries {
+        if e.id > max_written {
+            let _ = writeln!(file, "{}", e.msg);
+            max_written = e.id;
+        }
+    }
+    s.written_to.insert(path, max_written);
+}
+
+/// True when the log line is a raw ffmpeg/ffprobe command invocation (the full executable
+/// path as first token followed by arguments), as logged by `run_cmd_cancelled`. Status lines
+/// such as `[CHUNK ...]`, `[CONCAT]`, warnings and errors start with their tag instead.
+pub fn is_ffmpeg_command_line(msg: &str) -> bool {
+    match msg.split_whitespace().next() {
+        Some(first) => {
+            // First token must be the executable itself (basename), e.g.
+            // C:\...\chunk_encoder\ffmpeg.exe or /usr/bin/ffmpeg.
+            let base = first.rsplit(['/', '\\']).next().unwrap_or(first).to_lowercase();
+            let stem = base.strip_suffix(".exe").unwrap_or(&base);
+            stem == "ffmpeg" || stem == "ffprobe"
+        }
+        None => false,
+    }
 }
 
 /// Live progress state shared between the encode worker thread(s) and the GUI.

@@ -220,6 +220,8 @@ struct SavedPrefs {
     batch_output_dir: String,
     add_av1_suffix: bool,
     skip_existing: bool,
+    save_log: bool,
+    hide_ffmpeg_cmds: bool,
 }
 
 fn load_settings() -> Option<SavedPrefs> {
@@ -252,6 +254,8 @@ fn load_settings() -> Option<SavedPrefs> {
             .or_else(|| v.get("keep_av1_suffix").and_then(|x| x.as_bool()))
             .unwrap_or(false),
         skip_existing: v.get("skip_existing").and_then(|x| x.as_bool()).unwrap_or(true),
+        save_log: v.get("save_log").and_then(|x| x.as_bool()).unwrap_or(false),
+        hide_ffmpeg_cmds: v.get("hide_ffmpeg_cmds").and_then(|x| x.as_bool()).unwrap_or(false),
     })
 }
 
@@ -273,6 +277,8 @@ fn save_settings(p: &SavedPrefs) {
         "batch_output_dir": p.batch_output_dir,
         "add_av1_suffix": p.add_av1_suffix,
         "skip_existing": p.skip_existing,
+        "save_log": p.save_log,
+        "hide_ffmpeg_cmds": p.hide_ffmpeg_cmds,
     });
     let _ = std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap_or_default());
 }
@@ -424,6 +430,11 @@ fn log_line_color(msg: &str, level: LogLevel, dark: bool) -> Color32 {
         };
     }
     if dark {
+        // Neutral [CHUNK ...] status lines (warm-start, promoted, instant resume, scene noise, …)
+        // get a distinct cyan accent; level-based colors keep their precedence for the rest.
+        if level == LogLevel::Info && lower.starts_with("[chunk") {
+            return Color32::from_rgb(80, 220, 255);
+        }
         match level {
             LogLevel::Info => Color32::from_rgb(160, 175, 190),
             LogLevel::Warning => Color32::from_rgb(235, 195, 80),
@@ -442,6 +453,10 @@ fn log_line_color(msg: &str, level: LogLevel, dark: bool) -> Color32 {
             Color32::from_rgb(180, 83, 9)
         } else if lower.contains("[phase]") || lower.contains("[setup]") {
             Color32::from_rgb(29, 78, 216)
+        } else if lower.starts_with("[chunk") {
+            // Neutral [CHUNK ...] status lines (warm-start, promoted, instant resume, scene noise, …):
+            // distinct light-blue accent on the light card, keeping green/amber/red for the levels above.
+            Color32::from_rgb(0, 124, 206)
         } else {
             Color32::from_rgb(31, 41, 55)
         }
@@ -532,6 +547,10 @@ pub struct Av1App {
     add_av1_suffix: bool,
     // Skip queue items whose output file already exists (> 10 KB).
     skip_existing: bool,
+    // Persist the full job log to `<output_path>.log` next to each output.
+    save_log: bool,
+    // Hide raw ffmpeg/ffprobe command lines in the console view.
+    hide_ffmpeg_cmds: bool,
     // Pending batch-directory dialog result, resolved on a background thread and polled each frame.
     batch_dir_dialog: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     // Render-path snapshots: cached copies read by draw_* via try_lock(), so the UI never blocks
@@ -552,17 +571,17 @@ impl Av1App {
         // Restore persisted UI settings from settings.json next to the executable (if present).
         let saved = load_settings();
         let (encoder_idx, format_idx, target_quality, film_grain_mode, film_grain_level, ten_bit, floor_enabled, floor_pct,
-            theme_dark, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, saved_prefs) =
+            theme_dark, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, save_log, hide_ffmpeg_cmds, saved_prefs) =
             match saved {
                 Some(p) => {
                     let batch_output_dir = if p.batch_output_dir.is_empty() { None } else { Some(PathBuf::from(p.batch_output_dir.clone())) };
                     (p.encoder_idx, p.format_idx, p.target_quality, p.film_grain_mode, p.film_grain_level, p.ten_bit, p.floor_enabled,
                         p.floor_pct, p.theme_dark, p.preset_idx, p.workers,
-                        batch_output_dir, p.add_av1_suffix, p.skip_existing, p,
+                        batch_output_dir, p.add_av1_suffix, p.skip_existing, p.save_log, p.hide_ffmpeg_cmds, p,
                     )
                 }
                 None => (
-                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 1, 2, None, false, true,
+                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 1, 2, None, false, true, false, false,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
@@ -579,6 +598,8 @@ impl Av1App {
                         batch_output_dir: String::new(),
                         add_av1_suffix: false,
                         skip_existing: true,
+                        save_log: false,
+                        hide_ffmpeg_cmds: false,
                     },
                 ),
             };
@@ -630,6 +651,8 @@ impl Av1App {
             batch_output_dir,
             add_av1_suffix,
             skip_existing,
+            save_log,
+            hide_ffmpeg_cmds,
             batch_dir_dialog: None,
             saved_prefs,
             final_summary: None,
@@ -688,6 +711,7 @@ impl Av1App {
         self.cancel_registry = Some(reg.clone());
         let workers = self.workers;
         let preset_idx = self.preset_idx;
+        let save_log = self.save_log;
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
@@ -695,6 +719,8 @@ impl Av1App {
             let _ = embed::ffprobe_path();
             let progress_for_finish = Arc::clone(&progress);
             let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg));
+            // Persist the complete job log next to the output file when the option is enabled.
+            if save_log { crate::ffmpeg::save_job_log(&log, &output); }
             {
                 let mut p = progress_for_finish.lock().unwrap();
                 if cancelled.load(Ordering::Relaxed) { p.cancel(); } else { p.finish(); }
@@ -864,13 +890,14 @@ impl Av1App {
         let metric_label = METRIC_LABELS[self.metric_idx].to_string();
         let total_files = pending;
         let skip_existing = self.skip_existing;
+        let save_log = self.save_log;
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
                 run_queue_worker(
                     queue, log, progress, store, busy, cancelled, reg,
                     encoder_name, tq, frac, grain, ten_bit, backend, metric_label, workers, preset_idx,
-                    total_files, skip_existing,
+                    total_files, skip_existing, save_log,
                 );
         });
         true
@@ -913,6 +940,8 @@ impl Av1App {
                 batch_output_dir: self.batch_output_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
                 add_av1_suffix: self.add_av1_suffix,
                 skip_existing: self.skip_existing,
+                save_log: self.save_log,
+                hide_ffmpeg_cmds: self.hide_ffmpeg_cmds,
             };
             if self.saved_prefs != prefs {
                 self.saved_prefs = prefs;
@@ -1194,6 +1223,8 @@ impl Av1App {
                 self.floor_enabled = !self.floor_enabled;
                 h.ctx().request_repaint();
             }
+            h.checkbox(&mut self.save_log, "Save log");
+            h.checkbox(&mut self.hide_ffmpeg_cmds, "Hide FFmpeg cmds");
         });
     }
 
@@ -1558,7 +1589,12 @@ impl Av1App {
         let dirty = crate::ffmpeg::drain_dirty(&self.shared_log);
         if self.busy.load(Ordering::Relaxed) || dirty { s.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
         // Console toolbar: copy all entries / clear log on the left, theme toggle on the right.
-        let copy_text = entries.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        // "Hide FFmpeg cmds" filters raw command lines out of both the view and the copy buffer.
+        let copy_text = entries.iter()
+            .filter(|e| !self.hide_ffmpeg_cmds || !crate::ffmpeg::is_ffmpeg_command_line(&e.msg))
+            .map(|e| e.msg.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         egui::Grid::new("console_toolbar").num_columns(2).show(s, |g| {
             g.horizontal(|h| {
                 if h.button("Copy").clicked() { h.ctx().copy_text(copy_text.clone()); }
@@ -1582,7 +1618,7 @@ impl Av1App {
                     .auto_shrink(egui::Vec2b::FALSE)
                     .stick_to_bottom(true)
                     .show(c, |inner| {
-                        for e in entries.into_iter() {
+                        for e in entries.into_iter().filter(|e| !self.hide_ffmpeg_cmds || !crate::ffmpeg::is_ffmpeg_command_line(&e.msg)) {
                             let color = log_line_color(&e.msg, e.level, self.theme_dark);
                             inner.label(RichText::new(e.msg).monospace().color(color));
                         }
@@ -1637,6 +1673,7 @@ fn run_queue_worker(
     preset_idx: usize,
     total_files: usize,
     skip_existing: bool,
+    save_log: bool,
 ) {
     loop {
         // Pick the next pending item (FIFO order), if any.
@@ -1673,6 +1710,8 @@ fn run_queue_worker(
             &input, &output, &encoder_name, target_quality, min_bitrate_fraction, grain, ten_bit, backend,
             &log, Arc::clone(&progress), workers, preset_idx, Some(&cancelled), Some(&reg),
         );
+        // Persist this job's complete log next to its output file when the option is enabled.
+        if save_log { crate::ffmpeg::save_job_log(&log, &output); }
         // Mark the item: cancel (if requested while in flight) wins over a failed result.
         let status = if cancelled.load(Ordering::Relaxed) && res.error.is_some() {
             QueueStatus::Cancelled
@@ -1783,6 +1822,8 @@ mod tests {
             batch_output_dir: String::new(),
             add_av1_suffix: true,
             skip_existing: false,
+            save_log: true,
+            hide_ffmpeg_cmds: true,
         };
         save_settings(&p);
         let loaded = load_settings().expect("settings.json not written");
@@ -1812,6 +1853,84 @@ mod tests {
         let _ = std::fs::write(&path, "not json");
         assert!(load_settings().is_none());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn job_log_path_resolves_next_to_output() {
+        // The job log must live next to the output file with the same stem.
+        assert_eq!(
+            crate::ffmpeg::job_log_path(std::path::Path::new(r"G:\av1test\output\Episode.mkv")),
+            std::path::PathBuf::from(r"G:\av1test\output\Episode.mkv.log")
+        );
+        // A bare filename resolves relative to the CWD.
+        assert_eq!(
+            crate::ffmpeg::job_log_path(std::path::Path::new("Episode.mkv")),
+            std::path::PathBuf::from("Episode.mkv.log")
+        );
+    }
+
+    #[test]
+    fn ffmpeg_command_line_filter() {
+        // Raw command invocations: the first token is the executable path (Windows or POSIX form).
+        assert!(crate::ffmpeg::is_ffmpeg_command_line(
+            r"C:\Users\brained\AppData\Local\Temp\chunk_encoder\ffmpeg.exe -hide_banner -loglevel error -y -i in.mp4"
+        ));
+        assert!(crate::ffmpeg::is_ffmpeg_command_line(
+            r"/usr/bin/ffmpeg -i in.mp4 -c:v libsvtav1 out.mp4"
+        ));
+        assert!(crate::ffmpeg::is_ffmpeg_command_line(
+            r"/path/to/ffprobe -v error -show_entries format=duration in.mp4"
+        ));
+        // Status lines start with their tag, even when they mention ffmpeg mid-string.
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
+            "[CHUNK 3] warm-start crf=28.5 (base=27.0, rolling_avg=29.0)"
+        ));
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line("[CONCAT] ffmpeg failed: exit code 1"));
+        // A bare executable name as first token (ffmpeg resolved via PATH) is a command line too.
+        assert!(crate::ffmpeg::is_ffmpeg_command_line("ffmpeg -hide_banner -y -i in.mp4 out.mp4"));
+        // A different executable that merely contains the name is not a command line.
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
+            r"C:\Users\x\temp\myffmpeg.exe -hide_banner -y -i in.mp4"
+        ));
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line(""));
+    }
+
+    #[test]
+    fn save_job_log_appends_and_dedupes() {
+        let base = std::env::temp_dir().join(format!("chunk_encoder_log_test_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(&base).unwrap();
+        let output = base.join("Episode.mkv");
+        let log_path = crate::ffmpeg::job_log_path(std::path::Path::new(output.to_str().unwrap()));
+        assert_eq!(log_path, base.join("Episode.mkv.log"));
+        let log: crate::ffmpeg::CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
+        // First save writes every entry.
+        {
+            let mut s = log.lock().unwrap();
+            s.push(LogLevel::Info, "[SETUP] workers=2");
+            s.push(LogLevel::Info, "C:\\Users\\brained\\AppData\\Local\\Temp\\chunk_encoder\\ffmpeg.exe -hide_banner -y -i in.mp4 out.mp4");
+            s.push(LogLevel::Error, "[CHUNK 0] failed");
+        }
+        crate::ffmpeg::save_job_log(&log, output.to_str().unwrap());
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("[SETUP] workers=2"), "first entry missing");
+        assert!(content.contains("-i in.mp4 out.mp4"), "command line missing");
+        assert!(content.contains("[CHUNK 0] failed"), "error entry missing");
+        // Second save appends only new entries (no duplicates).
+        {
+            let mut s = log.lock().unwrap();
+            s.push(LogLevel::Success, "[DONE] Finished");
+        }
+        crate::ffmpeg::save_job_log(&log, output.to_str().unwrap());
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(content.lines().count(), 4, "expected exactly 4 lines, got {}", content.lines().count());
+        assert!(content.contains("[DONE] Finished"), "appended entry missing");
+        // Clearing the store does not reset the written id: a third save writes nothing new.
+        crate::ffmpeg::clear_log(&log);
+        crate::ffmpeg::save_job_log(&log, output.to_str().unwrap());
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(content.lines().count(), 4, "no duplicate lines after clear");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn test_app() -> Av1App {
