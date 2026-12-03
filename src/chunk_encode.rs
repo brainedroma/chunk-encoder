@@ -79,7 +79,7 @@ pub struct ChunkRange {
 const SCORE_THRESHOLD: f64 = 4.0;   // real cuts are high outliers (~>=4); uniform motion stays low
 const MIN_SCENE_SECONDS: f64 = 0.5;
 pub const CRF_FLOOR: f64 = 20.0;
-pub const CRF_CEIL: f64 = 38.0;
+pub const CRF_CEIL: f64 = 48.0;
 /// Minimum output as a fraction of source average bitrate (keeps simple content from being over-compressed).
 pub const MIN_BITRATE_FRACTION: f64 = 0.6;
     // Closed-loop retry parameters. Budget must let CRF sweep from CRF_CEIL down to HARD_CRF_FLOOR
@@ -508,12 +508,13 @@ fn warm_start_crf(rolling_avg: f64, r_crf: u32, base_crf: f64) -> f64 {
 
 /// CRF value recorded into the shared history after an accepted chunk. When the very first
 /// attempt already overshoots the target by more than 1.5 VMAF points, the chunk needed less
-/// compression than requested: record a nudged-up CRF (one retry step higher, capped at the
-/// base CRF and the allowed range) so the next chunk's warm start does not drift lower than
-/// what this chunk actually required.
-fn crf_to_record(used_crf: f64, base_crf: f64, attempt_zero: bool, mean: f64, target_quality: f64) -> f64 {
+/// compression than requested: record a nudged-up CRF (one retry step higher, clamped to
+/// [CRF_FLOOR, CRF_CEIL]) so the rolling average — and the next chunk's warm start — can
+/// naturally climb above the base CRF instead of drifting lower than what this chunk actually
+/// required.
+fn crf_to_record(used_crf: f64, _base_crf: f64, attempt_zero: bool, mean: f64, target_quality: f64) -> f64 {
     if attempt_zero && mean > target_quality + 1.5 {
-        ((used_crf + 2.0).min(base_crf)).clamp(CRF_FLOOR, CRF_CEIL)
+        (used_crf + 2.0).clamp(CRF_FLOOR, CRF_CEIL)
     } else {
         used_crf
     }
@@ -1639,7 +1640,8 @@ use std::sync::{Arc, Mutex};
 
         // Warm-start CRF clamps the blended value into [CRF_FLOOR, CRF_CEIL].
         assert_eq!(super::warm_start_crf(10.0, 20, 30.0), super::CRF_FLOOR);
-        assert_eq!(super::warm_start_crf(40.0, 38, 33.0), super::CRF_CEIL);
+        assert_eq!(super::warm_start_crf(40.0, 38, 33.0), 45.0);
+        assert_eq!(super::warm_start_crf(50.0, 38, 33.0), super::CRF_CEIL);
         assert_eq!(super::warm_start_crf(30.0, 33, 33.0), 30.0);
 
         // Adaptive tolerance tightens near the top of the VMAF scale.
@@ -1650,12 +1652,13 @@ use std::sync::{Arc, Mutex};
     #[test]
     fn crf_to_record_upward_recovery() {
         // Attempt-0 overshoot: the recorded CRF nudges up so the next chunk does not warm-start lower
-        // than what this chunk actually required (capped at the base CRF, clamped to [CRF_FLOOR, CRF_CEIL]).
+        // than what this chunk actually required (clamped to [CRF_FLOOR, CRF_CEIL]).
         assert_eq!(super::crf_to_record(30.0, 34.0, true, 98.0, 96.0), 32.0);
-        // Capped at the base CRF.
-        assert_eq!(super::crf_to_record(35.0, 36.0, true, 98.0, 96.0), 36.0);
+        // Rises above the base CRF (no cap) — the rolling average may climb above base_crf.
+        assert_eq!(super::crf_to_record(35.0, 36.0, true, 98.0, 96.0), 37.0);
+        assert_eq!(super::crf_to_record(32.0, 32.0, true, 98.0, 96.0), 34.0);
         // Clamped to CRF_CEIL.
-        assert_eq!(super::crf_to_record(37.0, 40.0, true, 98.0, 96.0), super::CRF_CEIL);
+        assert_eq!(super::crf_to_record(47.0, 40.0, true, 98.0, 96.0), super::CRF_CEIL);
         // No upward adjustment when the mean is within tolerance of the target (no overshoot).
         assert_eq!(super::crf_to_record(30.0, 34.0, true, 96.0, 96.0), 30.0);
         // No upward adjustment on a retry attempt (only the first attempt qualifies).
@@ -1897,7 +1900,7 @@ use std::sync::{Arc, Mutex};
             let probe_crfs = analysis.crfs_at_base(crate::chunk_encode::quality_to_crf(90.0) as f64);
             assert_eq!(probe_crfs.len(), analysis.scenes.len());
             for c in &probe_crfs {
-                assert!((20..=38).contains(c), "scene crf out of bounds: {}", c);
+                assert!((20..=48).contains(c), "scene crf out of bounds: {}", c);
             }
         }
         let initial_crf = crate::chunk_encode::quality_to_crf(90.0);
