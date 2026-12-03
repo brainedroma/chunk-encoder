@@ -118,9 +118,14 @@ cp "$DEST/target/release/chunk-encoder" "$STAGE/chunk-encoder" || { echo STAGE_C
 echo STAGED_OK
 '@
 $wslScript = $wslScript.Replace("__WSL_REPO_PATH__", $wslRepo).Replace("__STAGE_WSL_PATH__", $stageWsl).Replace("`r`n", "`n")
-$wslOut = $wslScript | & wsl -d Debian bash 2>&1
+# Write the build script to a file (UTF-8, no BOM) so WSL's bash reads it cleanly. Piping the
+# string straight into bash makes PowerShell prepend a UTF-8 BOM to stdin, which corrupts line 1.
+$wslScriptPath = Join-Path $DistDir ".wsl_build.sh"
+[System.IO.File]::WriteAllText($wslScriptPath, $wslScript, [System.Text.UTF8Encoding]::new())
+$wslOut = & wsl -d Debian bash "$wslRepo/dist/.wsl_build.sh" 2>&1
 $exitCode = $LASTEXITCODE
 Write-Host $wslOut
+Remove-Item $wslScriptPath -Force -ErrorAction SilentlyContinue
 if ($exitCode -ne 0) { throw "WSL Linux build failed (exit $exitCode)" }
 
 # The WSL build writes the ELF over the 9P mount; allow a moment for it to appear, then verify.
@@ -157,6 +162,7 @@ $defaultSettings = @{
     floor_pct = 60.0
     theme_dark = $false
     batch_output_dir = ""
+    work_dir = ""
     keep_av1_suffix = $true
     skip_existing = $true
 } | ConvertTo-Json
