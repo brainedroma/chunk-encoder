@@ -270,6 +270,23 @@ fn parse_count(text: &str) -> Option<usize> {
     None
 }
 
+/// Escape a filename for use as the value of the lavfi `movie=` option: `[`/`]` delimit filter
+/// subgraphs, and `\`, `'`, `=`, `:`, `,`, `;` are option/graph separators, so every one of them
+/// must be backslash-escaped to stay literal.
+fn escape_lavfi_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '\\' | '\'' | '=' | ':' | ',' | ';' | '[' | ']' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Probe per-frame data (pts_time, size, si/ti, scdet score) using lavfi.
 fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Vec<FrameData> {
     let file = Path::new(input);
@@ -290,7 +307,7 @@ fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&Ato
         ff.to_string_lossy().into(),
         "-v".into(), "error".into(),
             "-f".into(), "lavfi".into(),
-            "-i".into(), format!("movie={}", base),
+            "-i".into(), format!("movie={}", escape_lavfi_filename(&base)),
             "-show_entries".into(), "frame=pts_time,pict_type,pkt_size,tags:frame_tags".into(),
         "-of".into(), "json".into(),
     ];
@@ -1789,6 +1806,41 @@ use std::sync::{Arc, Mutex};
         let fd = crate::chunk_encode::frame_duration_from_frames(&frames);
         let scenes = crate::chunk_encode::detect_scenes(&frames, fd);
         assert!(!scenes.is_empty(), "expected scene boundaries but got {}", scenes.len());
+    }
+
+    #[test]
+    fn escape_lavfi_filename_escapes_brackets_and_separators() {
+        // Filenames with brackets (common in TV-rip titles) must escape [ and ].
+        let name = "Geronimo Stilton - 1x01 [WEBRip 1080p x264 AC3 ITA-ENG SUBS] Tiger.mkv";
+        assert_eq!(
+            super::escape_lavfi_filename(name),
+            "Geronimo Stilton - 1x01 \\[WEBRip 1080p x264 AC3 ITA-ENG SUBS\\] Tiger.mkv"
+        );
+        // Plain filenames pass through unchanged.
+        assert_eq!(super::escape_lavfi_filename("video.mp4"), "video.mp4");
+        // Every lavfi special character must be backslash-escaped.
+        assert_eq!(
+            super::escape_lavfi_filename(r"a:b,c;d\e[f]'g=h"),
+            r"a\:b\,c\;d\\e\[f\]\'g\=h"
+        );
+    }
+
+    #[test]
+    fn probe_frames_parses_file_with_bracketed_name() {
+        // A filename containing [ ] must survive the lavfi movie= escaping: before the fix
+        // ffprobe failed to parse the filter graph and returned zero frames.
+        let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
+            Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
+        let input = "G:\\av1test\\tA.mp4";
+        assert!(std::path::Path::new(input).exists(), "short test source missing");
+        let base = std::env::temp_dir().join(format!("chunk_encoder_brackets_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("Geronimo Stilton - 1x01 [WEBRip 1080p x264 AC3 ITA-ENG SUBS] Tiger.mp4");
+        std::fs::copy(input, &target).expect("copy tA.mp4 to bracketed name");
+        let frames = crate::chunk_encode::probe_frames(&target.to_string_lossy(), &log, None, None);
+        assert!(!frames.is_empty(), "no frames parsed for bracketed filename");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

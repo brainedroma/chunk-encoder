@@ -42,7 +42,8 @@ fn is_video_path(p: &std::path::Path) -> bool {
         .is_some_and(|e| QUEUE_VIDEO_EXTS.contains(&e))
 }
 
-/// Recursively collect video files under `dir`, skipping already-encoded `*_av1.*` outputs.
+/// Recursively collect video files under `dir`, skipping already-encoded `*_av1.*` outputs and
+/// the `.av1_work_*` per-job work folders left next to previous outputs.
 fn collect_videos(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
@@ -51,7 +52,14 @@ fn collect_videos(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_videos(&path, out);
+            let is_work_dir = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .map(|n| n.starts_with(".av1_work_"))
+                .unwrap_or(false);
+            if !is_work_dir {
+                collect_videos(&path, out);
+            }
         } else if is_video_path(&path) && !is_already_encoded(&path) {
             out.push(path);
         }
@@ -479,6 +487,8 @@ pub struct Av1App {
     queue: Arc<Mutex<Vec<QueueItem>>>,
     // Pending multi-file dialog result, resolved on a background thread and polled each frame.
     queue_dialog: Option<std::sync::mpsc::Receiver<Option<Vec<PathBuf>>>>,
+    // Pending folder dialog result (Add Folder), resolved on a background thread and polled each frame.
+    queue_folder_dialog: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     // Batch output directory (when set, queued outputs are written under it preserving their
     // relative subfolder structure).
     batch_output_dir: Option<PathBuf>,
@@ -589,6 +599,7 @@ impl Av1App {
             final_summary: None,
             queue: Arc::new(Mutex::new(load_queue_state())),
             queue_dialog: None,
+            queue_folder_dialog: None,
             progress_snapshot: LiveProgress::default(),
             log_snapshot: std::collections::VecDeque::new(),
         }
@@ -682,13 +693,9 @@ impl Av1App {
             if !is_video_path(p) { continue; }
             let p = p.canonicalize().unwrap_or_else(|_| p.clone());
             if self.queue.lock().unwrap().iter().any(|it| it.input_path == p) { continue; }
-            // With Auto-name on, keep each source's own container (mkv -> mkv, mp4/mov -> mp4,
-            // anything else -> mp4); otherwise follow the Format selection.
-            let fmt = if self.output_is_auto {
-                CONTAINERS[container_idx_for_ext(p.extension().and_then(|e| e.to_str()).unwrap_or(""))]
-            } else {
-                CONTAINERS[self.format_idx]
-            };
+            // The queued output extension always follows the Format selection so the batch
+            // output container is explicit regardless of each source file's own container.
+            let fmt = CONTAINERS[self.format_idx];
             let out = queued_output_path(&p, rel_subpath, fmt, self.keep_av1_suffix, &self.batch_output_dir);
             self.queue.lock().unwrap().push(QueueItem {
                 input_path: p,
@@ -718,6 +725,23 @@ impl Av1App {
                 .add_filter("Video files", &QUEUE_VIDEO_EXTS)
                 .set_directory(&dir)
                 .pick_files();
+            let _ = tx.send(p);
+        });
+        ctx.request_repaint();
+    }
+
+    /// Open the folder picker for "Add Folder…" on a background thread; the selected folder is
+    /// scanned recursively (via expand_drop_paths) and its videos are queued with their relative
+    /// subfolder structure preserved.
+    fn choose_folder(&mut self, ctx: &egui::Context) {
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+        self.queue_folder_dialog = Some(rx);
+        std::thread::spawn(move || {
+            let p = FileDialog::new()
+                .set_title("Add folder to queue")
+                .set_directory(&dir)
+                .pick_folder();
             let _ = tx.send(p);
         });
         ctx.request_repaint();
@@ -903,6 +927,21 @@ impl Av1App {
                     }
                     Err(_) => {
                         self.queue_dialog = Some(rx);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            if let Some(rx) = self.queue_folder_dialog.take() {
+                match rx.try_recv() {
+                    Ok(Some(dir)) => {
+                        self.append_to_queue(&expand_drop_paths(&[dir]));
+                        ctx.request_repaint();
+                    }
+                    Ok(None) => {
+                        ctx.request_repaint();
+                    }
+                    Err(_) => {
+                        self.queue_folder_dialog = Some(rx);
                         ctx.request_repaint();
                     }
                 }
@@ -1143,6 +1182,9 @@ impl Av1App {
                 }
                 if h.button("Add Files…").clicked() {
                     self.choose_files(h.ctx());
+                }
+                if h.button("Add Folder…").clicked() {
+                    self.choose_folder(h.ctx());
                 }
                 if self.batch_output_dir.is_some() {
                     if h.button("✕").clicked() {
@@ -1871,6 +1913,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn queued_output_extension_follows_format_dropdown() {
+        let mut app = test_app();
+        let p = PathBuf::from("G:\\av1test\\tA.mp4");
+        // The default format (mp4, index 0) applies: the extension follows the dropdown, not the source.
+        app.format_idx = 0;
+        app.append_to_queue(&[(p.clone(), None)]);
+        let out = app.queue.lock().unwrap().first().cloned().expect("queue empty").output_path.to_string_lossy().to_string();
+        assert!(out.ends_with("_av1.mp4"), "expected mp4 output, got {}", out);
+        // Switch the Format dropdown to mkv: newly queued files must get the .mkv extension.
+        *app.queue.lock().unwrap() = Vec::new();
+        app.format_idx = 1;
+        app.append_to_queue(&[(p.clone(), None)]);
+        let out = app.queue.lock().unwrap().first().cloned().expect("queue empty").output_path.to_string_lossy().to_string();
+        assert!(out.ends_with("_av1.mkv"), "expected mkv output, got {}", out);
+        // Changing the dropdown later re-derives every pending item's output path.
+        app.format_idx = 0;
+        app.sync_outputs_to_format();
+        let out = app.queue.lock().unwrap().first().cloned().expect("queue empty").output_path.to_string_lossy().to_string();
+        assert!(out.ends_with("_av1.mp4"), "pending item not synced to format change: {}", out);
+    }
+
+    #[test]
+    fn expand_drop_paths_collects_subfolders_recursively() {
+        let base = std::env::temp_dir().join(format!("chunk_encoder_folders_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(base.join("sub1").join("sub2")).unwrap();
+        std::fs::write(base.join("c.webm"), b"").ok();
+        std::fs::write(base.join("sub1").join("a.mp4"), b"").ok();
+        std::fs::write(base.join("sub1").join("sub2").join("b.mkv"), b"").ok();
+        // Already-encoded outputs and .av1_work_* folders are skipped.
+        std::fs::write(base.join("d_av1.mp4"), b"").ok();
+        std::fs::create_dir_all(base.join(".av1_work_d_av1")).unwrap();
+        std::fs::write(base.join(".av1_work_d_av1").join("chunk_0.mp4"), b"").ok();
+        let expanded = expand_drop_paths(&[base.clone()]);
+        assert_eq!(
+            expanded.len(), 3,
+            "expected 3 videos (d_av1.mp4 and .av1_work_* skipped), got {:?}",
+            expanded.iter().map(|(p, _)| p.file_name()).collect::<Vec<_>>()
+        );
+        // The relative subfolder structure must be preserved for the batch output directory.
+        let rels: Vec<std::path::PathBuf> = expanded.iter().filter_map(|(_, r)| r.clone()).collect();
+        assert!(rels.iter().any(|r| r.as_path() == std::path::Path::new("sub1/a.mp4")), "sub1/a.mp4 missing: {:?}", rels);
+        assert!(rels.iter().any(|r| r.as_path() == std::path::Path::new("sub1/sub2/b.mkv")), "sub1/sub2/b.mkv missing: {:?}", rels);
+        assert!(rels.iter().any(|r| r.as_path() == std::path::Path::new("c.webm")), "c.webm missing: {:?}", rels);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     // Regression: the bottom action bar renders as a two-column grid where BOTH cells use
     // with_layout + Align::Center (not g.horizontal). That makes every widget share one vertical
     // midline while keeping the left group at the left edge and the right group at the right edge.
@@ -2098,7 +2188,7 @@ Options:
   -o, --output <PATH>      Single output file (for one input), or the batch output
                            directory when the input is a directory or multiple files
   --resume                 Continue the persisted queue (queue_state.json next to the executable)
-  --format <mp4|mkv|webm|m4v>  Output container (default: keep source container)
+  --format <mp4|mkv|webm|m4v>  Output container (default: from settings.json)
   --encoder <libsvtav1|libaom-av1|av1_nvenc|av1_qsv>   Encoder (default: from settings.json)
   --preset <0..13|Slow|Balanced|Fast>  Encoder preset (default: from settings.json)
   --target <FLOAT>         Target quality, 70.0-99.0 (default: from settings.json)
