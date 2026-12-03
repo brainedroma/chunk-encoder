@@ -75,6 +75,23 @@ pub fn run_workflow(
     // Probe HDR (PQ/HLG) colorimetry so we can force 10-bit and propagate metadata downstream.
     let hdr = ffmpeg::probe_hdr(input, log, cancelled, registry);
 
+    // MP4 container compatibility: when the output is MP4/M4V and the source carries codecs MP4
+    // cannot store natively, warn that those streams may be converted or dropped on remux.
+    {
+        let out_ext = std::path::Path::new(output).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+        if out_ext == "mp4" || out_ext == "m4v" {
+            if let Some(src) = &src {
+                let flagged = ffmpeg::mp4_incompatible_codecs(&src.audio_codecs, &src.subtitle_codecs);
+                if !flagged.is_empty() {
+                    crate::ffmpeg::log_warning(log, format!(
+                        "[WARN] MP4 compatibility: source codecs ({}) are not natively supported by MP4 and may be converted or dropped",
+                        flagged.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+
     // 2. Resolve + validate encoder against this ffmpeg build.
     let available = config::detect_available(&embed::ffmpeg_path().to_string_lossy(), log);
     let encoder = if encoder_in.trim().is_empty() {

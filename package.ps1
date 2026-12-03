@@ -163,7 +163,7 @@ $defaultSettings = @{
     theme_dark = $false
     batch_output_dir = ""
     work_dir = ""
-    keep_av1_suffix = $true
+    add_av1_suffix = $false
     skip_existing = $true
 } | ConvertTo-Json
 Set-Content -Path (Join-Path $WinStage "settings.json") -Value $defaultSettings

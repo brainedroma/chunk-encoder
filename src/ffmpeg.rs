@@ -359,6 +359,10 @@ pub struct StreamInfo {
     pub duration: f64,     // seconds
     pub avg_bitrate_bps: f64,  // bits/sec (format level)
     pub size_bytes: u64,
+    /// Codec names of every audio stream (for container-compatibility checks).
+    pub audio_codecs: Vec<String>,
+    /// Codec names of every subtitle stream (for container-compatibility checks).
+    pub subtitle_codecs: Vec<String>,
 }
 
 /// Probe stream info for a single file. Returns None on error.
@@ -387,7 +391,36 @@ pub fn probe_stream_info(path: &str, log: &CmdLog, cancelled: Option<&AtomicBool
     let (fps_num, fps_den) = parse_fraction(stream["r_frame_rate"].as_str().unwrap_or(""));
     let duration = json_duration(&stream["duration"]).or_else(|| json_duration(&json["format"]["duration"])).unwrap_or(0.0);
     let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    Some(StreamInfo { codec, width, height, fps_num, fps_den, duration, avg_bitrate_bps: size_bytes as f64 * 8.0 / duration.max(0.001), size_bytes })
+    // Collect every audio/subtitle codec name (the first video stream above is picked out only
+    // for the dimension fields; the compatibility check needs all the other streams too).
+    let mut audio_codecs = Vec::new();
+    let mut subtitle_codecs = Vec::new();
+    for s in streams.iter() {
+        let ct = s.get("codec_type").and_then(|t| t.as_str()).unwrap_or("");
+        let cn = s.get("codec_name").and_then(|n| n.as_str()).unwrap_or("unknown");
+        if ct == "audio" { audio_codecs.push(cn.to_string()); }
+        else if ct == "subtitle" { subtitle_codecs.push(cn.to_string()); }
+    }
+    Some(StreamInfo { codec, width, height, fps_num, fps_den, duration, avg_bitrate_bps: size_bytes as f64 * 8.0 / duration.max(0.001), size_bytes, audio_codecs, subtitle_codecs })
+}
+
+/// Codec names from the source's audio/subtitle streams that the MP4 container cannot store
+/// natively (they may be converted or dropped during remux). Case-insensitive matching.
+pub fn mp4_incompatible_codecs(audio: &[String], subtitle: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in audio {
+        let l = c.to_ascii_lowercase();
+        if matches!(l.as_str(), "ac3" | "eac3" | "dts" | "truehd" | "flac") || l.starts_with("pcm_") {
+            out.push(c.clone());
+        }
+    }
+    for c in subtitle {
+        let l = c.to_ascii_lowercase();
+        if matches!(l.as_str(), "pgs" | "hdmv_pgs_subtitle" | "dvd_subtitle" | "vobsub" | "ass" | "ssa") {
+            out.push(c.clone());
+        }
+    }
+    out
 }
 
 /// Read a duration that ffprobe emits either as a JSON number or a quoted string ("8.000000").

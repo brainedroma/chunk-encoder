@@ -21,7 +21,9 @@ mod config;
 mod report;
 mod embed;
 
-const CONTAINERS: [&str; 4] = ["mp4", "mkv", "webm", "m4v"];
+// First option is the default: keep each source file's own container (derived per file,
+// falling back to .mkv). The remaining entries are explicit output containers.
+const CONTAINERS: [&str; 5] = ["Original", "mp4", "mkv", "webm", "m4v"];
 const METRIC_LABELS: [&str; 3] = ["VMAF", "XPSNR", "SSIM"];
 
 fn tier_label(q: f32) -> &'static str {
@@ -74,14 +76,22 @@ fn is_already_encoded(p: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Container index (into `CONTAINERS`) matching a source file's own container. `.mkv` keeps
-/// `.mkv`; `.mp4`/`.mov` and any older/unsupported container (`.avi`, `.m4v`, `.wmv`, `.flv`,
-/// `.ts`, ...) default to `.mp4`.
-fn container_idx_for_ext(ext: &str) -> usize {
-    match ext {
-        "mkv" => 1,
-        _ => 0,
+/// Resolve the output container for the selected format: `"Original"` keeps the source file's
+/// own extension (falling back to `.mkv`), explicit containers override it.
+fn effective_container(fmt: &str, input: &std::path::Path) -> String {
+    match fmt {
+        "Original" => input
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "mkv".to_string()),
+        other => other.to_string(),
     }
+}
+
+/// Case-insensitive path comparison (Windows filesystems are case-insensitive).
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(b.to_string_lossy().as_ref())
 }
 
 /// Expand dropped paths into a flat list of video files with their position relative to the
@@ -205,7 +215,7 @@ struct SavedPrefs {
     floor_pct: f32,
     theme_dark: bool,
     batch_output_dir: String,
-    keep_av1_suffix: bool,
+    add_av1_suffix: bool,
     skip_existing: bool,
 }
 
@@ -234,7 +244,10 @@ fn load_settings() -> Option<SavedPrefs> {
         floor_pct: v.get("floor_pct").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(60.0).clamp(10.0, 100.0),
         theme_dark: v.get("theme_dark").and_then(|x| x.as_bool()).unwrap_or(false),
         batch_output_dir: v.get("batch_output_dir").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
-        keep_av1_suffix: v.get("keep_av1_suffix").and_then(|x| x.as_bool()).unwrap_or(true),
+        // Read the new "add_av1_suffix" key, falling back to the legacy "keep_av1_suffix" for old settings.json files.
+        add_av1_suffix: v.get("add_av1_suffix").and_then(|x| x.as_bool())
+            .or_else(|| v.get("keep_av1_suffix").and_then(|x| x.as_bool()))
+            .unwrap_or(false),
         skip_existing: v.get("skip_existing").and_then(|x| x.as_bool()).unwrap_or(true),
     })
 }
@@ -255,7 +268,7 @@ fn save_settings(p: &SavedPrefs) {
         "floor_pct": p.floor_pct,
         "theme_dark": p.theme_dark,
         "batch_output_dir": p.batch_output_dir,
-        "keep_av1_suffix": p.keep_av1_suffix,
+        "add_av1_suffix": p.add_av1_suffix,
         "skip_existing": p.skip_existing,
     });
     let _ = std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap_or_default());
@@ -263,17 +276,18 @@ fn save_settings(p: &SavedPrefs) {
 
 /// Compute the output path for a queued item: under the batch output directory (preserving the
 /// source's relative subfolder) when one is set, otherwise next to the source file. The name is
-/// `<stem>_av1.<fmt>` (or `<stem>.<fmt>` when the suffix is disabled); parent directories are
-/// created as needed.
+/// `<stem>.av1.<fmt>` when the ".av1" suffix is enabled, else `<stem>.<fmt>`, falling back to
+/// `<stem>_av1.<fmt>` when the plain name would equal the input file itself; parent directories
+/// are created as needed.
 fn queued_output_path(
     input: &std::path::Path,
     rel_subpath: &Option<std::path::PathBuf>,
     fmt: &str,
-    keep_suffix: bool,
+    add_suffix: bool,
     batch_dir: &Option<std::path::PathBuf>,
 ) -> std::path::PathBuf {
     let stem = input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".to_string());
-    let filename = if keep_suffix { format!("{stem}_av1.{fmt}") } else { format!("{stem}.{fmt}") };
+    let ext = effective_container(fmt, input);
     let dir = match (batch_dir, rel_subpath) {
         (Some(bd), Some(rel)) => bd.join(rel),
         (Some(bd), None) => bd.clone(),
@@ -281,6 +295,17 @@ fn queued_output_path(
             Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
             _ => PathBuf::from("."),
         },
+    };
+    // The plain name would overwrite the source only when the output lands in the source's own
+    // folder with the same extension — keep the legacy `_av1` marker in that case so the output
+    // never collides with its input.
+    let plain = format!("{stem}.{ext}");
+    let filename = if add_suffix {
+        format!("{stem}.av1.{ext}")
+    } else if same_path(&dir.join(plain.as_str()), input) {
+        format!("{stem}_av1.{ext}")
+    } else {
+        plain
     };
     let _ = std::fs::create_dir_all(&dir);
     dir.join(filename)
@@ -492,8 +517,8 @@ pub struct Av1App {
     // Batch output directory (when set, queued outputs are written under it preserving their
     // relative subfolder structure).
     batch_output_dir: Option<PathBuf>,
-    // Keep the "_av1" suffix in auto-generated output names.
-    keep_av1_suffix: bool,
+    // Add the ".av1" suffix to auto-generated output names.
+    add_av1_suffix: bool,
     // Skip queue items whose output file already exists (> 10 KB).
     skip_existing: bool,
     // Pending batch-directory dialog result, resolved on a background thread and polled each frame.
@@ -516,17 +541,17 @@ impl Av1App {
         // Restore persisted UI settings from settings.json next to the executable (if present).
         let saved = load_settings();
         let (encoder_idx, format_idx, target_quality, film_grain_mode, film_grain_level, ten_bit, floor_enabled, floor_pct,
-            theme_dark, preset_idx, workers, batch_output_dir, keep_av1_suffix, skip_existing, saved_prefs) =
+            theme_dark, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, saved_prefs) =
             match saved {
                 Some(p) => {
                     let batch_output_dir = if p.batch_output_dir.is_empty() { None } else { Some(PathBuf::from(p.batch_output_dir.clone())) };
                     (p.encoder_idx, p.format_idx, p.target_quality, p.film_grain_mode, p.film_grain_level, p.ten_bit, p.floor_enabled,
                         p.floor_pct, p.theme_dark, p.preset_idx, p.workers,
-                        batch_output_dir, p.keep_av1_suffix, p.skip_existing, p,
+                        batch_output_dir, p.add_av1_suffix, p.skip_existing, p,
                     )
                 }
                 None => (
-                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 1, 2, None, true, true,
+                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 1, 2, None, false, true,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
@@ -541,7 +566,7 @@ impl Av1App {
                         floor_pct: 60.0,
                         theme_dark: false,
                         batch_output_dir: String::new(),
-                        keep_av1_suffix: true,
+                        add_av1_suffix: false,
                         skip_existing: true,
                     },
                 ),
@@ -592,7 +617,7 @@ impl Av1App {
             source_dialog: None,
             output_dialog: None,
             batch_output_dir,
-            keep_av1_suffix,
+            add_av1_suffix,
             skip_existing,
             batch_dir_dialog: None,
             saved_prefs,
@@ -605,12 +630,11 @@ impl Av1App {
         }
     }
 
-    fn resolved_output(src: &str, fmt: &str, typed_out: &str) -> String {
+    /// Single-file auto-named output path, or the user-typed path when one is set.
+    /// Delegates to the same helper used by the batch queue so both stay in sync.
+    fn resolved_output(&self, src: &str, fmt: &str, typed_out: &str) -> String {
         if !typed_out.trim().is_empty() { return typed_out.trim().into(); }
-        let p = PathBuf::from(src);
-        let dir = match p.parent() { Some(d) => d.to_path_buf(), None => PathBuf::from(".") };
-        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".to_string());
-        dir.join(format!("{}_av1.{}", stem, fmt)).display().to_string()
+        queued_output_path(&PathBuf::from(src), &None, fmt, self.add_av1_suffix, &None).display().to_string()
     }
 
     pub fn start_encoding(&mut self) -> bool {
@@ -627,7 +651,7 @@ impl Av1App {
         self.cached_result = None;
         let enc_list = crate::config::encoders();
         let input = self.source_path.clone();
-        let output = Self::resolved_output(self.source_path.as_str(), CONTAINERS[self.format_idx], &self.output_path);
+        let output = self.resolved_output(self.source_path.as_str(), CONTAINERS[self.format_idx], &self.output_path);
         let encoder_name = String::from(enc_list[self.encoder_idx].name);
         let tq = f64::from(self.target_quality);
         let grain = match &self.film_grain_mode {
@@ -686,17 +710,17 @@ impl Av1App {
     }
 
     /// Append files to the batch queue: keeps video containers, dedupes by input path, and
-    /// auto-generates the output path as `<stem>_av1.<fmt>` using the current container, under
-    /// the batch output directory (preserving subfolders) when one is set.
+    /// auto-generates the output path using the selected format (original = keep the source's
+    /// own container), under the batch output directory (preserving subfolders) when one is set.
     fn append_to_queue(&mut self, items: &[(PathBuf, Option<PathBuf>)]) {
         for (p, rel_subpath) in items {
             if !is_video_path(p) { continue; }
             let p = p.canonicalize().unwrap_or_else(|_| p.clone());
             if self.queue.lock().unwrap().iter().any(|it| it.input_path == p) { continue; }
-            // The queued output extension always follows the Format selection so the batch
-            // output container is explicit regardless of each source file's own container.
+            // The queued output extension follows the Format selection so the batch output
+            // container is explicit (or, for "Original", equals each source file's own container).
             let fmt = CONTAINERS[self.format_idx];
-            let out = queued_output_path(&p, rel_subpath, fmt, self.keep_av1_suffix, &self.batch_output_dir);
+            let out = queued_output_path(&p, rel_subpath, fmt, self.add_av1_suffix, &self.batch_output_dir);
             self.queue.lock().unwrap().push(QueueItem {
                 input_path: p,
                 output_path: out,
@@ -764,12 +788,12 @@ impl Av1App {
     fn sync_outputs_to_format(&mut self) {
         let fmt = CONTAINERS[self.format_idx];
         if !self.source_path.trim().is_empty() {
-            self.output_path = Self::resolved_output(self.source_path.as_str(), fmt, "");
+            self.output_path = self.resolved_output(self.source_path.as_str(), fmt, "");
         }
         let mut q = self.queue.lock().unwrap();
         for it in q.iter_mut() {
             if matches!(it.status, QueueStatus::Pending) {
-                it.output_path = queued_output_path(&it.input_path, &it.rel_subpath, fmt, self.keep_av1_suffix, &self.batch_output_dir);
+                it.output_path = queued_output_path(&it.input_path, &it.rel_subpath, fmt, self.add_av1_suffix, &self.batch_output_dir);
             }
         }
         save_queue_state(&q);
@@ -876,7 +900,7 @@ impl Av1App {
                 floor_pct: self.floor_pct,
                 theme_dark: self.theme_dark,
                 batch_output_dir: self.batch_output_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-                keep_av1_suffix: self.keep_av1_suffix,
+                add_av1_suffix: self.add_av1_suffix,
                 skip_existing: self.skip_existing,
             };
             if self.saved_prefs != prefs {
@@ -1048,10 +1072,10 @@ impl Av1App {
     /// and (when enabled) pre-fills the output as `<stem>_av1.<fmt>` in the current folder.
     fn set_source_from_path(&mut self, p: &str) {
         self.source_path = p.to_string();
-        let ext = if self.source_path.contains('.') { self.source_path.rsplitn(2, '.').nth(0).unwrap_or_default().to_lowercase() } else { String::new() };
-        self.format_idx = container_idx_for_ext(ext.as_str());
+        // Default to "Original" so the output keeps the source file's own container.
+        self.format_idx = 0;
         if self.output_is_auto {
-            self.output_path = Self::resolved_output(self.source_path.as_str(), CONTAINERS[self.format_idx], "");
+            self.output_path = self.resolved_output(self.source_path.as_str(), CONTAINERS[self.format_idx], "");
         }
     }
 
@@ -1080,10 +1104,9 @@ impl Av1App {
                 inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Output file").halign(egui::Align::Min));
                 if inner.add_sized(egui::Vec2::new(cb_col_w, cb_box_h), egui::Checkbox::new(&mut self.output_is_auto, "Auto-name")).clicked() {
                     if self.output_is_auto {
-                        // Match the container to the source file, then regenerate every auto-named output.
-                        if let Some(ext) = std::path::Path::new(self.source_path.as_str()).extension().and_then(|e| e.to_str()) {
-                            self.format_idx = container_idx_for_ext(ext);
-                        }
+                        // Default to "Original" so each output keeps the source's own container,
+                        // then regenerate every auto-named output.
+                        self.format_idx = 0;
                         self.sync_outputs_to_format();
                     }
                     inner.ctx().request_repaint();
@@ -1093,6 +1116,22 @@ impl Av1App {
                 if inner.button("Browse...").clicked() { self.choose_output(inner.ctx()); }
             });
         });
+        // MP4/M4V compatibility warning: source codecs that the MP4 container cannot store natively
+        // (e.g. AC3, DTS, ASS subtitles) may be converted or dropped during remux.
+        if let Some(info) = &self.source_info {
+            let out_ext = effective_container(CONTAINERS[self.format_idx], std::path::Path::new(&self.source_path));
+            if out_ext == "mp4" || out_ext == "m4v" {
+                let flagged = crate::ffmpeg::mp4_incompatible_codecs(&info.audio_codecs, &info.subtitle_codecs);
+                if !flagged.is_empty() {
+                    s.horizontal(|h| {
+                        h.label(RichText::new(format!(
+                            "MP4 compatibility: source codecs ({}) are not natively supported by MP4 and may be converted or dropped",
+                            flagged.join(", ")
+                        )).color(Color32::from_rgb(180, 83, 9)));
+                    });
+                }
+            }
+        }
         // Row 1: codec & performance.
         s.horizontal_wrapped(|h| {
             h.label("Format");
@@ -1200,7 +1239,7 @@ impl Av1App {
                         h.label(RichText::new(dir.display().to_string()).color(Color32::from_rgb(150, 150, 150)));
                     }
                 }
-                if h.checkbox(&mut self.keep_av1_suffix, "Keep _av1 suffix").clicked() {
+                if h.checkbox(&mut self.add_av1_suffix, "Add .av1 suffix").clicked() {
                     self.sync_outputs_to_format();
                     h.ctx().request_repaint();
                 }
@@ -1354,7 +1393,7 @@ impl Av1App {
 
     fn draw_bottom_buttons(&mut self, s: &mut Ui) {
         let busy = self.busy.load(Ordering::Relaxed);
-        let resolved_out = Self::resolved_output(self.source_path.as_str(), CONTAINERS[self.format_idx], &self.output_path);
+        let resolved_out = self.resolved_output(self.source_path.as_str(), CONTAINERS[self.format_idx], &self.output_path);
         let out_dir = std::path::PathBuf::from(&resolved_out).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
         let out_exists = std::fs::metadata(&resolved_out).is_ok();
         let src_label = self.source_info_label();
@@ -1461,7 +1500,8 @@ impl Av1App {
 
     fn choose_output(&mut self, ctx: &egui::Context) {
         let fmt = CONTAINERS[self.format_idx];
-        let default_out = Self::resolved_output(self.source_path.as_str(), fmt, &self.output_path);
+        let out_ext = effective_container(fmt, std::path::Path::new(&self.source_path));
+        let default_out = self.resolved_output(self.source_path.as_str(), fmt, &self.output_path);
         let pbuf = PathBuf::from(&default_out);
         let dir = pbuf.parent().map_or(PathBuf::from("."), |d| d.to_path_buf());
         let fname = pbuf.file_name().and_then(|f| f.to_str()).map(|s| s.to_string()).unwrap_or_default();
@@ -1471,7 +1511,7 @@ impl Av1App {
             let p = FileDialog::new()
                 .set_title("Choose output file")
                 .set_can_create_directories(true)
-                .add_filter(format!("{} files", fmt), &[fmt])
+                .add_filter(format!("{} files", out_ext), &[out_ext])
                 .set_directory(&dir)
                 .set_file_name(fname)
                 .save_file();
@@ -1730,7 +1770,7 @@ mod tests {
             floor_pct: 42.0,
             theme_dark: true,
             batch_output_dir: String::new(),
-            keep_av1_suffix: true,
+            add_av1_suffix: true,
             skip_existing: false,
         };
         save_settings(&p);
@@ -1751,6 +1791,11 @@ mod tests {
         let loaded = load_settings().expect("should parse");
         assert_eq!(loaded.film_grain_mode, FilmGrainMode::Auto);
         assert_eq!(loaded.film_grain_level, 8);
+
+        // Legacy settings.json with the old "keep_av1_suffix" key still loads (as "add_av1_suffix").
+        let _ = std::fs::write(&path, "{\"keep_av1_suffix\": true}");
+        let loaded = load_settings().expect("should parse");
+        assert!(loaded.add_av1_suffix, "legacy keep_av1_suffix key must be honored");
 
         // Garbage JSON degrades to None (defaults used).
         let _ = std::fs::write(&path, "not json");
@@ -1782,13 +1827,19 @@ mod tests {
         // Dedupe by input path.
         app.append_to_queue(&[(p_mp4.clone(), None)]);
         assert_eq!(app.queue.lock().unwrap().len(), 2);
-        // Output paths are auto-generated next to the source in the current container.
+        // Output paths are auto-generated next to the source. Default format is "Original"
+        // (keep .mp4) with the ".av1" suffix off, so the output keeps the source extension and
+        // the legacy "_av1" marker because the plain name would equal the input path.
         let first = {
             let q = app.queue.lock().unwrap();
             q.first().cloned().expect("queue empty")
         };
         let out = first.output_path.to_string_lossy().to_string();
-        assert!(out.ends_with("_av1.mp4") || out.ends_with("_av1.mkv"), "unexpected output path: {}", out);
+        assert_eq!(
+            std::path::Path::new(&out).file_name().and_then(|f| f.to_str()).unwrap_or_default(),
+            "tA_av1.mp4",
+            "unexpected output path: {}", out
+        );
     }
 
     #[test]
@@ -1898,18 +1949,48 @@ mod tests {
         // Batch dir set: output goes under it, preserving the source's relative subfolder.
         assert_eq!(
             queued_output_path(&input, &Some(rel.clone()), "mp4", true, &Some(base.clone())),
-            base.join("sub").join("video_av1.mp4")
+            base.join("sub").join("video.av1.mp4")
         );
         // Batch dir set but no relative path (file dropped directly): output next to batch root.
         assert_eq!(
             queued_output_path(&input, &None, "mkv", true, &Some(base.clone())),
-            base.join("video_av1.mkv")
+            base.join("video.av1.mkv")
         );
-        // No batch dir: output next to the source file; suffix can be disabled.
+        // No batch dir, suffix off, same extension as source: the plain name would equal the
+        // input path, so the legacy "_av1" marker is used to avoid overwriting the source.
         assert_eq!(
             queued_output_path(&input, &None, "mp4", false, &None),
-            base.join("sub").join("video.mp4")
+            base.join("sub").join("video_av1.mp4")
         );
+        // No batch dir, suffix off, different extension: the plain name is kept as-is.
+        assert_eq!(
+            queued_output_path(&input, &None, "mkv", false, &None),
+            base.join("sub").join("video.mkv")
+        );
+        // "Original" keeps the source file's own extension.
+        assert_eq!(
+            queued_output_path(&input, &None, "Original", false, &None),
+            base.join("sub").join("video_av1.mp4")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn queued_output_path_creates_only_parent_dir() {
+        // Regression: create_dir_all must receive the output's PARENT, never the full output
+        // file name (which would leave behind a folder named after the output file).
+        let base = std::env::temp_dir().join(format!("chunk_encoder_qtest_dirs_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(&base.join("sub")).unwrap();
+        let input = base.join("sub").join("video.mp4");
+        // No batch dir: output next to the source; parent exists, output is a file slot.
+        let out = queued_output_path(&input, &None, "mkv", false, &None);
+        assert!(out.parent().map(|p| p.is_dir()).unwrap_or(false), "output parent missing");
+        assert!(!out.is_dir(), "output path turned into a directory: {}", out.display());
+        // Batch dir, no relative path: output under the batch root; parent must be created.
+        let out2 = queued_output_path(&input, &None, "mp4", true, &Some(base.clone()));
+        assert!(out2.parent().map(|p| p.is_dir()).unwrap_or(false), "batch dir missing");
+        assert!(!out2.is_dir(), "output path turned into a directory: {}", out2.display());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1917,22 +1998,49 @@ mod tests {
     fn queued_output_extension_follows_format_dropdown() {
         let mut app = test_app();
         let p = PathBuf::from("G:\\av1test\\tA.mp4");
-        // The default format (mp4, index 0) applies: the extension follows the dropdown, not the source.
+        app.add_av1_suffix = true;
+        // The default format (index 0) is "Original": keep the source file's own container.
         app.format_idx = 0;
         app.append_to_queue(&[(p.clone(), None)]);
         let out = app.queue.lock().unwrap().first().cloned().expect("queue empty").output_path.to_string_lossy().to_string();
-        assert!(out.ends_with("_av1.mp4"), "expected mp4 output, got {}", out);
+        assert!(out.ends_with(".av1.mp4"), "expected mp4 output, got {}", out);
         // Switch the Format dropdown to mkv: newly queued files must get the .mkv extension.
         *app.queue.lock().unwrap() = Vec::new();
-        app.format_idx = 1;
+        app.format_idx = 2;
         app.append_to_queue(&[(p.clone(), None)]);
         let out = app.queue.lock().unwrap().first().cloned().expect("queue empty").output_path.to_string_lossy().to_string();
-        assert!(out.ends_with("_av1.mkv"), "expected mkv output, got {}", out);
+        assert!(out.ends_with(".av1.mkv"), "expected mkv output, got {}", out);
         // Changing the dropdown later re-derives every pending item's output path.
         app.format_idx = 0;
         app.sync_outputs_to_format();
         let out = app.queue.lock().unwrap().first().cloned().expect("queue empty").output_path.to_string_lossy().to_string();
-        assert!(out.ends_with("_av1.mp4"), "pending item not synced to format change: {}", out);
+        assert!(out.ends_with(".av1.mp4"), "pending item not synced to format change: {}", out);
+    }
+
+    #[test]
+    fn original_format_keeps_source_extension() {
+        // "Original" resolves to the source file's own extension, lowercased.
+        assert_eq!(effective_container("Original", std::path::Path::new("G:\\av1test\\clip.mp4")), "mp4");
+        assert_eq!(effective_container("Original", std::path::Path::new("G:\\av1test\\clip.MKV")), "mkv");
+        assert_eq!(effective_container("Original", std::path::Path::new("G:\\av1test\\clip.webm")), "webm");
+        // No extension at all falls back to mkv.
+        assert_eq!(effective_container("Original", std::path::Path::new("G:\\av1test\\clip")), "mkv");
+        // Explicit containers are never overridden by the source extension.
+        assert_eq!(effective_container("mkv", std::path::Path::new("G:\\av1test\\clip.mp4")), "mkv");
+        assert_eq!(effective_container("mp4", std::path::Path::new("G:\\av1test\\clip.mkv")), "mp4");
+        assert_eq!(effective_container("webm", std::path::Path::new("G:\\av1test\\clip")), "webm");
+    }
+
+    #[test]
+    fn mp4_incompatible_codecs_detection() {
+        // AC3, DTS and ASS subtitles are not natively supported by MP4 (case-insensitive).
+        let flagged = crate::ffmpeg::mp4_incompatible_codecs(&["AC3".to_string(), "aac".to_string()], &["ass".to_string()]);
+        assert_eq!(flagged, vec!["AC3".to_string(), "ass".to_string()]);
+        // Subtitle codecs that MP4 stores fine (e.g. mov_text) stay clean.
+        assert!(crate::ffmpeg::mp4_incompatible_codecs(&["eac3".to_string()], &["mov_text".to_string()]).contains(&"eac3".to_string()));
+        assert!(crate::ffmpeg::mp4_incompatible_codecs(&["aac".to_string(), "pcm_s16le".to_string()], &["mov_text".to_string()]) == vec!["pcm_s16le".to_string()]);
+        // No audio/subtitle streams -> no flags.
+        assert!(crate::ffmpeg::mp4_incompatible_codecs(&[], &[]).is_empty());
     }
 
     #[test]
@@ -2188,7 +2296,7 @@ Options:
   -o, --output <PATH>      Single output file (for one input), or the batch output
                            directory when the input is a directory or multiple files
   --resume                 Continue the persisted queue (queue_state.json next to the executable)
-  --format <mp4|mkv|webm|m4v>  Output container (default: from settings.json)
+  --format <original|mp4|mkv|webm|m4v>  Output container (default: original = keep source extension)
   --encoder <libsvtav1|libaom-av1|av1_nvenc|av1_qsv>   Encoder (default: from settings.json)
   --preset <0..13|Slow|Balanced|Fast>  Encoder preset (default: from settings.json)
   --target <FLOAT>         Target quality, 70.0-99.0 (default: from settings.json)
@@ -2297,7 +2405,7 @@ fn run_cli(args: &[String]) -> i32 {
     if let Some(f) = &opts.format {
         match CONTAINERS.iter().position(|&c| c.eq_ignore_ascii_case(f)) {
             Some(idx) => { app.format_idx = idx; app.output_is_auto = false; }
-            None => { eprintln!("[ERROR] unknown format '{}': expected mp4/mkv/webm/m4v", f); return 1; }
+            None => { eprintln!("[ERROR] unknown format '{}': expected original/mp4/mkv/webm/m4v", f); return 1; }
         }
     }
     if let Some(e) = &opts.encoder {
@@ -2346,7 +2454,7 @@ fn run_cli(args: &[String]) -> i32 {
     if let Some(t) = opts.ten_bit {
         app.ten_bit = t;
     }
-    if opts.no_av1_suffix { app.keep_av1_suffix = false; }
+    if opts.no_av1_suffix { app.add_av1_suffix = false; }
     if opts.no_skip_existing { app.skip_existing = false; }
 
     // Expand inputs: directories are scanned recursively, files are deduplicated by path.
