@@ -44,8 +44,8 @@ fn is_video_path(p: &std::path::Path) -> bool {
         .is_some_and(|e| QUEUE_VIDEO_EXTS.contains(&e))
 }
 
-/// Recursively collect video files under `dir`, skipping already-encoded `*_av1.*` outputs and
-/// the `.av1_work_*` per-job work folders left next to previous outputs.
+/// Recursively collect video files under `dir`, skipping already-encoded `.av1.` / `_av1.`
+/// outputs and the `.av1_work_*` per-job work folders left next to previous outputs.
 fn collect_videos(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
@@ -68,11 +68,14 @@ fn collect_videos(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// Is this file an already-encoded AV1 output (`<stem>_av1.<ext>`)?
+/// Is this file an already-encoded AV1 output (`<stem>.av1.<ext>` or legacy `<stem>_av1.<ext>`)?
 fn is_already_encoded(p: &std::path::Path) -> bool {
     p.file_name()
         .and_then(|f| f.to_str())
-        .map(|n| n.to_ascii_lowercase().contains("_av1."))
+        .map(|n| {
+            let n = n.to_ascii_lowercase();
+            n.contains(".av1.") || n.contains("_av1.")
+        })
         .unwrap_or(false)
 }
 
@@ -276,9 +279,8 @@ fn save_settings(p: &SavedPrefs) {
 
 /// Compute the output path for a queued item: under the batch output directory (preserving the
 /// source's relative subfolder) when one is set, otherwise next to the source file. The name is
-/// `<stem>.av1.<fmt>` when the ".av1" suffix is enabled, else `<stem>.<fmt>`, falling back to
-/// `<stem>_av1.<fmt>` when the plain name would equal the input file itself; parent directories
-/// are created as needed.
+/// `<stem>.av1.<fmt>` when the ".av1" suffix is enabled or the plain name would equal the input
+/// file itself, else `<stem>.<fmt>`; parent directories are created as needed.
 fn queued_output_path(
     input: &std::path::Path,
     rel_subpath: &Option<std::path::PathBuf>,
@@ -288,8 +290,14 @@ fn queued_output_path(
 ) -> std::path::PathBuf {
     let stem = input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".to_string());
     let ext = effective_container(fmt, input);
+    // rel_subpath is the source's path relative to the dropped root (filename included); only
+    // its parent (the relative subfolder) may be recreated under the batch directory, so the
+    // output never lands inside a folder named after the source file itself.
     let dir = match (batch_dir, rel_subpath) {
-        (Some(bd), Some(rel)) => bd.join(rel),
+        (Some(bd), Some(rel)) => match rel.parent() {
+            Some(p) if !p.as_os_str().is_empty() => bd.join(p),
+            _ => bd.clone(),
+        },
         (Some(bd), None) => bd.clone(),
         (None, _) => match input.parent() {
             Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
@@ -297,18 +305,21 @@ fn queued_output_path(
         },
     };
     // The plain name would overwrite the source only when the output lands in the source's own
-    // folder with the same extension — keep the legacy `_av1` marker in that case so the output
-    // never collides with its input.
+    // folder with the same extension — use the `.av1` marker in that case so the output never
+    // collides with its input (same naming as the "Add .av1 suffix" option).
     let plain = format!("{stem}.{ext}");
-    let filename = if add_suffix {
+    let filename = if add_suffix || same_path(&dir.join(plain.as_str()), input) {
         format!("{stem}.av1.{ext}")
-    } else if same_path(&dir.join(plain.as_str()), input) {
-        format!("{stem}_av1.{ext}")
     } else {
         plain
     };
-    let _ = std::fs::create_dir_all(&dir);
-    dir.join(filename)
+    let out = dir.join(filename);
+    // Create the output's parent directory (never the full output path, which would leave a
+    // folder named after the output file behind).
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    out
 }
 
 /// True when the output file exists and is non-trivial (> 10 KB), i.e. a previous encoding that
@@ -1069,7 +1080,7 @@ impl Av1App {
 
 impl Av1App {
     /// Shared path for file-dialog picks AND drop events: sets source, auto-selects container,
-    /// and (when enabled) pre-fills the output as `<stem>_av1.<fmt>` in the current folder.
+    /// and (when enabled) pre-fills the output as `<stem>.av1.<fmt>` in the current folder.
     fn set_source_from_path(&mut self, p: &str) {
         self.source_path = p.to_string();
         // Default to "Original" so the output keeps the source file's own container.
@@ -1829,7 +1840,7 @@ mod tests {
         assert_eq!(app.queue.lock().unwrap().len(), 2);
         // Output paths are auto-generated next to the source. Default format is "Original"
         // (keep .mp4) with the ".av1" suffix off, so the output keeps the source extension and
-        // the legacy "_av1" marker because the plain name would equal the input path.
+        // gets the ".av1" marker because the plain name would equal the input path.
         let first = {
             let q = app.queue.lock().unwrap();
             q.first().cloned().expect("queue empty")
@@ -1837,7 +1848,7 @@ mod tests {
         let out = first.output_path.to_string_lossy().to_string();
         assert_eq!(
             std::path::Path::new(&out).file_name().and_then(|f| f.to_str()).unwrap_or_default(),
-            "tA_av1.mp4",
+            "tA.av1.mp4",
             "unexpected output path: {}", out
         );
     }
@@ -1945,11 +1956,19 @@ mod tests {
         if base.exists() { let _ = std::fs::remove_dir_all(&base); }
         std::fs::create_dir_all(&base).unwrap();
         let input = base.join("sub").join("video.mp4");
-        let rel = base.join("sub");
+        // rel_subpath is the source's path relative to the dropped root (filename included),
+        // as produced by expand_drop_paths; only its subfolder part is preserved under the
+        // batch output directory.
         // Batch dir set: output goes under it, preserving the source's relative subfolder.
         assert_eq!(
-            queued_output_path(&input, &Some(rel.clone()), "mp4", true, &Some(base.clone())),
+            queued_output_path(&input, &Some(PathBuf::from("sub/video.mp4")), "mp4", true, &Some(base.clone())),
             base.join("sub").join("video.av1.mp4")
+        );
+        // Batch dir set, file at the root of the dropped folder: the output lands directly in
+        // the batch root — no extra directory named after the source file.
+        assert_eq!(
+            queued_output_path(&input, &Some(PathBuf::from("video.mp4")), "mp4", true, &Some(base.clone())),
+            base.join("video.av1.mp4")
         );
         // Batch dir set but no relative path (file dropped directly): output next to batch root.
         assert_eq!(
@@ -1957,10 +1976,10 @@ mod tests {
             base.join("video.av1.mkv")
         );
         // No batch dir, suffix off, same extension as source: the plain name would equal the
-        // input path, so the legacy "_av1" marker is used to avoid overwriting the source.
+        // input path, so the ".av1" marker is used to avoid overwriting the source.
         assert_eq!(
             queued_output_path(&input, &None, "mp4", false, &None),
-            base.join("sub").join("video_av1.mp4")
+            base.join("sub").join("video.av1.mp4")
         );
         // No batch dir, suffix off, different extension: the plain name is kept as-is.
         assert_eq!(
@@ -1970,7 +1989,7 @@ mod tests {
         // "Original" keeps the source file's own extension.
         assert_eq!(
             queued_output_path(&input, &None, "Original", false, &None),
-            base.join("sub").join("video_av1.mp4")
+            base.join("sub").join("video.av1.mp4")
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2053,12 +2072,13 @@ mod tests {
         std::fs::write(base.join("sub1").join("sub2").join("b.mkv"), b"").ok();
         // Already-encoded outputs and .av1_work_* folders are skipped.
         std::fs::write(base.join("d_av1.mp4"), b"").ok();
+        std::fs::write(base.join("e.av1.mkv"), b"").ok();
         std::fs::create_dir_all(base.join(".av1_work_d_av1")).unwrap();
         std::fs::write(base.join(".av1_work_d_av1").join("chunk_0.mp4"), b"").ok();
         let expanded = expand_drop_paths(&[base.clone()]);
         assert_eq!(
             expanded.len(), 3,
-            "expected 3 videos (d_av1.mp4 and .av1_work_* skipped), got {:?}",
+            "expected 3 videos (d_av1.mp4, e.av1.mkv and .av1_work_* skipped), got {:?}",
             expanded.iter().map(|(p, _)| p.file_name()).collect::<Vec<_>>()
         );
         // The relative subfolder structure must be preserved for the batch output directory.
@@ -2305,7 +2325,7 @@ Options:
   --workers <N>            Parallel workers, 1-8 (default: from settings.json)
    --film-grain <N>         Use a fixed film-grain level of N (0 disables, range 1..=35)
    --10bit / --8bit         Force 10-bit (yuv420p10le) or 8-bit (yuv420p) encoding
-   --no-av1-suffix          Do not append the _av1 suffix to auto-generated output names
+   --no-av1-suffix          Do not append the .av1 suffix to auto-generated output names
   --no-skip-existing       Re-encode even if the output file already exists
   -h, --help               Show this help and exit
 
