@@ -197,7 +197,6 @@ struct SavedPrefs {
     floor_pct: f32,
     theme_dark: bool,
     batch_output_dir: String,
-    work_dir: String,
     keep_av1_suffix: bool,
     skip_existing: bool,
 }
@@ -227,7 +226,6 @@ fn load_settings() -> Option<SavedPrefs> {
         floor_pct: v.get("floor_pct").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(60.0).clamp(10.0, 100.0),
         theme_dark: v.get("theme_dark").and_then(|x| x.as_bool()).unwrap_or(false),
         batch_output_dir: v.get("batch_output_dir").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
-        work_dir: v.get("work_dir").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
         keep_av1_suffix: v.get("keep_av1_suffix").and_then(|x| x.as_bool()).unwrap_or(true),
         skip_existing: v.get("skip_existing").and_then(|x| x.as_bool()).unwrap_or(true),
     })
@@ -249,7 +247,6 @@ fn save_settings(p: &SavedPrefs) {
         "floor_pct": p.floor_pct,
         "theme_dark": p.theme_dark,
         "batch_output_dir": p.batch_output_dir,
-        "work_dir": p.work_dir,
         "keep_av1_suffix": p.keep_av1_suffix,
         "skip_existing": p.skip_existing,
     });
@@ -491,10 +488,6 @@ pub struct Av1App {
     skip_existing: bool,
     // Pending batch-directory dialog result, resolved on a background thread and polled each frame.
     batch_dir_dialog: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
-    // Optional base directory for per-job temp chunk folders (empty = alongside the output file).
-    work_dir: String,
-    // Pending work-directory dialog result, resolved on a background thread and polled each frame.
-    work_dir_dialog: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     // Render-path snapshots: cached copies read by draw_* via try_lock(), so the UI never blocks
     // on a worker-held mutex (avoids "Not Responding" when ffmpeg runs at 100% CPU).
     progress_snapshot: LiveProgress,
@@ -513,17 +506,17 @@ impl Av1App {
         // Restore persisted UI settings from settings.json next to the executable (if present).
         let saved = load_settings();
         let (encoder_idx, format_idx, target_quality, film_grain_mode, film_grain_level, ten_bit, floor_enabled, floor_pct,
-            theme_dark, preset_idx, workers, batch_output_dir, work_dir, keep_av1_suffix, skip_existing, saved_prefs) =
+            theme_dark, preset_idx, workers, batch_output_dir, keep_av1_suffix, skip_existing, saved_prefs) =
             match saved {
                 Some(p) => {
                     let batch_output_dir = if p.batch_output_dir.is_empty() { None } else { Some(PathBuf::from(p.batch_output_dir.clone())) };
                     (p.encoder_idx, p.format_idx, p.target_quality, p.film_grain_mode, p.film_grain_level, p.ten_bit, p.floor_enabled,
                         p.floor_pct, p.theme_dark, p.preset_idx, p.workers,
-                        batch_output_dir, p.work_dir.clone(), p.keep_av1_suffix, p.skip_existing, p,
+                        batch_output_dir, p.keep_av1_suffix, p.skip_existing, p,
                     )
                 }
                 None => (
-                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 1, 2, None, String::new(), true, true,
+                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 1, 2, None, true, true,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
@@ -538,7 +531,6 @@ impl Av1App {
                         floor_pct: 60.0,
                         theme_dark: false,
                         batch_output_dir: String::new(),
-                        work_dir: String::new(),
                         keep_av1_suffix: true,
                         skip_existing: true,
                     },
@@ -590,11 +582,9 @@ impl Av1App {
             source_dialog: None,
             output_dialog: None,
             batch_output_dir,
-            work_dir,
             keep_av1_suffix,
             skip_existing,
             batch_dir_dialog: None,
-            work_dir_dialog: None,
             saved_prefs,
             final_summary: None,
             queue: Arc::new(Mutex::new(load_queue_state())),
@@ -652,14 +642,13 @@ impl Av1App {
         self.cancel_registry = Some(reg.clone());
         let workers = self.workers;
         let preset_idx = self.preset_idx;
-        let work_dir = self.work_dir.trim().to_string();
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
             let _ = embed::ffmpeg_path();
             let _ = embed::ffprobe_path();
             let progress_for_finish = Arc::clone(&progress);
-            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), if work_dir.is_empty() { None } else { Some(work_dir.as_str()) });
+            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg));
             {
                 let mut p = progress_for_finish.lock().unwrap();
                 if cancelled.load(Ordering::Relaxed) { p.cancel(); } else { p.finish(); }
@@ -816,14 +805,13 @@ impl Av1App {
         let metric_label = METRIC_LABELS[self.metric_idx].to_string();
         let total_files = pending;
         let skip_existing = self.skip_existing;
-        let work_dir = self.work_dir.trim().to_string();
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
                 run_queue_worker(
                     queue, log, progress, store, busy, cancelled, reg,
                     encoder_name, tq, frac, grain, ten_bit, backend, metric_label, workers, preset_idx,
-                    total_files, skip_existing, if work_dir.is_empty() { None } else { Some(work_dir.as_str()) },
+                    total_files, skip_existing,
                 );
         });
         true
@@ -864,7 +852,6 @@ impl Av1App {
                 floor_pct: self.floor_pct,
                 theme_dark: self.theme_dark,
                 batch_output_dir: self.batch_output_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-                work_dir: self.work_dir.trim().to_string(),
                 keep_av1_suffix: self.keep_av1_suffix,
                 skip_existing: self.skip_existing,
             };
@@ -932,21 +919,6 @@ impl Av1App {
                     }
                     Err(_) => {
                         self.batch_dir_dialog = Some(rx);
-                        ctx.request_repaint();
-                    }
-                }
-            }
-            if let Some(rx) = self.work_dir_dialog.take() {
-                match rx.try_recv() {
-                    Ok(Some(p)) => {
-                        self.work_dir = p.display().to_string();
-                        ctx.request_repaint();
-                    }
-                    Ok(None) => {
-                        ctx.request_repaint();
-                    }
-                    Err(_) => {
-                        self.work_dir_dialog = Some(rx);
                         ctx.request_repaint();
                     }
                 }
@@ -1080,20 +1052,6 @@ impl Av1App {
                 inner.add(egui::TextEdit::singleline(&mut self.output_path)
                     .desired_width(input_w));
                 if inner.button("Browse...").clicked() { self.choose_output(inner.ctx()); }
-            });
-        });
-        // Work/temp directory (optional): base folder for per-job chunk folders; empty = alongside output.
-        s.horizontal(|h| {
-            h.with_layout(egui::Layout::left_to_right(Align::TOP), |inner| {
-                inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Work dir").halign(egui::Align::Min));
-                inner.add_sized(egui::Vec2::new(cb_col_w, cb_box_h), egui::Label::new(""));
-                inner.add(egui::TextEdit::singleline(&mut self.work_dir)
-                    .desired_width(input_w)
-                    .hint_text("Default (alongside output)"));
-                if inner.button("Browse...").clicked() { self.choose_work_dir(inner.ctx()); }
-                if self.work_dir.trim().is_empty() {
-                    if inner.button("Reset").clicked() { self.work_dir.clear(); inner.ctx().request_repaint(); }
-                }
             });
         });
         // Row 1: codec & performance.
@@ -1497,23 +1455,6 @@ impl Av1App {
         ctx.request_repaint();
     }
 
-    /// Open the folder picker for the work/temp directory on a background thread; the selection
-    /// arrives via mpsc and is handled in ui() the same way as source/output dialogs.
-    fn choose_work_dir(&mut self, ctx: &egui::Context) {
-        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
-        self.work_dir_dialog = Some(rx);
-        std::thread::spawn(move || {
-            let p = FileDialog::new()
-                .set_title("Choose work directory")
-                .set_can_create_directories(true)
-                .set_directory(&dir)
-                .pick_folder();
-            let _ = tx.send(p);
-        });
-        ctx.request_repaint();
-    }
-
     fn draw_console(&mut self, s: &mut Ui) {
         // Read log entries without blocking: fall back to the last cached snapshot when the worker
         // thread briefly holds the log mutex so the UI stays responsive at 100% CPU.
@@ -1603,7 +1544,6 @@ fn run_queue_worker(
     preset_idx: usize,
     total_files: usize,
     skip_existing: bool,
-    work_dir: Option<&str>,
 ) {
     loop {
         // Pick the next pending item (FIFO order), if any.
@@ -1638,7 +1578,7 @@ fn run_queue_worker(
         };
         let res = engine::run_workflow(
             &input, &output, &encoder_name, target_quality, min_bitrate_fraction, grain, ten_bit, backend,
-            &log, Arc::clone(&progress), workers, preset_idx, Some(&cancelled), Some(&reg), work_dir,
+            &log, Arc::clone(&progress), workers, preset_idx, Some(&cancelled), Some(&reg),
         );
         // Mark the item: cancel (if requested while in flight) wins over a failed result.
         let status = if cancelled.load(Ordering::Relaxed) && res.error.is_some() {
@@ -1748,7 +1688,6 @@ mod tests {
             floor_pct: 42.0,
             theme_dark: true,
             batch_output_dir: String::new(),
-            work_dir: String::new(),
             keep_av1_suffix: true,
             skip_existing: false,
         };

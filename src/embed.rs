@@ -82,18 +82,13 @@ pub fn ffprobe_path() -> PathBuf {
     find_in_path("ffprobe").unwrap_or_else(|| bin_dir().join(name))
 }
 
-/// Per-job work folder. When `work_dir` is provided and non-empty, the folder is created inside
-/// it (i.e. <work_dir>/.av1_work_<output_stem>/) so temp chunks can be kept off the output's
-/// directory (e.g. avoiding slow network shares); otherwise it falls back to next to the output:
-/// <output_parent>/.av1_work_<output_stem>/ — deterministic per output file, so chunks completed
-/// by a previous (cancelled or failed) run can be resumed.
-pub fn job_tmp_dir(output: &Path, work_dir: Option<&Path>) -> PathBuf {
-    let parent = match work_dir {
-        Some(w) if !w.as_os_str().is_empty() => w.to_path_buf(),
-        _ => match output.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        },
+/// Per-job work folder placed next to the output file:
+/// <output_parent>/.av1_work_<output_stem>/ — deterministic per output file, so chunks
+/// completed by a previous (cancelled or failed) run can be resumed.
+pub fn job_tmp_dir(output: &Path) -> PathBuf {
+    let parent = match output.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
     };
     let stem = output
         .file_stem()

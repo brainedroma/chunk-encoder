@@ -116,11 +116,10 @@ impl WorkDir {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
-/// Create the job's temp working folder. When `work_dir` is set and non-empty the folder is
-/// created inside it (<work_dir>/.av1_work_<output_stem>/), otherwise next to the output
-/// (<output_parent>/.av1_work_<output_stem>/); kept across runs so chunks can be resumed.
-fn new_workdir(output: &str, work_dir: Option<&str>) -> WorkDir {
-    let d = embed::job_tmp_dir(Path::new(output), work_dir.map(|s| Path::new(s)));
+/// Create the job's temp working folder next to the output file:
+/// <output_parent>/.av1_work_<output_stem>/; kept across runs so chunks can be resumed.
+fn new_workdir(output: &str) -> WorkDir {
+    let d = embed::job_tmp_dir(Path::new(output));
     fs::create_dir_all(&d).ok();
     WorkDir { path: d }
 }
@@ -952,8 +951,8 @@ fn percentile_25(vals: &[f64]) -> f64 {
 
 /// Encode an explicit list of ChunkRanges in parallel with per-chunk verification and closed-loop
 /// retry, then join via concat demuxer and remux with the source's non-video streams into `output`.
-    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String], work_dir: Option<&str>) -> ChunkRunResult {
-    let wd_owner = new_workdir(output, work_dir);
+    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String]) -> ChunkRunResult {
+    let wd_owner = new_workdir(output);
     let wd = wd_owner.path.clone();
     let n = ranges.len();
     if n == 0 {
@@ -1562,8 +1561,8 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
 }
 
 /// Encode the entire input at a CRF (no trim), then remux non-video streams into `output`.
-pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], grain_level: u32, work_dir: Option<&str>) -> bool {
-    let wd_owner = new_workdir(output, work_dir);
+pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], grain_level: u32) -> bool {
+    let wd_owner = new_workdir(output);
     let wd = wd_owner.path.clone();
     let ff = embed::ffmpeg_path();
     let combined = wd.join("combined_video.mp4");
@@ -1724,7 +1723,7 @@ use std::sync::{Arc, Mutex};
 
         // Mirror the app's default target-quality -> CRF mapping.
         let crf = crate::chunk_encode::quality_to_crf(90.0);
-        let ok = crate::chunk_encode::encode_whole_file(input, output, "libsvtav1", crf, &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 0, None);
+        let ok = crate::chunk_encode::encode_whole_file(input, output, "libsvtav1", crf, &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 0);
         let dump = if !ok {
             log.lock().unwrap()
                 .entries
@@ -1797,7 +1796,7 @@ use std::sync::{Arc, Mutex};
         use std::fs;
         let input = "G:\\av1test\\tA.mp4";
         assert!(std::path::Path::new(input).exists(), "short test source missing");
-        let wd_owner = super::new_workdir("G:\\av1test\\_repro_out.mp4", None);
+        let wd_owner = super::new_workdir("G:\\av1test\\_repro_out.mp4");
         let wd = wd_owner.path.clone();
         let refp = wd.join("ref_repro_0.mp4");
         let encp = wd.join("enc_repro_0.mp4");
@@ -1871,7 +1870,7 @@ use std::sync::{Arc, Mutex};
             .unwrap_or(0.0);
 
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress.clone(), 2, 1, None, None, &[], None,
+            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress.clone(), 2, 1, None, None, &[],
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -1925,7 +1924,7 @@ use std::sync::{Arc, Mutex};
 
         // Pre-populate the workdir with completed chunks + references, exactly as a previous
         // (cancelled) run would have left them: chunk_{idx}.mp4 / ref_{idx}.mp4.
-        let wd = crate::embed::job_tmp_dir(std::path::Path::new(output), None);
+        let wd = crate::embed::job_tmp_dir(std::path::Path::new(output));
         std::fs::create_dir_all(&wd).ok();
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
@@ -1941,7 +1940,7 @@ use std::sync::{Arc, Mutex};
         // Second run over the same ranges must resume from the cached chunks and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], None,
+            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2015,7 +2014,7 @@ use std::sync::{Arc, Mutex};
 
         // Pre-encode every chunk (no references needed — instant resume skips those) and record each
         // in the job-state ledger with its real on-disk size + expected frame count.
-        let wd = crate::embed::job_tmp_dir(std::path::Path::new(output), None);
+        let wd = crate::embed::job_tmp_dir(std::path::Path::new(output));
         std::fs::create_dir_all(&wd).ok();
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
@@ -2035,7 +2034,7 @@ use std::sync::{Arc, Mutex};
         // VMAF verification) and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], None,
+            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2081,7 +2080,7 @@ use std::sync::{Arc, Mutex};
 
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], None,
+            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2134,7 +2133,7 @@ use std::sync::{Arc, Mutex};
 
         // Pre-encode every chunk plus its reference (as a cancelled run would leave them), then write
         // the job-state ledger with legacy 0.0 scores but correct sizes/frames.
-        let wd = crate::embed::job_tmp_dir(std::path::Path::new(output), None);
+        let wd = crate::embed::job_tmp_dir(std::path::Path::new(output));
         std::fs::create_dir_all(&wd).ok();
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
@@ -2156,7 +2155,7 @@ use std::sync::{Arc, Mutex};
         // re-persisted with a real score.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], None,
+            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2270,26 +2269,6 @@ use std::sync::{Arc, Mutex};
         assert!(joined.contains("matroska"), "mkv remux must force matroska muxer: {}", joined);
         assert!(!joined.contains("mov_text"), "mkv remux must not convert to mov_text: {}", joined);
         assert!(!joined.contains("+faststart"), "mkv remux must not set +faststart: {}", joined);
-    }
-
-    #[test]
-    fn job_tmp_dir_respects_custom_work_dir() {
-        use std::path::{Path, PathBuf};
-        // A custom work dir is used as the parent of the .av1_work_<stem> folder.
-        let work = std::env::temp_dir().join("av1_workdir_test");
-        let _ = std::fs::create_dir_all(&work);
-        let d = crate::embed::job_tmp_dir(Path::new("out.mp4"), Some(work.as_path()));
-        assert!(d.starts_with(&work), "workdir must be under the custom work dir: {}", d.display());
-        assert_eq!(d.file_name(), Some(std::ffi::OsStr::new(".av1_work_out")), "must keep .av1_work_<stem> name: {}", d.display());
-        let _ = std::fs::remove_dir_all(&work);
-
-        // Without a custom work dir it falls back to the output's parent directory.
-        let d2 = crate::embed::job_tmp_dir(Path::new("/some/dir/out.mkv"), None);
-        assert_eq!(d2, PathBuf::from("/some/dir/.av1_work_out"), "default workdir must sit next to the output: {}", d2.display());
-
-        // An empty-string work dir is treated as unset (falls back to the output parent).
-        let d3 = crate::embed::job_tmp_dir(Path::new("/some/dir/out.mkv"), Some(Path::new("")));
-        assert_eq!(d3, PathBuf::from("/some/dir/.av1_work_out"), "empty workdir must fall back to the output parent: {}", d3.display());
     }
 
     #[test]
