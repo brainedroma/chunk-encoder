@@ -641,57 +641,51 @@ fn extract_reference(input: &str, start: usize, end: usize, out: PathBuf, log: &
     crate::ffmpeg::run_cmd_cancelled(&a, log, cancelled, registry, None).0 && fs::exists(&out).unwrap_or(false)
 }
 
-/// Frame count per segment for the single-pass extraction (see `pre_extract_references`) plus the
-/// segment-to-chunk mapping: each pending chunk contributes one segment of its exact frame count; a
-/// non-contiguous gap between two pending chunks contributes an extra throwaway segment so the
-/// segment muxer keeps each segment aligned to exactly one pending chunk.
-fn segment_targets_and_map(ranges: &[ChunkRange], pending: &[usize]) -> (Vec<usize>, Vec<Option<usize>>) {
-    let mut targets: Vec<usize> = Vec::new();
-    let mut map: Vec<Option<usize>> = Vec::new();
-    let mut prev_end: Option<usize> = None;
-    for &idx in pending {
-        let r = &ranges[idx];
-        if let Some(prev) = prev_end {
-            let gap = r.start_idx.saturating_sub(prev);
-            if gap > 0 {
-                targets.push(gap);
-                map.push(None);
-            }
-        }
-        targets.push(r.end_idx.saturating_sub(r.start_idx));
-        map.push(Some(idx));
-        prev_end = Some(r.end_idx);
+/// Frame rate (frames/sec) of the source for seek math: prefer ffprobe's `r_frame_rate`, fall back
+/// to a per-chunk estimate (frame count / reported duration), then 30 fps.
+fn source_fps(input: &str, ranges: &[ChunkRange], log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> f64 {
+    let probed = crate::ffmpeg::probe_stream_info(input, log, cancelled, registry)
+        .map(|s| if s.fps_num > 0 && s.fps_den > 0 { s.fps_num as f64 / s.fps_den as f64 } else { 0.0 })
+        .unwrap_or(0.0);
+    if probed > 0.0 { return probed; }
+    // Fallback: derive the average frame rate from a chunk's own frame count / duration.
+    for r in ranges {
+        let frames = r.end_idx.saturating_sub(r.start_idx) as f64;
+        if frames > 0.0 && r.duration_s > 0.0 { return frames / r.duration_s; }
     }
-    (targets, map)
+    30.0
 }
 
-/// x264 `-force_key_frames` expression that forces I-frames at every pending-chunk boundary
-/// (relative to the trim start), so the segment muxer cuts exactly at the requested positions.
-fn force_key_frames_expr(ranges: &[ChunkRange], pending: &[usize]) -> Option<String> {
-    let start = ranges[pending[0]].start_idx;
-    let mut pos: Vec<usize> = Vec::new();
-    for &idx in pending {
-        let r = &ranges[idx];
-        if r.start_idx > start {
-            pos.push(r.start_idx - start);
-        }
-        pos.push(r.end_idx - start);
-    }
-    pos.sort_unstable();
-    pos.dedup();
-    if pos.is_empty() { None } else {
-        Some(format!("expr:{}", pos.iter().map(|p| format!("eq(n,{})", p)).collect::<Vec<_>>().join("+")))
-    }
+/// Build the ffmpeg argument list that extracts one lossless reference clip with two-stage fast
+/// keyframe seeking: `-ss` before `-i` jumps near the chunk start via the container index, and the
+/// second (output-side) `-ss` plus `-frames:v` decode exactly the requested frame range.
+fn reference_extraction_args(input: &str, start: usize, end: usize, fps: f64, threads: usize, out: &Path) -> Vec<String> {
+    let coarse = ((start as f64 / fps) - 5.0).max(0.0);
+    let fine = (start as f64 / fps) - coarse;
+    let frames = end.saturating_sub(start);
+    vec![
+        embed::ffmpeg_path().to_string_lossy().into(),
+        "-hide_banner".into(), "-loglevel".into(), "error".into(),
+        "-y".into(),
+        "-threads".into(), threads.to_string(),
+        "-ss".into(), format!("{coarse:.6}"),
+        "-i".into(), input.into(),
+        "-ss".into(), format!("{fine:.6}"),
+        "-frames:v".into(), frames.to_string(),
+        "-c:v".into(), "libx264".into(),
+        "-crf".into(), "0".into(),
+        "-preset".into(), "ultrafast".into(),
+        "-an".into(),
+        out.display().to_string(),
+    ]
 }
 
-/// Single-pass pre-extraction of every pending chunk's lossless reference clip (x264 crf 0) so each
-/// SVT-AV1 encode decodes a short segment instead of re-decoding the whole source from frame 0:
-/// each batch of pending chunks is decoded once via the segment muxer
-/// (`-f segment -segment_frames`), not once per chunk. Chunks already trusted via state.json
-/// resume immediately and skip extraction; existing reference clips (> 1 KB) are reused as-is.
-/// Returns the number of clips extracted now.
-const REF_SEGMENT_BATCH: usize = 200;
-
+/// Pre-extraction of every pending chunk's lossless reference clip (x264 crf 0) so each SVT-AV1
+/// encode decodes a short segment instead of re-decoding the whole source from frame 0: each
+/// pending chunk is extracted with two-stage fast keyframe seeking (container-index seek to a
+/// point 5 seconds before the chunk, then an exact output-side seek). Chunks already trusted via
+/// state.json resume immediately and skip extraction; existing reference clips (> 1 KB) are reused
+/// as-is. Returns the number of clips extracted now.
 fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_state: &Arc<Mutex<JobState>>, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize) -> usize {
     // Collect the pending chunks (untrusted, no usable reference) in index order.
     let mut pending: Vec<usize> = Vec::new();
@@ -715,58 +709,22 @@ fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_sta
     }
     let total = pending.len();
     if total == 0 { return 0; }
-    crate::ffmpeg::log_push(log, format!("[PHASE] Pre-extracting {} reference chunks in a single pass...", total));
+    crate::ffmpeg::log_push(log, format!("[PHASE] Pre-extracting {} reference chunks via fast keyframe seeking...", total));
+    let fps = source_fps(input, ranges, log, cancelled, registry);
     let mut extracted = 0usize;
-    // Batch the pending chunks so one ffmpeg command line stays within OS limits on long videos.
-    for batch in pending.chunks(REF_SEGMENT_BATCH) {
+    for &idx in &pending {
+        // Stop claiming new extractions once cancellation is requested.
         if let Some(c) = cancelled {
             if c.load(Ordering::Relaxed) { break; }
         }
-        let (targets, map) = segment_targets_and_map(ranges, batch);
-        let first = &ranges[batch[0]];
-        let last = &ranges[batch[batch.len() - 1]];
-        let ff = embed::ffmpeg_path();
-        let mut a: Vec<String> = vec![
-            ff.to_string_lossy().into(),
-            "-hide_banner".into(), "-loglevel".into(), "error".into(),
-            "-y".into(),
-            "-threads".into(), threads_per_worker.to_string(),
-            "-i".into(), input.into(),
-            "-vf".into(), format!("trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS", first.start_idx, last.end_idx),
-            "-c:v".into(), "libx264".into(),
-            "-crf".into(), "0".into(),
-            "-preset".into(), "ultrafast".into(),
-            "-an".into(),
-            "-f".into(), "segment".into(),
-            "-segment_frames".into(), targets.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
-            "-reset_timestamps".into(), "1".into(),
-            wd.join("ref_batch_%d.mp4").display().to_string(),
-        ];
-        if let Some(expr) = force_key_frames_expr(ranges, batch) {
-            a.push("-force_key_frames".into());
-            a.push(expr);
-        }
-        if crate::ffmpeg::run_cmd_cancelled(&a, log, cancelled, registry, None).0 {
-            for (k, &entry) in map.iter().enumerate() {
-                match entry {
-                    Some(idx) => {
-                        let src = wd.join(format!("ref_batch_{}.mp4", k));
-                        let dst = wd.join(format!("ref_{idx}.mp4"));
-                        if fs::rename(&src, &dst).is_ok() { extracted += 1; }
-                    }
-                    None => { let _ = fs::remove_file(wd.join(format!("ref_batch_{}.mp4", k))); }
-                }
-            }
+        let r = &ranges[idx];
+        let ref_path = wd.join(format!("ref_{idx}.mp4"));
+        let args = reference_extraction_args(input, r.start_idx, r.end_idx, fps, threads_per_worker, &ref_path);
+        if crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None).0 && fs::exists(&ref_path).unwrap_or(false) {
+            extracted += 1;
         } else {
-            crate::ffmpeg::log_push(log, format!("[REF] Batch of {} chunks failed — will re-extract individually before encoding", batch.len()));
-        }
-    }
-    // Remove leftover segment files from failed or cancelled batches.
-    if let Ok(entries) = fs::read_dir(wd) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                if name.starts_with("ref_batch_") { let _ = fs::remove_file(entry.path()); }
-            }
+            // Drop partial clips so a stale file isn't mistaken for a valid reference.
+            let _ = fs::remove_file(&ref_path);
         }
     }
     crate::ffmpeg::log_push(log, format!("[REF] Extracted {extracted}/{total} reference chunks"));
@@ -2527,42 +2485,38 @@ use std::sync::{Arc, Mutex};
     }
 
     #[test]
-    fn segment_targets_and_map_builds_correct_segment_frames_list() {
-        let ranges = vec![
-            ChunkRange { start_idx: 0, end_idx: 10, crf: 30, duration_s: 1.0, grain_level: 0 },
-            ChunkRange { start_idx: 10, end_idx: 20, crf: 30, duration_s: 1.0, grain_level: 0 },
-            ChunkRange { start_idx: 20, end_idx: 30, crf: 30, duration_s: 1.0, grain_level: 0 },
-        ];
-        // Contiguous pending chunks: one target per chunk, no gap segments.
-        let (targets, map) = super::segment_targets_and_map(&ranges, &[0, 1, 2]);
-        assert_eq!(targets, vec![10, 10, 10]);
-        assert_eq!(map, vec![Some(0), Some(1), Some(2)]);
-        // Non-contiguous pending chunks: a throwaway gap segment separates them.
-        let (targets, map) = super::segment_targets_and_map(&ranges, &[0, 2]);
-        assert_eq!(targets, vec![10, 10, 10]);
-        assert_eq!(map, vec![Some(0), None, Some(2)]);
-        // A single pending chunk needs a single target.
-        let (targets, map) = super::segment_targets_and_map(&ranges, &[1]);
-        assert_eq!(targets, vec![10]);
-        assert_eq!(map, vec![Some(1)]);
+    fn reference_extraction_args_use_two_stage_fast_seek() {
+        let out = std::path::PathBuf::from("ref_2.mp4");
+        let args = super::reference_extraction_args("in.mp4", 20, 30, 24.0, 1, &out);
+        let joined = args.join(" ");
+        // Exactly two -ss flags: the coarse (input-side, container-index) seek must precede -i,
+        // the fine (output-side) seek must follow it.
+        let ss_positions: Vec<usize> = args.iter().enumerate().filter(|(_, a)| a.as_str() == "-ss").map(|(i, _)| i).collect();
+        assert_eq!(ss_positions.len(), 2, "two-stage seek expected: {}", joined);
+        let i_pos = args.iter().position(|a| a.as_str() == "-i").unwrap();
+        assert!(ss_positions[0] < i_pos && ss_positions[1] > i_pos, "coarse -ss before -i, fine -ss after: {}", joined);
+        assert!(joined.contains("-frames:v 10"), "exact frame count must be requested: {}", joined);
+        assert!(joined.contains("-c:v libx264"), "lossless codec: {}", joined);
+        assert!(joined.contains("-crf 0"), "crf 0: {}", joined);
+        assert!(joined.contains("-preset ultrafast"), "ultrafast preset: {}", joined);
+        assert!(joined.contains("-an"), "video only: {}", joined);
+        assert!(joined.contains("ref_2.mp4"), "output path: {}", joined);
     }
 
     #[test]
-    fn force_key_frames_expr_forces_all_chunk_boundaries() {
-        let ranges = vec![
-            ChunkRange { start_idx: 0, end_idx: 10, crf: 30, duration_s: 1.0, grain_level: 0 },
-            ChunkRange { start_idx: 10, end_idx: 20, crf: 30, duration_s: 1.0, grain_level: 0 },
-            ChunkRange { start_idx: 20, end_idx: 30, crf: 30, duration_s: 1.0, grain_level: 0 },
-        ];
-        // Contiguous chunks: every boundary between chunks must be forced (n is 0-based).
-        let expr = super::force_key_frames_expr(&ranges, &[0, 1, 2]).unwrap();
-        assert_eq!(expr, "expr:eq(n,10)+eq(n,20)+eq(n,30)");
-        // Non-contiguous chunks: both chunk starts and ends are boundaries.
-        let expr = super::force_key_frames_expr(&ranges, &[0, 2]).unwrap();
-        assert_eq!(expr, "expr:eq(n,10)+eq(n,20)+eq(n,30)");
-        // A single chunk: n is relative to the trim start, so its end is at n=10 (the
-        // trim start is always an I-frame anyway).
-        let expr = super::force_key_frames_expr(&ranges, &[1]).unwrap();
-        assert_eq!(expr, "expr:eq(n,10)");
+    fn reference_extraction_args_seek_calculation() {
+        let out = std::path::PathBuf::from("ref_3.mp4");
+        // Frame 100 at 30 fps is t=3.3333s: the coarse seek clamps to 0 and the fine seek covers
+        // the whole offset.
+        let args = super::reference_extraction_args("in.mp4", 100, 130, 30.0, 4, &out);
+        let joined = args.join(" ");
+        assert!(joined.contains("-ss 0.000000"), "coarse seek must clamp to 0 for early chunks: {}", joined);
+        assert!(joined.contains("-ss 3.333333"), "fine seek must be exact: {}", joined);
+        assert!(joined.contains("-frames:v 30"), "frame count must be requested: {}", joined);
+        // Frame 1000 at 25 fps is t=40s: coarse seek jumps to t-5s, fine seek stays 5s.
+        let args = super::reference_extraction_args("in.mp4", 1000, 1030, 25.0, 4, &out);
+        let joined = args.join(" ");
+        assert!(joined.contains("-ss 35.000000"), "coarse seek must be start-5s: {}", joined);
+        assert!(joined.contains("-ss 5.000000"), "fine seek must be the remaining offset: {}", joined);
     }
 }
