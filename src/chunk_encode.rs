@@ -508,13 +508,15 @@ fn warm_start_crf(rolling_avg: f64, r_crf: u32, base_crf: f64) -> f64 {
 
 /// CRF value recorded into the shared history after an accepted chunk. When the very first
 /// attempt already overshoots the target by more than 1.5 VMAF points, the chunk needed less
-/// compression than requested: record a nudged-up CRF (one retry step higher, clamped to
-/// [CRF_FLOOR, CRF_CEIL]) so the rolling average — and the next chunk's warm start — can
-/// naturally climb above the base CRF instead of drifting lower than what this chunk actually
-/// required.
+/// compression than requested: record a nudged-up CRF (clamped to [CRF_FLOOR, CRF_CEIL], not
+/// capped at base_crf) so the rolling average — and the next chunk's warm start — can naturally
+/// climb above the base CRF. The upward step scales with the VMAF overshoot so the rolling
+/// average reaches the optimal high CRF in a few chunks instead of ~25.
 fn crf_to_record(used_crf: f64, _base_crf: f64, attempt_zero: bool, mean: f64, target_quality: f64) -> f64 {
-    if attempt_zero && mean > target_quality + 1.5 {
-        (used_crf + 2.0).clamp(CRF_FLOOR, CRF_CEIL)
+    let overshoot = mean - target_quality;
+    if attempt_zero && overshoot > 1.5 {
+        let step = if overshoot > 4.0 { 4.0 } else if overshoot > 2.0 { 3.0 } else { 2.0 };
+        (used_crf + step).clamp(CRF_FLOOR, CRF_CEIL)
     } else {
         used_crf
     }
@@ -1652,13 +1654,19 @@ use std::sync::{Arc, Mutex};
     #[test]
     fn crf_to_record_upward_recovery() {
         // Attempt-0 overshoot: the recorded CRF nudges up so the next chunk does not warm-start lower
-        // than what this chunk actually required (clamped to [CRF_FLOOR, CRF_CEIL]).
-        assert_eq!(super::crf_to_record(30.0, 34.0, true, 98.0, 96.0), 32.0);
-        // Rises above the base CRF (no cap) — the rolling average may climb above base_crf.
-        assert_eq!(super::crf_to_record(35.0, 36.0, true, 98.0, 96.0), 37.0);
-        assert_eq!(super::crf_to_record(32.0, 32.0, true, 98.0, 96.0), 34.0);
+        // than what this chunk actually required (clamped to [CRF_FLOOR, CRF_CEIL]). The upward step
+        // scales with the VMAF overshoot above the target.
+        // Overshoot in (1.5, 2.0] -> +2.0.
+        assert_eq!(super::crf_to_record(30.0, 34.0, true, 97.8, 96.0), 32.0);
+        // Overshoot in (2.0, 4.0] -> +3.0; rises above the base CRF (no cap) — the rolling average
+        // may climb above base_crf.
+        assert_eq!(super::crf_to_record(35.0, 36.0, true, 98.5, 96.0), 38.0);
+        // Overshoot > 4.0 -> +4.0.
+        assert_eq!(super::crf_to_record(32.0, 32.0, true, 100.5, 96.0), 36.0);
+        // Boundary: overshoot exactly 4.0 is still the +3.0 tier.
+        assert_eq!(super::crf_to_record(30.0, 34.0, true, 100.0, 96.0), 33.0);
         // Clamped to CRF_CEIL.
-        assert_eq!(super::crf_to_record(47.0, 40.0, true, 98.0, 96.0), super::CRF_CEIL);
+        assert_eq!(super::crf_to_record(47.0, 40.0, true, 100.5, 96.0), super::CRF_CEIL);
         // No upward adjustment when the mean is within tolerance of the target (no overshoot).
         assert_eq!(super::crf_to_record(30.0, 34.0, true, 96.0, 96.0), 30.0);
         // No upward adjustment on a retry attempt (only the first attempt qualifies).
