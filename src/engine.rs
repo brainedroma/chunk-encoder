@@ -29,7 +29,10 @@ pub struct EngineResult {
     pub report_path: PathBuf,
     pub error: Option<String>,
     /// Per-scene initial CRF used by the accepted run (aligned with `distribution`).
+    #[allow(dead_code)]
     pub scene_crf: Vec<u32>,
+    /// Human-readable encoder speed tier label applied to the accepted run.
+    pub preset: String,
 }
 
 /// Per-chunk record for the live log / report.
@@ -268,6 +271,7 @@ pub fn run_workflow(
         report_path: PathBuf::new(),
         error: hard_error,
         scene_crf,
+        preset: crate::config::preset_label(preset_idx).to_string(),
     };
     result.passes = passes;
 

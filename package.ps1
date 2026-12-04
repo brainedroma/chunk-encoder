@@ -151,7 +151,7 @@ foreach ($name in @("ffmpeg", "ffprobe")) {
 $defaultSettings = @{
     format_idx = 0
     encoder_idx = 0
-    preset_idx = 1
+    preset_idx = 2
     workers = 0
     metric_idx = 0
     target_quality = 94.0

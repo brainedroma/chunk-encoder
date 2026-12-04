@@ -1,6 +1,17 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.72`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.73`).
+
+## v0.73 (2026-12-04)
+
+### New features
+- **7-tier encoder presets.** The preset selector now offers seven speed tiers — Slow, Quality, Balanced, Medium, Fast, Very Fast, Ultra Fast — instead of the previous three. Every one of the 10 supported encoders maps each tier to its native speed/preset/quality flag (SVT-AV1 `-preset`, RAV1E `-speed`, AOM `-cpu-used`, NVENC/QSV `-preset`, AMF `-preset`, D3D12VA `-me_precision`, MediaFoundation `-quality`, VAAPI `-rc_mode`, Vulkan `-quality`), so a given tier means the same relative speed across backends. The default remains "Balanced".
+- **Applied preset recorded in the report.** The text report now lists the encoder preset tier that was actually used for the run.
+
+### Changed
+- **Wider, single-line top row.** The window now opens at 1160×580 (minimum 1120×520), and the "Film grain" / "Grain level" labels are shortened to "Grain" / "Level", so the full set of top controls fits on a single line.
+- **Phase label on the progress bar.** The progress bar now prefixes the active sub-phase name (e.g. `[Extracting references]`) during non-encoding phases so reference extraction and quality verification are distinguishable from actual encoding, in both GUI and CLI modes.
+- **Simplified report.** The per-scene bitrate listing (including the `+N` overflow line) is dropped; the report keeps only the aggregate segment count and min/max/avg bitrate.
 
 ## v0.72 (2026-12-04)
 

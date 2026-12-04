@@ -257,7 +257,7 @@ fn load_settings() -> Option<SavedPrefs> {
     Some(SavedPrefs {
         format_idx: v.get("format_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(CONTAINERS.len() - 1),
         encoder_idx: v.get("encoder_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(crate::config::encoders().len() - 1),
-        preset_idx: v.get("preset_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(2),
+        preset_idx: v.get("preset_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(6),
         workers: v.get("workers").and_then(|x| x.as_u64()).map(|n| normalize_workers(n as usize)).unwrap_or(0),
         metric_idx: v.get("metric_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(METRIC_LABELS.len() - 1),
         target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(94.0).clamp(70.0, 99.0),
@@ -633,11 +633,11 @@ impl Av1App {
                     )
                 }
                 None => (
-                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 1, 0, None, false, true, false, false, 0,
+                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 2, 0, None, false, true, false, false, 0,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
-                        preset_idx: 1,
+                        preset_idx: 2,
                         workers: 0,
                         metric_idx,
                         target_quality: 94.0,
@@ -1283,10 +1283,10 @@ impl Av1App {
             h.label("Audio").on_hover_text("How the non-video stream is handled in the output: keep it as-is or re-encode to Opus at a fixed bitrate.");
             egui::ComboBox::from_id_salt("Audio").show_index(h, &mut self.audio_codec_idx, AUDIO_CODEC_OPTIONS.len(), |i| RichText::new(AUDIO_CODEC_OPTIONS[i]))
                 .on_hover_text("How the non-video stream is handled in the output: keep it as-is or re-encode to Opus at a fixed bitrate.");
-            let preset_labels = ["Slow", "Balanced", "Fast"];
-            h.label("Preset").on_hover_text("Encoding speed vs compression efficiency: 'Slow' gives the best compression and motion detail; 'Fast' encodes quicker with larger files.");
+            let preset_labels = crate::config::PRESET_LABELS;
+            h.label("Preset").on_hover_text("Encoding speed vs compression efficiency: 'Slow' gives the best compression and motion detail; 'Ultra Fast' encodes quickest with larger files.");
             egui::ComboBox::from_id_salt("Preset").show_index(h, &mut self.preset_idx, preset_labels.len(), |i| RichText::new(preset_labels[i]))
-                .on_hover_text("Encoding speed vs compression efficiency: 'Slow' gives the best compression and motion detail; 'Fast' encodes quicker with larger files.");
+                .on_hover_text("Encoding speed vs compression efficiency: 'Slow' gives the best compression and motion detail; 'Ultra Fast' encodes quickest with larger files.");
             h.label("Workers").on_hover_text("Parallel chunk workers. 'Auto' picks the optimal count based on CPU threads and video resolution (1080p vs 4K).");
             let worker_labels = ["Auto", "1", "2", "3", "4", "6", "8"];
             let mut worker_idx = WORKER_OPTIONS.iter().position(|&w| w == self.workers).unwrap_or(0);
@@ -1296,7 +1296,7 @@ impl Av1App {
             if worker_idx != old_worker_idx {
                 self.workers = WORKER_OPTIONS[worker_idx];
             }
-            h.label("Film grain").on_hover_text("AV1 film grain synthesis. 'Off' is recommended for clean animation; 'Auto' estimates per-scene noise for live-action film; 'Fixed' uses a constant level.");
+            h.label("Grain").on_hover_text("AV1 film grain synthesis. 'Off' is recommended for clean animation; 'Auto' estimates per-scene noise for live-action film; 'Fixed' uses a constant level.");
             let mut film_grain_idx = match &self.film_grain_mode {
                 FilmGrainMode::Off => 0,
                 FilmGrainMode::Auto => 1,
@@ -1313,7 +1313,7 @@ impl Av1App {
                 _ => {}
             }
             if matches!(self.film_grain_mode, FilmGrainMode::Fixed(_)) {
-                h.label("Grain level").on_hover_text("Constant film-grain level (1-35) used in Fixed mode.");
+                h.label("Level").on_hover_text("Constant film-grain level (1-35) used in Fixed mode.");
                 h.add(egui::DragValue::new(&mut self.film_grain_level).range(1..=35))
                     .on_hover_text("Constant film-grain level (1-35) used in Fixed mode.");
                 self.film_grain_mode = FilmGrainMode::Fixed(self.film_grain_level as u32);
@@ -1511,6 +1511,12 @@ impl Av1App {
             .unwrap_or_else(|| p.elapsed_secs());
         // Total time of the last run, captured in ui() the moment the result was taken.
         let total_secs = self.final_elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        // Surface the sub-phase name (e.g. extraction) so users can tell they're not mid-encoding.
+        let phase_prefix = if !phase.is_empty() && phase != "Encoding & checking scenes" {
+            format!("[{}] ", phase)
+        } else {
+            String::new()
+        };
         let status = if finished {
             if phase == "Cancelled" {
                 // Cancelled: show the real fraction of chunks completed before Cancel (no jump to 100%).
@@ -1523,9 +1529,9 @@ impl Av1App {
             }
         } else if busy && total > 0 {
             if total_files > 1 {
-                format!("[File {}/{}] {:.0}% — {}/{} chunks | Elapsed: {} | File ETA: {} | Queue ETA: {}", current_file, total_files, frac * 100.0, completed, total, fmt_duration(elapsed_secs), fmt_duration(p.eta_secs), fmt_duration(queue_eta_secs))
+                format!("{}[File {}/{}] {:.0}% — {}/{} chunks | Elapsed: {} | File ETA: {} | Queue ETA: {}", phase_prefix, current_file, total_files, frac * 100.0, completed, total, fmt_duration(elapsed_secs), fmt_duration(p.eta_secs), fmt_duration(queue_eta_secs))
             } else {
-                format!("{:.0}% — {}/{} chunks (Last VMAF: {:.1} | Elapsed: {} | ETA: {})", frac * 100.0, completed, total, last_score.unwrap_or(0.0), fmt_duration(elapsed_secs), fmt_duration(p.eta_secs))
+                format!("{}{:.0}% — {}/{} chunks (Last VMAF: {:.1} | Elapsed: {} | ETA: {})", phase_prefix, frac * 100.0, completed, total, last_score.unwrap_or(0.0), fmt_duration(elapsed_secs), fmt_duration(p.eta_secs))
             }
         } else if busy {
             if !phase.is_empty() { phase.clone() } else { "Analyzing scenes...".to_string() }
@@ -2686,7 +2692,7 @@ Options:
   --resume                 Continue the persisted queue (queue_state.json next to the executable)
   --format <original|mp4|mkv|webm|m4v>  Output container (default: original = keep source extension)
   --encoder <libsvtav1|libaom-av1|av1_nvenc|av1_qsv>   Encoder (default: from settings.json)
-  --preset <0..13|Slow|Balanced|Fast>  Encoder preset (default: from settings.json)
+   --preset <0..6|Slow|Quality|Balanced|Medium|Fast|Very Fast|Ultra Fast>  Encoder speed tier (default: from settings.json)
   --target <FLOAT>         Target quality, 70.0-99.0 (default: from settings.json)
   --metric <vmaf|xpsnr|ssim>  Quality metric (default: from settings.json)
    --floor <PCT>            Minimum bitrate floor percent (enables floor; default: from settings.json)
@@ -2808,14 +2814,14 @@ fn run_cli(args: &[String]) -> i32 {
         }
     }
     if let Some(p) = &opts.preset {
-        match p.to_ascii_lowercase().as_str() {
-            "slow" => app.preset_idx = 0,
-            "balanced" => app.preset_idx = 1,
-            "fast" => app.preset_idx = 2,
-            _ => match p.parse::<usize>() {
-                Ok(n) => app.preset_idx = n.min(2),
-                Err(_) => { eprintln!("[ERROR] invalid preset '{}': expected 0-13 or Slow/Balanced/Fast", p); return 1; }
-            },
+        let lower = p.to_ascii_lowercase();
+        if let Some(idx) = crate::config::PRESET_LABELS.iter().position(|&l| l.to_ascii_lowercase() == lower.as_str()) {
+            app.preset_idx = idx;
+        } else if let Ok(n) = p.parse::<usize>() {
+            app.preset_idx = n.min(6);
+        } else {
+            eprintln!("[ERROR] invalid preset '{}': expected 0-6 or one of {}", p, crate::config::PRESET_LABELS.join(" / "));
+            return 1;
         }
     }
     if let Some(t) = opts.target {
@@ -2903,11 +2909,17 @@ fn run_cli(args: &[String]) -> i32 {
         }
         let p = app.progress.lock().unwrap();
         let pct = if p.total_chunks > 0 { p.completed as f64 * 100.0 / p.total_chunks as f64 } else { 0.0 };
+        // Surface the sub-phase name (e.g. extraction) so users can tell they're not mid-encoding.
+        let phase_prefix = if !p.current_phase.is_empty() && p.current_phase != "Encoding & checking scenes" {
+            format!("[{}] ", p.current_phase)
+        } else {
+            String::new()
+        };
         let status = if p.total_files > 1 {
-            format!("[File {}/{}] {:.0}% — {}/{} chunks | Elapsed: {}", p.current_file, p.total_files, pct, p.completed, p.total_chunks, fmt_secs(p.elapsed_secs()))
+            format!("{}[File {}/{}] {:.0}% — {}/{} chunks | Elapsed: {}", phase_prefix, p.current_file, p.total_files, pct, p.completed, p.total_chunks, fmt_secs(p.elapsed_secs()))
         } else {
             let score = p.last_score.map(|s| format!("{:.2}", s)).unwrap_or_else(|| "?".to_string());
-            format!("{:.0}% — {}/{} chunks (Last {}: {} | Elapsed: {})", pct, p.completed, p.total_chunks, metric_label, score, fmt_secs(p.elapsed_secs()))
+            format!("{}{:.0}% — {}/{} chunks (Last {}: {} | Elapsed: {})", phase_prefix, pct, p.completed, p.total_chunks, metric_label, score, fmt_secs(p.elapsed_secs()))
         };
         drop(p);
         if let Some(ref reg) = registry {
@@ -3004,7 +3016,7 @@ fn main() -> eframe::Result {
     }
     let mut native_options = eframe::NativeOptions::default();
     native_options.viewport =
-        native_options.viewport.with_inner_size([880.0, 580.0]).with_min_inner_size([840.0, 520.0]);
+        native_options.viewport.with_inner_size([1160.0, 580.0]).with_min_inner_size([1120.0, 520.0]);
     if let Some(icon) = window_icon() {
         native_options.viewport = native_options.viewport.with_icon(icon);
     }
