@@ -27,6 +27,17 @@ mod test_utils;
 // falling back to .mkv). The remaining entries are explicit output containers.
 const CONTAINERS: [&str; 5] = ["Original", "mp4", "mkv", "webm", "m4v"];
 const METRIC_LABELS: [&str; 3] = ["VMAF", "XPSNR", "SSIM"];
+// Audio stream handling at remux time: "copy" keeps the source codec untouched, the other
+// options re-encode the non-video stream to Opus at the given bitrate (bits per second).
+const AUDIO_CODEC_OPTIONS: [&str; 3] = ["Copy", "Opus 128k", "Opus 96k"];
+
+fn audio_codec_args(idx: usize) -> (&'static str, u32) {
+    match idx {
+        0 => ("copy", 0),
+        1 => ("opus", 128_000),
+        _ => ("opus", 96_000),
+    }
+}
 
 fn tier_label(q: f32) -> &'static str {
     if q >= 90.0 { "High" } else if q >= 85.0 { "Medium" } else { "Low" }
@@ -202,6 +213,9 @@ struct QueueItem {
     /// structure when writing to the batch output directory).
     rel_subpath: Option<std::path::PathBuf>,
     status: QueueStatus,
+    /// Quality metrics recorded when the item finished (persisted in queue_state.json).
+    quality_mean: Option<f64>,
+    quality_p5: Option<f64>,
 }
 
 /// Worker values accepted by the UI/CLI: 0 = Auto (resolution-aware worker count), otherwise a fixed 1-8.
@@ -233,6 +247,7 @@ struct SavedPrefs {
     skip_existing: bool,
     save_log: bool,
     hide_ffmpeg_cmds: bool,
+    audio_codec_idx: usize,
 }
 
 fn load_settings() -> Option<SavedPrefs> {
@@ -267,6 +282,7 @@ fn load_settings() -> Option<SavedPrefs> {
         skip_existing: v.get("skip_existing").and_then(|x| x.as_bool()).unwrap_or(true),
         save_log: v.get("save_log").and_then(|x| x.as_bool()).unwrap_or(false),
         hide_ffmpeg_cmds: v.get("hide_ffmpeg_cmds").and_then(|x| x.as_bool()).unwrap_or(false),
+        audio_codec_idx: v.get("audio_codec_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(AUDIO_CODEC_OPTIONS.len() - 1),
     })
 }
 
@@ -290,6 +306,7 @@ fn save_settings(p: &SavedPrefs) {
         "skip_existing": p.skip_existing,
         "save_log": p.save_log,
         "hide_ffmpeg_cmds": p.hide_ffmpeg_cmds,
+        "audio_codec_idx": p.audio_codec_idx,
     });
     let _ = std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap_or_default());
 }
@@ -391,6 +408,8 @@ fn save_queue_state(items: &[QueueItem]) {
                     "output_path": it.output_path.to_string_lossy().into_owned(),
                     "rel_subpath": it.rel_subpath.as_ref().map(|p| p.display().to_string()),
                     "status": status_to_str(&it.status),
+                    "quality_mean": it.quality_mean,
+                    "quality_p5": it.quality_p5,
                 })
             })
             .collect::<Vec<_>>(),
@@ -421,8 +440,10 @@ fn load_queue_state() -> Vec<QueueItem> {
             .and_then(|x| x.as_str())
             .map(status_from_str)
             .unwrap_or(QueueStatus::Pending);
+        let quality_mean = item.get("quality_mean").and_then(|x| x.as_f64());
+        let quality_p5 = item.get("quality_p5").and_then(|x| x.as_f64());
         if let (Some(ip), Some(op)) = (input_path, output_path) {
-            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status });
+            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5 });
         }
     }
     out
@@ -547,6 +568,8 @@ pub struct Av1App {
     progress: Arc<Mutex<LiveProgress>>,
     busy: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
+    /// Pause the batch queue once the current file finishes (checked by the worker per item).
+    stop_after_current: Arc<AtomicBool>,
     startup_repainted: bool,
     source_info: Option<StreamInfo>,
     probed_source_path: String,
@@ -578,6 +601,8 @@ pub struct Av1App {
     seek_lookback_s: f64,
     // Hide raw ffmpeg/ffprobe command lines in the console view.
     hide_ffmpeg_cmds: bool,
+    // Index into AUDIO_CODEC_OPTIONS for the non-video stream's remux codec.
+    audio_codec_idx: usize,
     // Pending batch-directory dialog result, resolved on a background thread and polled each frame.
     batch_dir_dialog: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     // Render-path snapshots: cached copies read by draw_* via try_lock(), so the UI never blocks
@@ -598,17 +623,17 @@ impl Av1App {
         // Restore persisted UI settings from settings.json next to the executable (if present).
         let saved = load_settings();
         let (encoder_idx, format_idx, target_quality, film_grain_mode, film_grain_level, ten_bit, floor_enabled, floor_pct,
-            theme_dark, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, save_log, hide_ffmpeg_cmds, saved_prefs) =
+            theme_dark, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, save_log, hide_ffmpeg_cmds, audio_codec_idx, saved_prefs) =
             match saved {
                 Some(p) => {
                     let batch_output_dir = if p.batch_output_dir.is_empty() { None } else { Some(PathBuf::from(p.batch_output_dir.clone())) };
                     (p.encoder_idx, p.format_idx, p.target_quality, p.film_grain_mode, p.film_grain_level, p.ten_bit, p.floor_enabled,
                         p.floor_pct, p.theme_dark, p.preset_idx, p.workers,
-                        batch_output_dir, p.add_av1_suffix, p.skip_existing, p.save_log, p.hide_ffmpeg_cmds, p,
+                        batch_output_dir, p.add_av1_suffix, p.skip_existing, p.save_log, p.hide_ffmpeg_cmds, p.audio_codec_idx, p,
                     )
                 }
                 None => (
-                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 1, 0, None, false, true, false, false,
+                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 1, 0, None, false, true, false, false, 0,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
@@ -627,6 +652,7 @@ impl Av1App {
                         skip_existing: true,
                         save_log: false,
                         hide_ffmpeg_cmds: false,
+                        audio_codec_idx: 0,
                     },
                 ),
             };
@@ -668,6 +694,7 @@ impl Av1App {
             progress: Arc::new(Mutex::new(LiveProgress::new(0))),
             busy: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            stop_after_current: Arc::new(AtomicBool::new(false)),
             startup_repainted: false,
             source_info: None,
             probed_source_path: String::new(),
@@ -681,6 +708,7 @@ impl Av1App {
             save_log,
             seek_lookback_s: chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
             hide_ffmpeg_cmds,
+            audio_codec_idx,
             batch_dir_dialog: None,
             saved_prefs,
             final_summary: None,
@@ -712,7 +740,7 @@ impl Av1App {
         crate::ffmpeg::clear_log(&self.shared_log);
         {
             let mut p = self.progress.lock().unwrap();
-            p.set_total(0); p.completed = 0; p.total_retries = 0; p.started_at = None; p.last_score = None; p.current_phase = String::new(); p.current_file = 0; p.total_files = 0;
+            p.set_total(0); p.completed = 0; p.total_retries = 0; p.started_at = None; p.last_score = None; p.current_phase = String::new(); p.current_file = 0; p.total_files = 0; p.files_done = 0; p.queue_started_at = None; p.queue_eta_secs = 0.0;
         }
         self.result_store.lock().unwrap().take();
         self.cached_result = None;
@@ -746,13 +774,14 @@ impl Av1App {
         let preset_idx = self.preset_idx;
         let save_log = self.save_log;
         let seek_lookback_s = self.seek_lookback_s;
+        let (audio_codec, audio_bitrate) = audio_codec_args(self.audio_codec_idx);
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
             let _ = embed::ffmpeg_path();
             let _ = embed::ffprobe_path();
             let progress_for_finish = Arc::clone(&progress);
-            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s);
+            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s, audio_codec, audio_bitrate);
             // Persist the complete job log next to the output file when the option is enabled.
             if save_log { crate::ffmpeg::save_job_log(&log, &output); }
             {
@@ -769,7 +798,7 @@ impl Av1App {
         crate::ffmpeg::clear_log(&self.shared_log);
         {
             let mut p = self.progress.lock().unwrap();
-            p.set_total(0); p.completed = 0; p.total_retries = 0; p.started_at = None; p.last_score = None; p.current_phase = String::new(); p.current_file = 0; p.total_files = 0;
+            p.set_total(0); p.completed = 0; p.total_retries = 0; p.started_at = None; p.last_score = None; p.current_phase = String::new(); p.current_file = 0; p.total_files = 0; p.files_done = 0; p.queue_started_at = None; p.queue_eta_secs = 0.0;
         }
         self.result_store.lock().unwrap().take();
         self.cached_result = None;
@@ -797,6 +826,8 @@ impl Av1App {
                 output_path: out,
                 rel_subpath: rel_subpath.clone(),
                 status: QueueStatus::Pending,
+                quality_mean: None,
+                quality_p5: None,
             });
         }
         self.persist_queue();
@@ -910,6 +941,9 @@ impl Av1App {
             p.current_phase = format!("Queue ({} items)", pending);
             p.total_files = pending;
             p.current_file = 0;
+            p.files_done = 0;
+            p.queue_started_at = Some(std::time::Instant::now());
+            p.queue_eta_secs = 0.0;
         }
         self.result_store.lock().unwrap().take();
         self.cached_result = None;
@@ -944,13 +978,16 @@ impl Av1App {
         let skip_existing = self.skip_existing;
         let save_log = self.save_log;
         let seek_lookback_s = self.seek_lookback_s;
+        let (audio_codec, audio_bitrate) = audio_codec_args(self.audio_codec_idx);
+        let stop_after_current = Arc::clone(&self.stop_after_current);
+        self.stop_after_current.store(false, Ordering::Relaxed);
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
                 run_queue_worker(
                     queue, log, progress, store, busy, cancelled, reg,
                     encoder_name, tq, frac, grain, ten_bit, backend, metric_label, workers, preset_idx,
-                    total_files, skip_existing, save_log, seek_lookback_s,
+                    total_files, skip_existing, save_log, seek_lookback_s, stop_after_current, audio_codec, audio_bitrate,
                 );
         });
         true
@@ -994,6 +1031,7 @@ impl Av1App {
                 skip_existing: self.skip_existing,
                 save_log: self.save_log,
                 hide_ffmpeg_cmds: self.hide_ffmpeg_cmds,
+                audio_codec_idx: self.audio_codec_idx,
             };
             if self.saved_prefs != prefs {
                 self.saved_prefs = prefs;
@@ -1242,6 +1280,9 @@ impl Av1App {
             h.label("Encoder").on_hover_text("Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient.");
             egui::ComboBox::from_id_salt("Encoder").show_index(h, &mut self.encoder_idx, encs.len(), |i| RichText::new(encs[i].label))
                 .on_hover_text("Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient.");
+            h.label("Audio").on_hover_text("How the non-video stream is handled in the output: keep it as-is or re-encode to Opus at a fixed bitrate.");
+            egui::ComboBox::from_id_salt("Audio").show_index(h, &mut self.audio_codec_idx, AUDIO_CODEC_OPTIONS.len(), |i| RichText::new(AUDIO_CODEC_OPTIONS[i]))
+                .on_hover_text("How the non-video stream is handled in the output: keep it as-is or re-encode to Opus at a fixed bitrate.");
             let preset_labels = ["Slow", "Balanced", "Fast"];
             h.label("Preset").on_hover_text("Encoding speed vs compression efficiency: 'Slow' gives the best compression and motion detail; 'Fast' encodes quicker with larger files.");
             egui::ComboBox::from_id_salt("Preset").show_index(h, &mut self.preset_idx, preset_labels.len(), |i| RichText::new(preset_labels[i]))
@@ -1370,6 +1411,13 @@ impl Av1App {
                     self.sync_outputs_to_format();
                     h.ctx().request_repaint();
                 }
+                let mut stop_after_current = self.stop_after_current.load(Ordering::Relaxed);
+                if h.checkbox(&mut stop_after_current, "Stop after current file")
+                    .on_hover_text("Pause the queue once the file currently being processed is complete; remaining items stay in the queue.")
+                    .clicked()
+                {
+                    self.stop_after_current.store(stop_after_current, Ordering::Relaxed);
+                }
                 if completed > 0 {
                     let clear_completed_resp = h.button("Clear Completed")
                         .on_hover_text("Remove Done/Failed items from the queue (Pending/Running are kept).");
@@ -1402,7 +1450,7 @@ impl Av1App {
                                 QueueStatus::Failed(_) => ("Failed", Color32::from_rgb(235, 90, 90)),
                                 QueueStatus::Cancelled => ("Cancelled", Color32::from_rgb(150, 150, 150)),
                             };
-                            inner.horizontal(|h| {
+                            let row_resp = inner.horizontal(|h| {
                                 if h.add_enabled(
                                     matches!(it.status, QueueStatus::Pending),
                                     egui::Button::new("×").min_size(Vec2::new(22.0, 22.0)),
@@ -1435,6 +1483,10 @@ impl Av1App {
                                     h.label(RichText::new(msg).color(Color32::from_rgb(150, 150, 150)));
                                 }
                             });
+                            // Keep the running item visible while it encodes.
+                            if matches!(it.status, QueueStatus::Running) {
+                                row_resp.response.scroll_to_me(Some(egui::Align::Center));
+                            }
                         }
                     });
             }
@@ -1449,8 +1501,8 @@ impl Av1App {
             Err(_) => {}
         }
         let p = &self.progress_snapshot;
-        let (frac, total, completed, finished, phase, last_score, current_file, total_files) =
-            (p.fraction(), p.total_chunks, p.completed, p.finished, p.current_phase.clone(), p.last_score, p.current_file, p.total_files);
+        let (frac, total, completed, finished, phase, last_score, current_file, total_files, queue_eta_secs) =
+            (p.fraction(), p.total_chunks, p.completed, p.finished, p.current_phase.clone(), p.last_score, p.current_file, p.total_files, p.queue_eta_secs);
         let busy = self.busy.load(Ordering::Relaxed);
         // Live elapsed time measured from the Start click; falls back to the worker's clock
         // when the app-level timer is not set (e.g. before a run starts).
@@ -1471,9 +1523,9 @@ impl Av1App {
             }
         } else if busy && total > 0 {
             if total_files > 1 {
-                format!("[File {}/{}] {:.0}% — {}/{} chunks | Elapsed: {}", current_file, total_files, frac * 100.0, completed, total, fmt_duration(elapsed_secs))
+                format!("[File {}/{}] {:.0}% — {}/{} chunks | Elapsed: {} | File ETA: {} | Queue ETA: {}", current_file, total_files, frac * 100.0, completed, total, fmt_duration(elapsed_secs), fmt_duration(p.eta_secs), fmt_duration(queue_eta_secs))
             } else {
-                format!("{:.0}% — {}/{} chunks (Last VMAF: {:.1} | Elapsed: {})", frac * 100.0, completed, total, last_score.unwrap_or(0.0), fmt_duration(elapsed_secs))
+                format!("{:.0}% — {}/{} chunks (Last VMAF: {:.1} | Elapsed: {} | ETA: {})", frac * 100.0, completed, total, last_score.unwrap_or(0.0), fmt_duration(elapsed_secs), fmt_duration(p.eta_secs))
             }
         } else if busy {
             if !phase.is_empty() { phase.clone() } else { "Analyzing scenes...".to_string() }
@@ -1777,6 +1829,9 @@ fn run_queue_worker(
     skip_existing: bool,
     save_log: bool,
     seek_lookback_s: f64,
+    stop_after_current: Arc<AtomicBool>,
+    audio_codec: &str,
+    audio_bitrate: u32,
 ) {
     loop {
         // Pick the next pending item (FIFO order), if any.
@@ -1801,6 +1856,10 @@ fn run_queue_worker(
             if skip_existing && output_exists_nontrivial(&it.output_path) {
                 it.status = QueueStatus::Done("Skipped (already exists)".to_string());
                 save_queue_state(&q);
+                {
+                    let mut p = progress.lock().unwrap();
+                    p.queue_file_completed();
+                }
                 continue;
             }
             it.status = QueueStatus::Running;
@@ -1812,6 +1871,7 @@ fn run_queue_worker(
         let res = engine::run_workflow(
             &input, &output, &encoder_name, target_quality, min_bitrate_fraction, grain, ten_bit, backend,
             &log, Arc::clone(&progress), workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s,
+            audio_codec, audio_bitrate,
         );
         // Persist this job's complete log next to its output file when the option is enabled.
         if save_log { crate::ffmpeg::save_job_log(&log, &output); }
@@ -1827,17 +1887,31 @@ fn run_queue_worker(
                 (Ok(src), Ok(out)) => {
                     let src_mb = src.len() as f64 / (1024.0 * 1024.0);
                     let out_mb = out.len() as f64 / (1024.0 * 1024.0);
-                    format!("{:.2}->{:.2} MB · {}={:.2}", src_mb, out_mb, metric_label, res.quality.mean)
+                    format!("{:.2}->{:.2} MB · {}={:.2} (p5 {:.2})", src_mb, out_mb, metric_label, res.quality.mean, res.quality.percentile5)
                 }
-                _ => format!("{}={:.2}", metric_label, res.quality.mean),
+                _ => format!("{}={:.2} (p5 {:.2})", metric_label, res.quality.mean, res.quality.percentile5),
             };
             QueueStatus::Done(summary)
         };
         let is_done = matches!(status, QueueStatus::Done(_));
+        let (quality_mean, quality_p5) = if is_done {
+            (Some(res.quality.mean), Some(res.quality.percentile5))
+        } else {
+            (None, None)
+        };
         {
             let mut q = queue.lock().unwrap();
-            if let Some(it) = q.get_mut(idx) { it.status = status; }
+            if let Some(it) = q.get_mut(idx) {
+                it.status = status;
+                it.quality_mean = quality_mean;
+                it.quality_p5 = quality_p5;
+            }
             save_queue_state(&q);
+        }
+        // This file has been processed: refresh the total-queue ETA for the remaining items.
+        {
+            let mut p = progress.lock().unwrap();
+            p.queue_file_completed();
         }
         // Surface the most recent successful result so the UI can show total time + summary.
         if is_done {
@@ -1846,6 +1920,8 @@ fn run_queue_worker(
         // If cancel was requested mid-run, leave every remaining Pending item untouched so the
         // next Start Queue resumes where this run left off (no further items are picked up).
         if cancelled.load(Ordering::Relaxed) { break; }
+        // "Stop after current file" pauses the queue once the current item finishes.
+        if stop_after_current.load(Ordering::Relaxed) { break; }
     }
     {
         let mut p = progress.lock().unwrap();
@@ -1940,6 +2016,7 @@ mod tests {
             skip_existing: false,
             save_log: true,
             hide_ffmpeg_cmds: true,
+            audio_codec_idx: 2,
         };
         save_settings(&p);
         let loaded = load_settings().expect("settings.json not written");
@@ -2114,6 +2191,8 @@ mod tests {
                 output_path: fixture_output(&format!("_codegen_queue_cancel_{}.mp4", i)),
                 rel_subpath: None,
                 status: QueueStatus::Pending,
+                quality_mean: None,
+                quality_p5: None,
             });
         }
         assert!(app.start_queue());
@@ -2168,6 +2247,8 @@ mod tests {
             output_path: output.clone(),
             rel_subpath: None,
             status: QueueStatus::Pending,
+            quality_mean: None,
+            quality_p5: None,
         });
         assert!(!app.start_queue(), "all items auto-skipped: the queue must not start");
         let q = app.queue.lock().unwrap();
@@ -2194,12 +2275,16 @@ mod tests {
             output_path: out1.clone(),
             rel_subpath: None,
             status: QueueStatus::Pending,
+            quality_mean: None,
+            quality_p5: None,
         });
         app.queue.lock().unwrap().push(QueueItem {
             input_path: PathBuf::from(&input),
             output_path: out2.clone(),
             rel_subpath: None,
             status: QueueStatus::Pending,
+            quality_mean: None,
+            quality_p5: None,
         });
         assert!(app.start_queue());
         // Wait for the worker to finish the full queue (two sequential full encodes).
@@ -2790,6 +2875,8 @@ fn run_cli(args: &[String]) -> i32 {
             output_path: output,
             rel_subpath: None,
             status: QueueStatus::Pending,
+            quality_mean: None,
+            quality_p5: None,
         });
         app.persist_queue();
     } else {

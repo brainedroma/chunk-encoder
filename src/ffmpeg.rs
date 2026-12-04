@@ -159,11 +159,17 @@ pub struct LiveProgress {
     pub current_attempt: u32,
     pub current_file: usize,
     pub total_files: usize,
+    /// Number of queue files finished during the current queue run (for the total-queue ETA).
+    pub files_done: usize,
+    /// When the current queue run started (timer base for the total-queue ETA).
+    pub queue_started_at: Option<Instant>,
+    /// Remaining time until every queued file is expected to finish.
+    pub queue_eta_secs: f64,
 }
 
 impl LiveProgress {
     pub fn new(total: usize) -> Self {
-        Self { total_chunks: total, completed: 0, total_retries: 0, started_at: None, current_phase: String::new(), eta_secs: 0.0, last_score: None, finished: false, current_attempt: 1, current_file: 0, total_files: 0 }
+        Self { total_chunks: total, completed: 0, total_retries: 0, started_at: None, current_phase: String::new(), eta_secs: 0.0, last_score: None, finished: false, current_attempt: 1, current_file: 0, total_files: 0, files_done: 0, queue_started_at: None, queue_eta_secs: 0.0 }
     }
 
     /// Set the total number of chunks (resets progress counters).
@@ -201,6 +207,23 @@ impl LiveProgress {
         } else {
             self.eta_secs = 0.0;
         }
+    }
+
+    /// Record that one queued file has finished and recompute the ETA for the remaining queue.
+    pub fn queue_file_completed(&mut self) {
+        self.files_done += 1;
+        let remaining = self.total_files.saturating_sub(self.files_done);
+        if remaining > 0 && self.files_done > 0 {
+            let per_file = self.elapsed_queue_secs() / self.files_done as f64;
+            self.queue_eta_secs = per_file * remaining as f64;
+        } else {
+            self.queue_eta_secs = 0.0;
+        }
+    }
+
+    /// Elapsed time since the current queue run started (the base for the total-queue ETA).
+    pub fn elapsed_queue_secs(&self) -> f64 {
+        self.queue_started_at.map_or(0.0, |t| t.elapsed().as_secs_f64())
     }
 
     /// Set the attempt number currently being processed for the active chunk.

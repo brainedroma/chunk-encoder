@@ -165,6 +165,7 @@ $defaultSettings = @{
     work_dir = ""
     add_av1_suffix = $false
     skip_existing = $true
+    audio_codec_idx = 0
 } | ConvertTo-Json
 Set-Content -Path (Join-Path $WinStage "settings.json") -Value $defaultSettings
 Set-Content -Path (Join-Path $LinuxStage "settings.json") -Value $defaultSettings

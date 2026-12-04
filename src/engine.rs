@@ -60,6 +60,8 @@ pub fn run_workflow(
     cancelled: Option<&std::sync::atomic::AtomicBool>,
     registry: Option<&crate::ffmpeg::ProcessRegistry>,
     seek_lookback_s: f64,
+    audio_codec: &str,
+    audio_bitrate: u32,
 ) -> EngineResult {
     // 1. Probe source (for display + fallback duration).
     let src = ffmpeg::probe_stream_info(input, log, cancelled, registry);
@@ -154,7 +156,7 @@ pub fn run_workflow(
         scene_crf.push(crf);
         crate::ffmpeg::log_push(log, "[PHASE] Encoding entire file".to_string());
         { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding entire file".into(); }
-        let ok = chunk_encode::encode_whole_file(input, output, &encoder, crf, log, cancelled, registry, ten_bit, &hdr, &preset_args, 0);
+        let ok = chunk_encode::encode_whole_file(input, output, &encoder, crf, log, cancelled, registry, ten_bit, &hdr, &preset_args, 0, audio_codec, audio_bitrate);
         if ok {
             ok_passes += 1;
         }
@@ -190,7 +192,7 @@ pub fn run_workflow(
          crate::ffmpeg::log_push(log, "[PHASE] Encoding & checking scenes".to_string());
          { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding & checking scenes".into(); }
             let res = chunk_encode::run_chunked(
-                  input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s,
+                input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s, audio_codec, audio_bitrate,
             );
         if res.ok {
             ok_passes += 1;

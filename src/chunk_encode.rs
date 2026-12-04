@@ -90,8 +90,8 @@ pub const CRF_CEIL: f64 = 48.0;
 pub const MIN_BITRATE_FRACTION: f64 = 0.6;
     // Closed-loop retry parameters. Budget must let CRF sweep from CRF_CEIL down to HARD_CRF_FLOOR
     // before giving up, so the per-chunk bitrate floor has a real chance to be reached.
-    const MAX_RETRIES: usize = 6;
-    const RETRY_STEP: f64 = 2.0;
+    const MAX_RETRIES: usize = 12;
+    const RETRY_STEP: f64 = 4.0;
 const HARD_CRF_FLOOR: f64 = 14.0;
 
 /// Parse a numeric field value that follows `key` in a line of ffmpeg stderr output.
@@ -550,13 +550,13 @@ fn adaptive_retry_step(mean: f64, p5: f64, target_quality: f64, met_bits: bool) 
     let p5_gap = (target_quality - p5).max(0.0) * 0.5;
     let deficit = mean_gap.max(p5_gap);
     if deficit <= 0.6 {
-        if !met_bits { 2.0 } else { 1.0 }
+        if !met_bits { 4.0 } else { 2.0 }
     } else if deficit <= 2.0 {
-        2.0
-    } else if deficit <= 4.0 {
-        3.0
-    } else {
         4.0
+    } else if deficit <= 4.0 {
+        6.0
+    } else {
+        8.0
     }
 }
 
@@ -1114,7 +1114,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
 
 /// Encode an explicit list of ChunkRanges in parallel with per-chunk verification and closed-loop
 /// retry, then join via concat demuxer and remux with the source's non-video streams into `output`.
-    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String], lookback_s: f64) -> ChunkRunResult {
+    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String], lookback_s: f64, audio_codec: &str, audio_bitrate: u32) -> ChunkRunResult {
     let wd_owner = new_workdir(output);
     let wd = wd_owner.path.clone();
     let n = ranges.len();
@@ -1552,7 +1552,7 @@ Ok(sc) => {
         return ChunkRunResult { ok: false, scores: scores.lock().unwrap().clone() };
     }
 
-    let ok = join_and_remux(&combined, input, output, log, cancelled, registry, hdr);
+    let ok = join_and_remux(&combined, input, output, log, cancelled, registry, hdr, audio_codec, audio_bitrate);
     // Remove the working directory only on success; failed/cancelled runs keep their
     // chunk artifacts so a later run can resume instead of re-encoding.
     if ok { wd_owner.finish(); }
@@ -1664,7 +1664,7 @@ fn concat_args(ff: &Path, list_path: &Path, combined: &Path) -> Vec<String> {
 /// starts at t=0 cleanly; `-start_at_zero` + `-max_interleave_delta 0` bound the interleave gap so
 /// the first frame is immediately playable, and `-movflags +faststart` writes the moov atom up
 /// front for MP4/MOV output.
-fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &str, hdr: &crate::ffmpeg::HdrMetadata, output: &str) -> Vec<String> {
+fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &str, hdr: &crate::ffmpeg::HdrMetadata, output: &str, audio_codec: &str, audio_bitrate: u32) -> Vec<String> {
     let mut args: Vec<String> = vec![
         ff.to_string_lossy().into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
         "-y".into(),
@@ -1689,6 +1689,13 @@ fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &st
     }
     args.push("-c".into());
     args.push("copy".into());
+    // Optional audio re-encode (e.g. Opus) overrides the global -c copy for audio only.
+    if audio_codec != "copy" {
+        args.push("-c:a".into());
+        args.push(audio_codec.to_string());
+        args.push("-b:a".into());
+        args.push(audio_bitrate.to_string());
+    }
     args.push("-avoid_negative_ts".into());
     args.push("make_zero".into());
     // Normalize to start at t=0 and bound the interleaving gap so the first frame is playable
@@ -1709,7 +1716,7 @@ fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &st
 }
 
 /// Run `join_and_remux` over the candidate stream maps and return true when the output exists.
-fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, hdr: &crate::ffmpeg::HdrMetadata) -> bool {
+fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, hdr: &crate::ffmpeg::HdrMetadata, audio_codec: &str, audio_bitrate: u32) -> bool {
     let ff = embed::ffmpeg_path();
     let ext = output.rsplit_once('.').map(|(_, p)| p.to_lowercase()).unwrap_or_default();
 
@@ -1723,7 +1730,7 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
     ];
 
     for maps in &candidates {
-        let args = remux_args(&ff, combined, input, maps, &ext, hdr, output);
+        let args = remux_args(&ff, combined, input, maps, &ext, hdr, output, audio_codec, audio_bitrate);
         if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { return false; } }
         let (ok, _stdout, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
         if ok && fs::exists(output).unwrap_or(false) {
@@ -1739,7 +1746,7 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
 }
 
 /// Encode the entire input at a CRF (no trim), then remux non-video streams into `output`.
-pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], grain_level: u32) -> bool {
+pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], grain_level: u32, audio_codec: &str, audio_bitrate: u32) -> bool {
     let wd_owner = new_workdir(output);
     let wd = wd_owner.path.clone();
     let ff = embed::ffmpeg_path();
@@ -1774,7 +1781,7 @@ pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log
     } else {
         crate::ffmpeg::log_push(log, format!("[WHOLE] Resuming from cached combined video ({} bytes)", cache_len));
     }
-    let ok = join_and_remux(&combined, input, output, log, cancelled, registry, hdr);
+    let ok = join_and_remux(&combined, input, output, log, cancelled, registry, hdr, audio_codec, audio_bitrate);
     if ok { wd_owner.finish(); }
     ok
 }
@@ -1841,16 +1848,16 @@ use std::sync::{Arc, Mutex};
 
     #[test]
     fn adaptive_retry_step_scales_with_vmaf_deficit() {
-        // Within 0.6 VMAF of target and the bitrate floor is met: surgical single-CRF nudge.
-        assert_eq!(super::adaptive_retry_step(95.5, 95.5, 96.0, true), 1.0);
-        // Quality already at target but only the bitrate floor failed: a 2.0 step.
-        assert_eq!(super::adaptive_retry_step(96.0, 96.0, 96.0, false), 2.0);
-        // Deficit in (0.6, 2.0] -> 2.0.
-        assert_eq!(super::adaptive_retry_step(94.0, 94.0, 96.0, true), 2.0);
-        // Deficit in (2.0, 4.0] -> 3.0.
-        assert_eq!(super::adaptive_retry_step(92.0, 92.0, 96.0, true), 3.0);
-        // Deficit > 4.0 -> fast jump of 4.0 for complex/high-motion scenes.
-        assert_eq!(super::adaptive_retry_step(91.0, 91.0, 96.0, true), 4.0);
+        // Within 0.6 VMAF of target and the bitrate floor is met: surgical CRF nudge.
+        assert_eq!(super::adaptive_retry_step(95.5, 95.5, 96.0, true), 2.0);
+        // Quality already at target but only the bitrate floor failed: a 4.0 step.
+        assert_eq!(super::adaptive_retry_step(96.0, 96.0, 96.0, false), 4.0);
+        // Deficit in (0.6, 2.0] -> 4.0.
+        assert_eq!(super::adaptive_retry_step(94.0, 94.0, 96.0, true), 4.0);
+        // Deficit in (2.0, 4.0] -> 6.0.
+        assert_eq!(super::adaptive_retry_step(92.0, 92.0, 96.0, true), 6.0);
+        // Deficit > 4.0 -> fast jump of 8.0 for complex/high-motion scenes.
+        assert_eq!(super::adaptive_retry_step(91.0, 91.0, 96.0, true), 8.0);
     }
 
     #[test]
@@ -1917,7 +1924,7 @@ use std::sync::{Arc, Mutex};
 
         // Mirror the app's default target-quality -> CRF mapping.
         let crf = crate::chunk_encode::quality_to_crf(90.0);
-        let ok = crate::chunk_encode::encode_whole_file(&input, &output, "libsvtav1", crf, &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 0);
+        let ok = crate::chunk_encode::encode_whole_file(&input, &output, "libsvtav1", crf, &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 0, "copy", 0);
         let dump = if !ok {
             log.lock().unwrap()
                 .entries
@@ -2101,7 +2108,7 @@ use std::sync::{Arc, Mutex};
             .unwrap_or(0.0);
 
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress.clone(), 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress.clone(), 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2172,7 +2179,7 @@ use std::sync::{Arc, Mutex};
         // Second run over the same ranges must resume from the cached chunks and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2269,7 +2276,7 @@ use std::sync::{Arc, Mutex};
         // VMAF verification) and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2316,7 +2323,7 @@ use std::sync::{Arc, Mutex};
 
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2392,7 +2399,7 @@ use std::sync::{Arc, Mutex};
         // re-persisted with a real score.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2545,7 +2552,7 @@ use std::sync::{Arc, Mutex};
         let ff = std::path::PathBuf::from("ffmpeg");
         let combined = std::path::PathBuf::from("combined_video.mkv");
         // MP4 output forces the mp4 muxer (no explicit -f) plus mov_text subtitle conversion.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4");
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0);
         let joined = args.join(" ");
         assert!(joined.contains("-avoid_negative_ts"), "remux must set -avoid_negative_ts: {}", joined);
         assert!(joined.contains("make_zero"), "remux must set make_zero: {}", joined);
@@ -2557,11 +2564,17 @@ use std::sync::{Arc, Mutex};
         assert!(joined.contains("+faststart"), "mp4 remux must set -movflags +faststart: {}", joined);
 
         // MKV output forces the matroska muxer and skips subtitle conversion.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv");
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0);
         let joined = args.join(" ");
         assert!(joined.contains("matroska"), "mkv remux must force matroska muxer: {}", joined);
         assert!(!joined.contains("mov_text"), "mkv remux must not convert to mov_text: {}", joined);
         assert!(!joined.contains("+faststart"), "mkv remux must not set +faststart: {}", joined);
+
+        // Opus audio override appends -c:a opus and -b:a with the chosen bitrate.
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "opus", 128000);
+        let joined = args.join(" ");
+        assert!(joined.contains("-c:a opus"), "opus remux must set -c:a opus: {}", joined);
+        assert!(joined.contains("-b:a 128000"), "opus remux must set -b:a 128000: {}", joined);
     }
 
     #[test]

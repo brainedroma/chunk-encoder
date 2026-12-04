@@ -1,6 +1,19 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.71`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.72`).
+
+## v0.72 (2026-12-04)
+
+### New features
+- **Audio codec selector.** A new "Audio" option controls how the non-video stream is handled at remux time: keep the source codec untouched ("Copy"), or re-encode it to Opus at a fixed bitrate (128k or 96k). The setting is persisted in settings.json.
+- **Stop after current file.** A new checkbox in the queue toolbar pauses the queue once the currently encoding file completes; remaining items stay in the queue and can resume later.
+- **Auto-scroll to running item.** While encoding, the queue list keeps the currently encoding item visible by scrolling to it.
+- **ETA on the progress bar.** The progress bar now shows an estimated time remaining — for the current file in single-file mode, and for both the current file and the whole queue in queue mode — derived from the actual processing speed.
+
+### Improved behavior
+- **Hardened retry / CRF loop.** The per-chunk retry budget was raised from 6 to 12 attempts, and the downward CRF recovery step is now adaptive to the measured VMAF deficit (a small surgical nudge when the deficit is tiny, larger steps for complex/high-motion scenes), so quality failures converge faster instead of burning the budget with uniform tiny steps.
+- **p5 score shown next to VMAF for completed queue items.** Queue item summaries now display both the mean and p5 (worst-frame) quality scores alongside the file-size summary.
+- **Quality persistence in queue state.** Mean and p5 quality scores are now saved to `queue_state.json`, so completed items retain their scores across restarts.
 
 ## v0.71 (2026-12-04)
 
