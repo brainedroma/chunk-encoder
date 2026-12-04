@@ -1,12 +1,133 @@
 # Changelog
 
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.70`).
+
 ## v0.70 (2026-12-04)
 
 ### New features
 - **Resolution-aware Auto worker count (default).** Selecting "Auto" (now the default) picks the parallel-worker count from the video resolution and available CPU cores: HD sources cap at 6 workers, 4K/UHD sources at 4, scaling down with fewer cores. UI options are now Auto/1/2/3/4/6/8 and the CLI accepts `--workers auto`.
 - **SVT-AV1 tuning flags.** `tune=0`, `enable-qm=1` and `qm-min=0` are now passed to libsvtav1 to disable the speed-oriented tune and enable the quality-masker path; existing user-supplied parameters are preserved.
+- **Headless CLI mode.** A full no-GUI path (`--cli`) accepting `--input` (file or directory), `--output`, `--format`, `--encoder`, `--preset`, `--target`, `--metric`, `--floor`, `--seek-lookback`, `--workers`, `--film-grain`, `--8bit`/`--10bit`, `--no-av1-suffix`, `--no-skip-existing`, and `--resume`.
+- **Streaming frame data during scene analysis.** Scene detection now streams per-frame metrics (pts, size, si, ti, score) in a single pass and computes scene complexity from those metrics, instead of buffering the whole file.
+- **Save log streaming to disk.** Job logs can be written incrementally to `<output>.log` (append-only, deduped per job).
 
 ### Improved behavior
 - **Cancel preserves the Pending queue.** Cancelling a run moves the in-flight item back to `Pending` (instead of `Cancelled`) and keeps completed chunks, so the next start resumes from cache instead of re-encoding.
 - **Auto-skip of existing outputs.** Starting a queue skips items whose output file already exists (non-trivial size) and whose per-job work directory is absent or clean; such items are marked `Done` and reported as "Skipped (already exists)".
+- **Live progress during reference pre-extraction.** The "Extracting references" phase reports per-chunk progress (completed/total + percentage).
+- **Relaxed VMAF/SSIM thread caps and worker count.** Thread counts now scale up with available CPU cores (per-worker and VMAF threads), up to 4–6, instead of fixed low caps.
 - **Portable test suite.** Tests no longer require the dev fixture `G:\av1test\tA.mp4`: they honor `CHUNK_ENCODER_TEST_VIDEO` or generate a short 1920x1080@24fps clip on demand. Added unit tests for the Auto worker-count table, the SVT-AV1 parameter merge, and the queue auto-skip path.
+
+## v0.68 (2026-12-03)
+
+### Changed
+- Use fast two-stage keyframe seeking for reference chunk extraction.
+
+## v0.67 (2026-12-03)
+
+### Changed
+- Single-pass reference extraction.
+- UI cleanup.
+- `[REF]` logs.
+
+## v0.66 (2026-12-03)
+
+### New features
+- Highlight `[CHUNK]` logs.
+- Add "Hide FFmpeg cmds" filter.
+- Optional Save log to output folder.
+
+## v0.65 (2026-12-03)
+
+### Changed
+- Scale upward CRF step proportionally on VMAF overshoot.
+
+## v0.64 (2026-12-03)
+
+### Fixed
+- Fix `create_dir_all` creating folders with the output filename.
+- Unify `.av1` suffix handling.
+
+## v0.63 (2026-12-03)
+
+### Changed
+- Raise CRF_CEIL to 48 and allow warm-start CRF to climb above base_crf on VMAF overshoot.
+
+## v0.62 (2026-12-03)
+
+### New features
+- Add "Original" as the default output format.
+- Add MP4 compatibility warning.
+
+### Changed
+- Rename "Add .av1 suffix".
+- Unify Auto naming.
+
+## v0.61 (2026-12-03)
+
+### Fixed
+- Fix queue output extension.
+- Escape brackets in lavfi scene detection.
+
+### New features
+- Add recursive Add Folder.
+
+## v0.60 (2026-12-03)
+
+### Changed
+- Revert work_dir UI changes and keep the MKV interleaving playback fix.
+
+## v0.59 (2026-12-03)
+
+### Fixed
+- Fix Matroska interleaving freeze at 00:00.
+
+### New features
+- Add optional local work directory.
+
+## v0.58 (2026-12-02)
+
+### Changed
+- Stop retry loop at CRF floor (14.0) to prevent duplicate encodes and accept minor p5 dips when mean exceeds target.
+
+## v0.57 (2026-12-01)
+
+### Changed
+- Use adaptive VMAF-delta CRF step during closed-loop retries.
+
+## v0.56 (2026-12-01)
+
+### Fixed
+- Fix Linux physical core detection on single-socket systems and VMs.
+
+## v0.55 (2026-12-01)
+
+### Fixed
+- Fix AV1 multi-chunk playback and A/V seeking via MKV concat and timestamp alignment.
+
+### Changed
+- Set default VMAF to 94 and Film Grain to Auto.
+- Set unified version 0.55.
+
+## v0.54 (2026-12-01)
+
+### Changed
+- Set unified version 0.54.
+- Derive window title from CARGO_PKG_VERSION.
+- Package separate Windows/Linux zips with +0.01 auto-bump.
+
+## Pre-v0.54 (development history, 2026-11-30 – 2026-12-01)
+
+Unreleased work leading up to the first tagged release (`v0.54`):
+
+- Build Linux release binary via WSL Debian in `package.ps1`.
+- Fix Linux eframe surface adapter panic with safe renderer fallback.
+- Fix Linux/WSL chunk promotion/concat reliability and clean window exit.
+- Force X11/XWayland on WSLg to prevent Broken pipe crash on window resize.
+- Fix EPERM in `promote_chunk_file` on WSL NTFS mounts.
+- Add per-scene film-grain noise estimation and SVT-AV1 injection (Part 1).
+- Add FilmGrainMode UI selector and update release binaries (Part 2).
+- Fix Auto ISO grain stdout parsing and run probe fast on ref clips.
+- Remove grain bypass and persist real VMAF scores in state.json.
+- Fix GUI "Not Responding" by lowering ffmpeg priority, non-blocking UI reads, and making pre-analysis cancellable.
+- Allow warm-start CRF upward recovery and make progress bar / Cancel high-contrast in both themes.
