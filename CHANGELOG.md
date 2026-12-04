@@ -1,6 +1,12 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.70`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.71`).
+
+## v0.71 (2026-12-04)
+
+### Changed
+- **Min bitrate control redesigned.** The separate "Floor (%)" label, always-visible slider and "Floor On"/"Floor Off" toggle button are replaced by a single "Min bitrate" checkbox (off by default); the percentage slider (displayed as %, e.g. 60%) is shown next to the checkbox and disabled while it is unchecked.
+- **Hover tooltips on all UI controls.** Every top-bar and queue control now shows an informative tooltip on hover: source video / output file / auto-name (auto-naming rules), format (mkv recommended for AC3/DTS/ASS/PGS), encoder, preset (speed vs compression efficiency), workers (Auto = CPU-thread/resolution based), film grain (Off for clean animation, Auto for live-action, Fixed for constant level), grain level, 10-bit (color banding), metric & target (per-scene-chunk mean + p5 worst-frame floor), min bitrate, save log and hide FFmpeg commands, plus the entire queue toolbar (output dir, add files/folder, open destination, .av1 suffix, clear completed, clear all).
 
 ## v0.70 (2026-12-04)
 

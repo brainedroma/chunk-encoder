@@ -1184,17 +1184,22 @@ impl Av1App {
         let input_w = (avail - label_col_w - cb_col_w - 90.0).max(120.0);
         s.horizontal(|h| {
             h.with_layout(egui::Layout::left_to_right(Align::TOP), |inner| {
-                inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Source video").halign(egui::Align::Min));
+                inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Source video").halign(egui::Align::Min))
+                    .on_hover_text("Single-file mode: the source video to encode. Output is written to the path below (or auto-named next to the source when Auto-name is on).");
                 inner.add_sized(egui::Vec2::new(cb_col_w, cb_box_h), egui::Label::new(""));
                 inner.add(egui::TextEdit::singleline(&mut self.source_path)
                     .desired_width(input_w));
-                if inner.button("Browse...").clicked() { self.choose_source(inner.ctx()); }
+                let browse_resp = inner.button("Browse...").on_hover_text("Pick the source video in a file dialog.");
+                if browse_resp.clicked() { self.choose_source(inner.ctx()); }
             });
         });
         s.horizontal(|h| {
             h.with_layout(egui::Layout::left_to_right(Align::TOP), |inner| {
-                inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Output file").halign(egui::Align::Min));
-                if inner.add_sized(egui::Vec2::new(cb_col_w, cb_box_h), egui::Checkbox::new(&mut self.output_is_auto, "Auto-name")).clicked() {
+                inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Output file").halign(egui::Align::Min))
+                    .on_hover_text("Where to write the encoded output. Keep it auto-named to derive the path from the source filename and format.");
+                let auto_name_resp = inner.add_sized(egui::Vec2::new(cb_col_w, cb_box_h), egui::Checkbox::new(&mut self.output_is_auto, "Auto-name"))
+                    .on_hover_text("When on, the output path is derived automatically from the source filename and the selected format (e.g. video.av1.mkv). When off, edit the path manually.");
+                if auto_name_resp.clicked() {
                     if self.output_is_auto {
                         // Default to "Original" so each output keeps the source's own container,
                         // then regenerate every auto-named output.
@@ -1205,7 +1210,8 @@ impl Av1App {
                 }
                 inner.add(egui::TextEdit::singleline(&mut self.output_path)
                     .desired_width(input_w));
-                if inner.button("Browse...").clicked() { self.choose_output(inner.ctx()); }
+                let browse_resp = inner.button("Browse...").on_hover_text("Pick the output path in a file dialog.");
+                if browse_resp.clicked() { self.choose_output(inner.ctx()); }
             });
         });
         // MP4/M4V compatibility warning: source codecs that the MP4 container cannot store natively
@@ -1226,35 +1232,39 @@ impl Av1App {
         }
         // Row 1: codec & performance.
         s.horizontal_wrapped(|h| {
-            h.label("Format");
+            h.label("Format").on_hover_text("Output container. 'Original' preserves the source extension; 'mkv' is recommended when the source has AC3/DTS/ASS/PGS streams that MP4 cannot store natively.");
             let old_fmt = self.format_idx;
-            egui::ComboBox::from_id_salt("Format").show_index(h, &mut self.format_idx, CONTAINERS.len(), |i| RichText::new(CONTAINERS[i]));
+            egui::ComboBox::from_id_salt("Format").show_index(h, &mut self.format_idx, CONTAINERS.len(), |i| RichText::new(CONTAINERS[i]))
+                .on_hover_text("Output container. 'Original' preserves the source extension; 'mkv' is recommended when the source has AC3/DTS/ASS/PGS streams that MP4 cannot store natively.");
             if self.format_idx != old_fmt && self.output_is_auto {
                 self.sync_outputs_to_format();
             }
-            h.label("Encoder");
-            egui::ComboBox::from_id_salt("Encoder").show_index(h, &mut self.encoder_idx, encs.len(), |i| RichText::new(encs[i].label));
+            h.label("Encoder").on_hover_text("Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient.");
+            egui::ComboBox::from_id_salt("Encoder").show_index(h, &mut self.encoder_idx, encs.len(), |i| RichText::new(encs[i].label))
+                .on_hover_text("Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient.");
             let preset_labels = ["Slow", "Balanced", "Fast"];
-            h.label("Preset");
-            egui::ComboBox::from_id_salt("Preset").show_index(h, &mut self.preset_idx, preset_labels.len(), |i| RichText::new(preset_labels[i]));
-            h.label("Workers");
+            h.label("Preset").on_hover_text("Encoding speed vs compression efficiency: 'Slow' gives the best compression and motion detail; 'Fast' encodes quicker with larger files.");
+            egui::ComboBox::from_id_salt("Preset").show_index(h, &mut self.preset_idx, preset_labels.len(), |i| RichText::new(preset_labels[i]))
+                .on_hover_text("Encoding speed vs compression efficiency: 'Slow' gives the best compression and motion detail; 'Fast' encodes quicker with larger files.");
+            h.label("Workers").on_hover_text("Parallel chunk workers. 'Auto' picks the optimal count based on CPU threads and video resolution (1080p vs 4K).");
             let worker_labels = ["Auto", "1", "2", "3", "4", "6", "8"];
             let mut worker_idx = WORKER_OPTIONS.iter().position(|&w| w == self.workers).unwrap_or(0);
             let old_worker_idx = worker_idx;
-            egui::ComboBox::from_id_salt("Workers").show_index(h, &mut worker_idx, WORKER_OPTIONS.len(), |i| RichText::new(worker_labels[i]));
+            egui::ComboBox::from_id_salt("Workers").show_index(h, &mut worker_idx, WORKER_OPTIONS.len(), |i| RichText::new(worker_labels[i]))
+                .on_hover_text("Parallel chunk workers. 'Auto' picks the optimal count based on CPU threads and video resolution (1080p vs 4K).");
             if worker_idx != old_worker_idx {
                 self.workers = WORKER_OPTIONS[worker_idx];
             }
-            h.label("Film grain");
+            h.label("Film grain").on_hover_text("AV1 film grain synthesis. 'Off' is recommended for clean animation; 'Auto' estimates per-scene noise for live-action film; 'Fixed' uses a constant level.");
             let mut film_grain_idx = match &self.film_grain_mode {
                 FilmGrainMode::Off => 0,
                 FilmGrainMode::Auto => 1,
                 FilmGrainMode::Fixed(_) => 2,
             };
             let grain_labels = ["Off", "Auto (ISO)", "Fixed"];
-            let grain_combo = egui::ComboBox::from_id_salt("FilmGrain")
-                .show_index(h, &mut film_grain_idx, grain_labels.len(), |i| RichText::new(grain_labels[i]));
-            grain_combo.on_hover_text("Auto (ISO) analyzes each scene's sensor/film grain and adjusts SVT-AV1 film-grain per scene dynamically. Fixed uses a constant grain level.");
+            egui::ComboBox::from_id_salt("FilmGrain")
+                .show_index(h, &mut film_grain_idx, grain_labels.len(), |i| RichText::new(grain_labels[i]))
+                .on_hover_text("AV1 film grain synthesis. 'Off' is recommended for clean animation; 'Auto' estimates per-scene noise for live-action film; 'Fixed' uses a constant level.");
             match film_grain_idx {
                 0 => self.film_grain_mode = FilmGrainMode::Off,
                 1 => self.film_grain_mode = FilmGrainMode::Auto,
@@ -1262,27 +1272,33 @@ impl Av1App {
                 _ => {}
             }
             if matches!(self.film_grain_mode, FilmGrainMode::Fixed(_)) {
-                h.label("Grain level");
-                h.add(egui::DragValue::new(&mut self.film_grain_level).range(1..=35));
+                h.label("Grain level").on_hover_text("Constant film-grain level (1-35) used in Fixed mode.");
+                h.add(egui::DragValue::new(&mut self.film_grain_level).range(1..=35))
+                    .on_hover_text("Constant film-grain level (1-35) used in Fixed mode.");
                 self.film_grain_mode = FilmGrainMode::Fixed(self.film_grain_level as u32);
             }
-            h.checkbox(&mut self.ten_bit, "10-bit");
+            h.checkbox(&mut self.ten_bit, "10-bit")
+                .on_hover_text("Encode in 10-bit color depth. Strongly recommended to prevent color banding in gradients and animation.");
         });
         // Row 2: quality target. Each slider renders its own (editable) value, so no separate
-        // numeric box is needed — this keeps Metric / Target / Floor / toggle on one row.
+        // numeric box is needed — this keeps Metric / Target / Min bitrate / Save log on one row.
         s.horizontal_wrapped(|h| {
-            h.label("Metric");
-            egui::ComboBox::from_id_salt("Metric").show_index(h, &mut self.metric_idx, METRIC_LABELS.len(), |i| RichText::new(METRIC_LABELS[i]));
-            h.label(format!("Target {}", tier_label(self.target_quality)));
-            h.add(egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1));
-            h.label("Floor (%)");
-            h.add(egui::Slider::new(&mut self.floor_pct, 10.0..=100.0).fixed_decimals(1));
-            if h.button(if self.floor_enabled {"Floor ON"} else {"Floor OFF"}).clicked() {
-                self.floor_enabled = !self.floor_enabled;
-                h.ctx().request_repaint();
-            }
-            h.checkbox(&mut self.save_log, "Save log");
-            h.checkbox(&mut self.hide_ffmpeg_cmds, "Hide FFmpeg cmds");
+            h.label("Metric").on_hover_text("Perceptual quality metric enforced per scene chunk (mean and p5 worst-frame floor).");
+            egui::ComboBox::from_id_salt("Metric").show_index(h, &mut self.metric_idx, METRIC_LABELS.len(), |i| RichText::new(METRIC_LABELS[i]))
+                .on_hover_text("Perceptual quality metric enforced per scene chunk (mean and p5 worst-frame floor). VMAF is the recommended default.");
+            h.label(format!("Target {}", tier_label(self.target_quality)))
+                .on_hover_text("Quality score target to enforce per scene chunk; the encoder raises CRF until both mean and p5 worst-frame scores reach it.");
+            h.add(egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1))
+                .on_hover_text("Quality score target to enforce per scene chunk (70-99). Higher values use more bits and take longer to encode.");
+            h.checkbox(&mut self.floor_enabled, "Min bitrate")
+                .on_hover_text("Enforce a minimum bitrate as a percentage of the source video's bitrate. Helpful for dark or low-motion scenes.");
+            h.add_enabled(self.floor_enabled, egui::Slider::new(&mut self.floor_pct, 10.0..=100.0)
+                .format(egui::ValueFormat::default().suffix("%").max_decimals(0)))
+                .on_hover_text("Minimum bitrate as a percentage of the source video's bitrate (10-100%).");
+            h.checkbox(&mut self.save_log, "Save log")
+                .on_hover_text("Stream the full job log to <output>.log next to the output file.");
+            h.checkbox(&mut self.hide_ffmpeg_cmds, "Hide FFmpeg cmds")
+                .on_hover_text("Filter raw ffmpeg/ffprobe command lines off the console view.");
         });
     }
 
@@ -1316,41 +1332,56 @@ impl Av1App {
                 h.separator();
                 // Batch output directory (optional): set the destination for queued outputs;
                 // relative subfolder structure of source files is preserved.
-                if h.button("Output Dir...").clicked() {
+                let out_dir_resp = h.button("Output Dir...")
+                    .on_hover_text("Set the destination directory for queued outputs. The relative folder structure of source files is preserved (recursive mirroring).");
+                if out_dir_resp.clicked() {
                     self.choose_batch_dir(h.ctx());
                 }
-                if h.button("Add Files…").clicked() {
+                let add_files_resp = h.button("Add Files…").on_hover_text("Add specific video files to the queue.");
+                if add_files_resp.clicked() {
                     self.choose_files(h.ctx());
                 }
-                if h.button("Add Folder…").clicked() {
+                let add_folder_resp = h.button("Add Folder…").on_hover_text("Add an entire folder of videos to the queue (recursive).");
+                if add_folder_resp.clicked() {
                     self.choose_folder(h.ctx());
                 }
                 if self.batch_output_dir.is_some() {
-                    if h.button("✕").clicked() {
+                    let clear_dir_resp = h.button("✕").on_hover_text("Clear the selected output directory.");
+                    if clear_dir_resp.clicked() {
                         self.batch_output_dir = None;
                         self.sync_outputs_to_format();
                         h.ctx().request_repaint();
                     }
                     if let Some(dir) = &self.batch_output_dir {
-                        if h.add_enabled(std::fs::metadata(dir).is_ok(), egui::Button::new("Open Dest")).clicked() {
+                        if h.add_enabled(std::fs::metadata(dir).is_ok(), egui::Button::new("Open Dest"))
+                            .on_hover_text("Open the selected output directory in the file explorer.")
+                            .clicked()
+                        {
                             open_folder(dir.display().to_string().as_str());
                         }
                         h.add_space(4.0);
                         h.label(RichText::new(dir.display().to_string()).color(Color32::from_rgb(150, 150, 150)));
                     }
                 }
-                if h.checkbox(&mut self.add_av1_suffix, "Add .av1 suffix").clicked() {
+                if h.checkbox(&mut self.add_av1_suffix, "Add .av1 suffix")
+                    .on_hover_text("Force '.av1' into output filenames (e.g. video.av1.mkv) so encoded files are easy to spot; off names outputs <stem>.<fmt> unless that would equal the source filename.")
+                    .clicked()
+                {
                     self.sync_outputs_to_format();
                     h.ctx().request_repaint();
                 }
                 if completed > 0 {
-                    if h.button("Clear Completed").clicked() {
+                    let clear_completed_resp = h.button("Clear Completed")
+                        .on_hover_text("Remove Done/Failed items from the queue (Pending/Running are kept).");
+                    if clear_completed_resp.clicked() {
                         self.clear_queue(true);
                         h.ctx().request_repaint();
                     }
                 }
                 if count > 0 {
-                    if h.button("Clear All").clicked() {
+                    let clear_all_resp = h.button("Clear All")
+                        .on_hover_text("Remove all items from the queue and reset the output directory.");
+                    if clear_all_resp.clicked() {
                         self.clear_queue(false);
                         h.ctx().request_repaint();
                     }
@@ -1376,6 +1407,7 @@ impl Av1App {
                                     matches!(it.status, QueueStatus::Pending),
                                     egui::Button::new("×").min_size(Vec2::new(22.0, 22.0)),
                                 )
+                                .on_hover_text("Remove this item from the queue.")
                                 .clicked()
                                 {
                                     let path = it.input_path.clone();
@@ -1521,7 +1553,12 @@ impl Av1App {
                         } else {
                             Color32::from_rgb(217, 119, 6)
                         })
-                        .min_size(Vec2::new(130.0, 32.0)));
+                        .min_size(Vec2::new(130.0, 32.0)))
+                    .on_hover_text(if queue_pending > 0 {
+                        "Process queued items. Pending items resume their state after a Cancel."
+                    } else {
+                        "Encode the source video to the output path with the selected settings."
+                    });
                     if response.hovered() {
                         h.painter().rect_filled(response.rect, 6.0, Color32::from_white_alpha(30));
                     }
@@ -1532,6 +1569,7 @@ impl Av1App {
                     if h.add(egui::Button::new(RichText::new("Cancel").color(Color32::WHITE).strong())
                         .fill(Color32::from_rgb(185, 28, 28))
                         .min_size(Vec2::new(130.0, 32.0)))
+                    .on_hover_text("Stop the current encode or queue run; pending queue items are kept for resuming.")
                     .clicked() {
                         self.cancelled.store(true, Ordering::Relaxed);
                         if let Some(reg) = &self.cancel_registry { crate::ffmpeg::kill_active(reg); }
@@ -1542,13 +1580,19 @@ impl Av1App {
                         h.ctx().request_repaint();
                     }
                 }
-                if h.add(egui::Button::new("Reset").min_size(Vec2::new(64.0, 32.0))).clicked() {
+                if h.add(egui::Button::new("Reset").min_size(Vec2::new(64.0, 32.0)))
+                    .on_hover_text("Reset the encode to its initial state.")
+                    .clicked()
+                {
                     self.reset_encoding();
                     h.ctx().request_repaint();
                 }
             });
             g.with_layout(Layout::right_to_left(Align::Center), |h| {
-                if h.add_enabled(out_exists, egui::Button::new("Open Output Folder").min_size(Vec2::new(0.0, 32.0))).clicked() {
+                if h.add_enabled(out_exists, egui::Button::new("Open Output Folder").min_size(Vec2::new(0.0, 32.0)))
+                    .on_hover_text("Open the output folder of the resolved output in the file explorer.")
+                    .clicked()
+                {
                     open_folder(&out_dir);
                     h.ctx().request_repaint();
                 }
