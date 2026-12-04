@@ -20,6 +20,8 @@ mod ffmpeg;
 mod config;
 mod report;
 mod embed;
+#[cfg(test)]
+mod test_utils;
 
 // First option is the default: keep each source file's own container (derived per file,
 // falling back to .mkv). The remaining entries are explicit output containers.
@@ -202,6 +204,15 @@ struct QueueItem {
     status: QueueStatus,
 }
 
+/// Worker values accepted by the UI/CLI: 0 = Auto (resolution-aware worker count), otherwise a fixed 1-8.
+const WORKER_OPTIONS: [usize; 7] = [0, 1, 2, 3, 4, 6, 8];
+
+/// Map any worker value onto the accepted set; unknown values (e.g. from an old
+/// settings.json) fall back to Auto.
+fn normalize_workers(v: usize) -> usize {
+    WORKER_OPTIONS.iter().copied().find(|&w| w == v).unwrap_or(0)
+}
+
 /// Persisted UI settings (saved next to the executable as `settings.json`).
 #[derive(Clone, PartialEq, Debug)]
 struct SavedPrefs {
@@ -232,7 +243,7 @@ fn load_settings() -> Option<SavedPrefs> {
         format_idx: v.get("format_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(CONTAINERS.len() - 1),
         encoder_idx: v.get("encoder_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(crate::config::encoders().len() - 1),
         preset_idx: v.get("preset_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(2),
-        workers: v.get("workers").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(2).clamp(1, 8),
+        workers: v.get("workers").and_then(|x| x.as_u64()).map(|n| normalize_workers(n as usize)).unwrap_or(0),
         metric_idx: v.get("metric_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(METRIC_LABELS.len() - 1),
         target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(94.0).clamp(70.0, 99.0),
         film_grain_mode: match v.get("film_grain_mode") {
@@ -332,6 +343,20 @@ fn queued_output_path(
 /// can be safely skipped.
 fn output_exists_nontrivial(p: &std::path::Path) -> bool {
     matches!(std::fs::metadata(p), Ok(m) if m.len() > 10 * 1024)
+}
+
+/// True when the output is a complete, non-trivial file AND no active work directory remains
+/// next to it — i.e. a previous run fully finished this item so it can be auto-skipped. A
+/// leftover `.av1_work_<stem>/` directory means the previous run was cancelled or failed mid-
+/// encoding (the workdir is removed on success), so chunks are resumable instead of skippable.
+fn output_complete_for_skip(p: &std::path::Path) -> bool {
+    if !output_exists_nontrivial(p) {
+        return false;
+    }
+    // A leftover `.av1_work_<stem>/` directory means the previous run was cancelled or failed
+    // mid-encoding (the workdir is removed on success): resume from cached chunks instead of
+    // skipping.
+    !embed::job_tmp_dir(p).is_dir()
 }
 
 fn status_to_str(s: &QueueStatus) -> String {
@@ -549,6 +574,8 @@ pub struct Av1App {
     skip_existing: bool,
     // Persist the full job log to `<output_path>.log` next to each output.
     save_log: bool,
+    // Seconds to seek back before a chunk's start when extracting reference frames.
+    seek_lookback_s: f64,
     // Hide raw ffmpeg/ffprobe command lines in the console view.
     hide_ffmpeg_cmds: bool,
     // Pending batch-directory dialog result, resolved on a background thread and polled each frame.
@@ -581,12 +608,12 @@ impl Av1App {
                     )
                 }
                 None => (
-                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 1, 2, None, false, true, false, false,
+                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 1, 0, None, false, true, false, false,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
                         preset_idx: 1,
-                        workers: 2,
+                        workers: 0,
                         metric_idx,
                         target_quality: 94.0,
                         film_grain_mode: FilmGrainMode::Auto,
@@ -652,6 +679,7 @@ impl Av1App {
             add_av1_suffix,
             skip_existing,
             save_log,
+            seek_lookback_s: chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
             hide_ffmpeg_cmds,
             batch_dir_dialog: None,
             saved_prefs,
@@ -717,13 +745,14 @@ impl Av1App {
         let workers = self.workers;
         let preset_idx = self.preset_idx;
         let save_log = self.save_log;
+        let seek_lookback_s = self.seek_lookback_s;
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
             let _ = embed::ffmpeg_path();
             let _ = embed::ffprobe_path();
             let progress_for_finish = Arc::clone(&progress);
-            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg));
+            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s);
             // Persist the complete job log next to the output file when the option is enabled.
             if save_log { crate::ffmpeg::save_job_log(&log, &output); }
             {
@@ -846,6 +875,22 @@ impl Av1App {
     /// Start sequential encoding of every pending queue item with the current settings.
     pub fn start_queue(&mut self) -> bool {
         if self.busy.load(Ordering::Relaxed) { return false; }
+        // Pre-pass: auto-skip Pending items whose output is already complete (non-trivial file
+        // plus no leftover workdir). Skipped items are marked Done so they survive a restart.
+        {
+            let mut q = self.queue.lock().unwrap();
+            let mut skipped = 0usize;
+            for it in q.iter_mut() {
+                if matches!(it.status, QueueStatus::Pending) && output_complete_for_skip(&it.output_path) {
+                    it.status = QueueStatus::Done("Skipped (already exists)".to_string());
+                    skipped += 1;
+                }
+            }
+            if skipped > 0 {
+                crate::ffmpeg::log_push(&self.shared_log, format!("[QUEUE] auto-skipped {} item(s): output already complete", skipped));
+                save_queue_state(&q);
+            }
+        }
         let pending = self.queue.lock().unwrap()
             .iter()
             .filter(|it| matches!(it.status, QueueStatus::Pending))
@@ -898,13 +943,14 @@ impl Av1App {
         let total_files = pending;
         let skip_existing = self.skip_existing;
         let save_log = self.save_log;
+        let seek_lookback_s = self.seek_lookback_s;
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
                 run_queue_worker(
                     queue, log, progress, store, busy, cancelled, reg,
                     encoder_name, tq, frac, grain, ten_bit, backend, metric_label, workers, preset_idx,
-                    total_files, skip_existing, save_log,
+                    total_files, skip_existing, save_log, seek_lookback_s,
                 );
         });
         true
@@ -918,11 +964,10 @@ impl Av1App {
             if ctx.input(|i| i.viewport().close_requested()) {
                 self.cancelled.store(true, Ordering::Relaxed);
                 if let Some(reg) = &self.cancel_registry { crate::ffmpeg::kill_active(reg); }
-                let mut q = self.queue.lock().unwrap();
-                for it in q.iter_mut() {
-                    if matches!(it.status, QueueStatus::Pending) { it.status = QueueStatus::Cancelled; }
-                }
-                save_queue_state(&q);
+                // The queue worker detects the cancel and persists the updated status; persist
+                // now as well so the on-disk queue matches the UI even if we exit before the
+                // worker runs. Pending items stay Pending and resume across restarts.
+                save_queue_state(&self.queue.lock().unwrap());
             }
         }
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1193,7 +1238,13 @@ impl Av1App {
             h.label("Preset");
             egui::ComboBox::from_id_salt("Preset").show_index(h, &mut self.preset_idx, preset_labels.len(), |i| RichText::new(preset_labels[i]));
             h.label("Workers");
-            h.add(egui::DragValue::new(&mut self.workers).range(1..=8));
+            let worker_labels = ["Auto", "1", "2", "3", "4", "6", "8"];
+            let mut worker_idx = WORKER_OPTIONS.iter().position(|&w| w == self.workers).unwrap_or(0);
+            let old_worker_idx = worker_idx;
+            egui::ComboBox::from_id_salt("Workers").show_index(h, &mut worker_idx, WORKER_OPTIONS.len(), |i| RichText::new(worker_labels[i]));
+            if worker_idx != old_worker_idx {
+                self.workers = WORKER_OPTIONS[worker_idx];
+            }
             h.label("Film grain");
             let mut film_grain_idx = match &self.film_grain_mode {
                 FilmGrainMode::Off => 0,
@@ -1484,12 +1535,10 @@ impl Av1App {
                     .clicked() {
                         self.cancelled.store(true, Ordering::Relaxed);
                         if let Some(reg) = &self.cancel_registry { crate::ffmpeg::kill_active(reg); }
-                        // Mark remaining queue items as cancelled immediately.
-                        let mut q = self.queue.lock().unwrap();
-                        for it in q.iter_mut() {
-                            if matches!(it.status, QueueStatus::Pending) { it.status = QueueStatus::Cancelled; }
-                        }
-                        save_queue_state(&q);
+                        // Remaining pending items keep their status (the worker marks the in-flight
+                        // item Pending once it notices the cancel), so they resume on the next
+                        // Start Queue. Persist now for consistency with the UI.
+                        save_queue_state(&self.queue.lock().unwrap());
                         h.ctx().request_repaint();
                     }
                 }
@@ -1683,6 +1732,7 @@ fn run_queue_worker(
     total_files: usize,
     skip_existing: bool,
     save_log: bool,
+    seek_lookback_s: f64,
 ) {
     loop {
         // Pick the next pending item (FIFO order), if any.
@@ -1717,13 +1767,15 @@ fn run_queue_worker(
         };
         let res = engine::run_workflow(
             &input, &output, &encoder_name, target_quality, min_bitrate_fraction, grain, ten_bit, backend,
-            &log, Arc::clone(&progress), workers, preset_idx, Some(&cancelled), Some(&reg),
+            &log, Arc::clone(&progress), workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s,
         );
         // Persist this job's complete log next to its output file when the option is enabled.
         if save_log { crate::ffmpeg::save_job_log(&log, &output); }
-        // Mark the item: cancel (if requested while in flight) wins over a failed result.
+        // Mark the item: cancel (if requested while in flight) wins over a failed result. A
+        // mid-flight cancel returns the item to Pending so its partial chunk progress (kept in
+        // the .av1_work_<stem> directory) carries over to the next Start Queue.
         let status = if cancelled.load(Ordering::Relaxed) && res.error.is_some() {
-            QueueStatus::Cancelled
+            QueueStatus::Pending
         } else if res.error.is_some() {
             QueueStatus::Failed(res.error.clone().unwrap_or_default())
         } else {
@@ -1747,6 +1799,9 @@ fn run_queue_worker(
         if is_done {
             *store.lock().unwrap() = Some(res);
         }
+        // If cancel was requested mid-run, leave every remaining Pending item untouched so the
+        // next Start Queue resumes where this run left off (no further items are picked up).
+        if cancelled.load(Ordering::Relaxed) { break; }
     }
     {
         let mut p = progress.lock().unwrap();
@@ -1812,6 +1867,14 @@ fn install_panic_hook() {
 mod tests {
     use super::*;
 
+    fn fixture_input() -> String {
+        crate::test_utils::test_video().to_string_lossy().into_owned()
+    }
+
+    fn fixture_output(stem: &str) -> PathBuf {
+        crate::test_utils::temp_output(stem)
+    }
+
     #[test]
     fn settings_round_trip_preserves_values() {
         // Round-trip: save, then read back exactly what was written.
@@ -1819,7 +1882,7 @@ mod tests {
             format_idx: 3,
             encoder_idx: 1,
             preset_idx: 0,
-            workers: 5,
+            workers: 4,
             metric_idx: 2,
             target_quality: 88.5,
             film_grain_mode: FilmGrainMode::Fixed(12),
@@ -1838,12 +1901,12 @@ mod tests {
         let loaded = load_settings().expect("settings.json not written");
         assert_eq!(loaded, p);
 
-        // Out-of-range values are clamped on load instead of panicking the UI.
+        // Out-of-range / non-standard values are normalized on load instead of panicking the UI.
         let path = embed::exe_dir().join("settings.json");
         let _ = std::fs::write(&path, "{\"format_idx\": 99, \"workers\": 17, \"target_quality\": 120.0}");
         let loaded = load_settings().expect("should parse");
         assert_eq!(loaded.format_idx, CONTAINERS.len() - 1);
-        assert_eq!(loaded.workers, 8);
+        assert_eq!(loaded.workers, 0, "unknown worker count falls back to Auto");
         assert_eq!(loaded.target_quality, 99.0);
         assert_eq!(loaded.encoder_idx, 0);
 
@@ -1969,9 +2032,9 @@ mod tests {
     #[test]
     fn queue_append_filters_video_extensions_and_dedupes() {
         let mut app = test_app();
-        let p_mp4 = PathBuf::from("G:\\av1test\\tA.mp4");
-        let p_txt = PathBuf::from("G:\\av1test\\tB.txt"); // non-video extension, filtered out
-        let p_mkv = PathBuf::from("G:\\av1test\\tC.MKV"); // uppercase extension must still match
+        let p_mp4 = fixture_output("tA.mp4");
+        let p_txt = fixture_output("tB.txt"); // non-video extension, filtered out
+        let p_mkv = fixture_output("tC.MKV"); // uppercase extension must still match
         app.append_to_queue(&[(p_mp4.clone(), None), (p_txt, None), (p_mkv, None)]);
         {
             let q = app.queue.lock().unwrap();
@@ -1997,14 +2060,14 @@ mod tests {
     }
 
     #[test]
-    fn queue_cancel_marks_all_items_terminal() {
-        let input = "G:\\av1test\\tA.mp4";
-        assert!(std::path::Path::new(input).exists(), "short test source missing");
+    fn queue_cancel_preserves_pending_items() {
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
         let mut app = test_app();
         for i in 0..2 {
             app.queue.lock().unwrap().push(QueueItem {
-                input_path: PathBuf::from(input),
-                output_path: PathBuf::from(format!("G:\\av1test\\_codegen_queue_cancel_{}.mp4", i)),
+                input_path: PathBuf::from(input.clone()),
+                output_path: fixture_output(&format!("_codegen_queue_cancel_{}.mp4", i)),
                 rel_subpath: None,
                 status: QueueStatus::Pending,
             });
@@ -2018,19 +2081,13 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        // Mirror the UI cancel handler: set the flag, kill active ffmpeg, mark pending items.
+        // Mirror the UI cancel handler: set the flag, kill active ffmpeg. Pending items keep
+        // their status; the worker marks the in-flight item Pending once it notices cancel.
         app.cancelled.store(true, Ordering::Relaxed);
         if let Some(reg) = &app.cancel_registry {
             crate::ffmpeg::kill_active(reg);
         }
-        {
-            let mut q = app.queue.lock().unwrap();
-            for it in q.iter_mut() {
-                if matches!(it.status, QueueStatus::Pending) {
-                    it.status = QueueStatus::Cancelled;
-                }
-            }
-        }
+        save_queue_state(&app.queue.lock().unwrap());
         // Wait for the worker to drain the queue.
         for _ in 0..240 {
             if !app.busy.load(Ordering::Relaxed) {
@@ -2042,36 +2099,61 @@ mod tests {
         assert_eq!(q.len(), 2);
         for it in q.iter() {
             assert!(
-                matches!(it.status, QueueStatus::Cancelled | QueueStatus::Done(_) | QueueStatus::Failed(_)),
-                "item not in a terminal state: {:?}",
+                matches!(it.status, QueueStatus::Pending | QueueStatus::Done(_)),
+                "item not pending/done after cancel: {:?}",
                 it.status
             );
         }
         assert!(
-            q.iter().any(|it| matches!(it.status, QueueStatus::Cancelled)),
-            "expected at least one cancelled item after cancel"
+            q.iter().any(|it| matches!(it.status, QueueStatus::Pending)),
+            "expected at least one pending item after cancel (queue should resume)"
         );
     }
 
     #[test]
-    fn queue_encodes_pending_items_sequentially() {
-        let input = "G:\\av1test\\tA.mp4";
-        assert!(std::path::Path::new(input).exists(), "short test source missing");
+    fn queue_auto_skips_items_with_existing_output() {
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
         let mut app = test_app();
-        let out1 = "G:\\av1test\\_codegen_queue_a.mp4";
-        let out2 = "G:\\av1test\\_codegen_queue_b.mkv";
-        for o in [out1, out2] {
+        let output = fixture_output("_codegen_queue_skip.mp4");
+        if std::fs::metadata(&output).is_ok() { let _ = std::fs::remove_file(&output); }
+        // A non-trivial (> 10 KB) existing output with no leftover workdir must be auto-skipped.
+        std::fs::write(&output, vec![0u8; 16 * 1024]).unwrap();
+        app.queue.lock().unwrap().push(QueueItem {
+            input_path: PathBuf::from(&input),
+            output_path: output.clone(),
+            rel_subpath: None,
+            status: QueueStatus::Pending,
+        });
+        assert!(!app.start_queue(), "all items auto-skipped: the queue must not start");
+        let q = app.queue.lock().unwrap();
+        assert_eq!(q.len(), 1);
+        match &q[0].status {
+            QueueStatus::Done(m) => assert_eq!(m.as_str(), "Skipped (already exists)", "unexpected skip reason"),
+            s => panic!("item must be marked Done with skip reason, got {:?}", s),
+        }
+        assert!(std::fs::metadata(&output).is_ok(), "skipped output missing");
+    }
+
+    #[test]
+    fn queue_encodes_pending_items_sequentially() {
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
+        let mut app = test_app();
+        let out1 = fixture_output("_codegen_queue_a.mp4");
+        let out2 = fixture_output("_codegen_queue_b.mkv");
+        for o in [&out1, &out2] {
             if std::fs::metadata(o).is_ok() { let _ = std::fs::remove_file(o); }
         }
         app.queue.lock().unwrap().push(QueueItem {
-            input_path: PathBuf::from(input),
-            output_path: PathBuf::from(out1),
+            input_path: PathBuf::from(&input),
+            output_path: out1.clone(),
             rel_subpath: None,
             status: QueueStatus::Pending,
         });
         app.queue.lock().unwrap().push(QueueItem {
-            input_path: PathBuf::from(input),
-            output_path: PathBuf::from(out2),
+            input_path: PathBuf::from(&input),
+            output_path: out2.clone(),
             rel_subpath: None,
             status: QueueStatus::Pending,
         });
@@ -2159,7 +2241,7 @@ mod tests {
     #[test]
     fn queued_output_extension_follows_format_dropdown() {
         let mut app = test_app();
-        let p = PathBuf::from("G:\\av1test\\tA.mp4");
+        let p = fixture_output("tA.mp4");
         app.add_av1_suffix = true;
         // The default format (index 0) is "Original": keep the source file's own container.
         app.format_idx = 0;
@@ -2182,15 +2264,15 @@ mod tests {
     #[test]
     fn original_format_keeps_source_extension() {
         // "Original" resolves to the source file's own extension, lowercased.
-        assert_eq!(effective_container("Original", std::path::Path::new("G:\\av1test\\clip.mp4")), "mp4");
-        assert_eq!(effective_container("Original", std::path::Path::new("G:\\av1test\\clip.MKV")), "mkv");
-        assert_eq!(effective_container("Original", std::path::Path::new("G:\\av1test\\clip.webm")), "webm");
+        assert_eq!(effective_container("Original", std::path::Path::new("clip.mp4")), "mp4");
+        assert_eq!(effective_container("Original", std::path::Path::new("clip.MKV")), "mkv");
+        assert_eq!(effective_container("Original", std::path::Path::new("clip.webm")), "webm");
         // No extension at all falls back to mkv.
-        assert_eq!(effective_container("Original", std::path::Path::new("G:\\av1test\\clip")), "mkv");
+        assert_eq!(effective_container("Original", std::path::Path::new("clip")), "mkv");
         // Explicit containers are never overridden by the source extension.
-        assert_eq!(effective_container("mkv", std::path::Path::new("G:\\av1test\\clip.mp4")), "mkv");
-        assert_eq!(effective_container("mp4", std::path::Path::new("G:\\av1test\\clip.mkv")), "mp4");
-        assert_eq!(effective_container("webm", std::path::Path::new("G:\\av1test\\clip")), "webm");
+        assert_eq!(effective_container("mkv", std::path::Path::new("clip.mp4")), "mkv");
+        assert_eq!(effective_container("mp4", std::path::Path::new("clip.mkv")), "mp4");
+        assert_eq!(effective_container("webm", std::path::Path::new("clip")), "webm");
     }
 
     #[test]
@@ -2341,6 +2423,7 @@ struct CliOpts {
     target: Option<f64>,
     metric: Option<String>,
     floor: Option<f64>,
+    seek_lookback: Option<f64>,
     workers: Option<usize>,
     film_grain: Option<usize>,
     ten_bit: Option<bool>,
@@ -2360,6 +2443,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
         target: None,
         metric: None,
         floor: None,
+        seek_lookback: None,
         workers: None,
         film_grain: None,
         ten_bit: None,
@@ -2419,13 +2503,25 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
                     Err(_) => return Err(format!("invalid --floor '{}': expected a number", args[i])),
                 }
             }
+            "--seek-lookback" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --seek-lookback".into()); }
+                match args[i].parse::<f64>() {
+                    Ok(v) => opts.seek_lookback = Some(v),
+                    Err(_) => return Err(format!("invalid --seek-lookback '{}': expected a number", args[i])),
+                }
+            }
             "--workers" => {
                 i += 1;
                 if i >= args.len() { return Err("missing value for --workers".into()); }
-                match args[i].parse::<usize>() {
-                    Ok(v) => opts.workers = Some(v),
-                    Err(_) => return Err(format!("invalid --workers '{}': expected an integer", args[i])),
-                }
+                let w = match args[i].to_ascii_lowercase().as_str() {
+                    "auto" | "none" => 0,
+                    other => match other.parse::<usize>() {
+                        Ok(v) => v,
+                        Err(_) => return Err(format!("invalid --workers '{}': expected an integer or 'auto'", args[i])),
+                    },
+                };
+                opts.workers = Some(normalize_workers(w));
             }
             "--film-grain" => {
                 i += 1;
@@ -2464,8 +2560,9 @@ Options:
   --preset <0..13|Slow|Balanced|Fast>  Encoder preset (default: from settings.json)
   --target <FLOAT>         Target quality, 70.0-99.0 (default: from settings.json)
   --metric <vmaf|xpsnr|ssim>  Quality metric (default: from settings.json)
-  --floor <PCT>            Minimum bitrate floor percent (enables floor; default: from settings.json)
-  --workers <N>            Parallel workers, 1-8 (default: from settings.json)
+   --floor <PCT>            Minimum bitrate floor percent (enables floor; default: from settings.json)
+   --seek-lookback <S>      Seconds to look back before a chunk's start when extracting references (default: 10)
+   --workers <auto|N>       Parallel workers: auto = resolution-aware default, or a fixed 1-8 (default: from settings.json)
    --film-grain <N>         Use a fixed film-grain level of N (0 disables, range 1..=35)
    --10bit / --8bit         Force 10-bit (yuv420p10le) or 8-bit (yuv420p) encoding
    --no-av1-suffix          Do not append the .av1 suffix to auto-generated output names
@@ -2607,8 +2704,11 @@ fn run_cli(args: &[String]) -> i32 {
         app.floor_enabled = true;
         app.floor_pct = (f as f32).clamp(10.0, 100.0);
     }
+    if let Some(v) = opts.seek_lookback {
+        app.seek_lookback_s = v.max(1.0).min(60.0);
+    }
     if let Some(w) = opts.workers {
-        app.workers = w.clamp(1, 8);
+        app.workers = w;
     }
     if let Some(g) = opts.film_grain {
         app.film_grain_level = g.clamp(1, 35);
@@ -2710,6 +2810,7 @@ fn is_cli_flag(a: &str) -> bool {
         "--cli" | "-h" | "--help" | "-i" | "--input" | "-o" | "--output" | "--resume"
             | "--format" | "--encoder" | "--preset" | "--target" | "--metric" | "--floor"
             | "--workers" | "--film-grain" | "--8bit" | "--10bit" | "--no-av1-suffix" | "--no-skip-existing"
+            | "--seek-lookback"
     )
 }
 

@@ -74,10 +74,16 @@ pub struct ChunkRange {
     pub duration_s: f64,
     /// SVT-AV1 film-grain level (0 = off). Set during the noise-estimation pre-pass.
     pub grain_level: u32,
+    /// Real pts_time (seconds) of the chunk's first frame — VFR-safe seek anchor for reference
+    /// extraction (independent of a constant frame rate).
+    pub start_s: f64,
 }
 
 const SCORE_THRESHOLD: f64 = 4.0;   // real cuts are high outliers (~>=4); uniform motion stays low
 const MIN_SCENE_SECONDS: f64 = 0.5;
+/// Default lookback (seconds before a chunk start) used by two-stage fast keyframe seeking when
+/// extracting lossless reference clips.
+pub const DEFAULT_SEEK_LOOKBACK_S: f64 = 10.0;
 pub const CRF_FLOOR: f64 = 20.0;
 pub const CRF_CEIL: f64 = 48.0;
 /// Minimum output as a fraction of source average bitrate (keeps simple content from being over-compressed).
@@ -87,10 +93,6 @@ pub const MIN_BITRATE_FRACTION: f64 = 0.6;
     const MAX_RETRIES: usize = 6;
     const RETRY_STEP: f64 = 2.0;
 const HARD_CRF_FLOOR: f64 = 14.0;
-
-fn tag_val(tags: &serde_json::Value, key: &str) -> f64 {
-    tags.get(key).and_then(|v| v.as_str()).map_or(0.0, |s| s.parse::<f64>().unwrap_or(0.0))
-}
 
 /// Parse a numeric field value that follows `key` in a line of ffmpeg stderr output.
 fn num_after(s: &str, key: &str) -> Option<f64> {
@@ -316,27 +318,44 @@ fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&Ato
     if json.trim().is_empty() {
         return vec![];
     }
-    let v: serde_json::Value = match serde_json::from_str(&json) {
-        Ok(x) => x,
-        Err(_) => return vec![],
-    };
+    // Stream-parse the "frames" array one entry at a time (serde walks the JSON token by token),
+    // so the full document tree is never held in memory alongside the parsed frame list.
+    // Double-Option fields tolerate ffprobe emitting `null` for absent values.
+    #[derive(serde::Deserialize)]
+    struct FrameEntry {
+        pts_time: Option<Option<String>>,
+        pkt_size: Option<Option<String>>,
+        tags: Option<Option<Tags>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Tags {
+        #[serde(rename = "lavfi.siti.si")]
+        si: Option<Option<String>>,
+        #[serde(rename = "lavfi.siti.ti")]
+        ti: Option<Option<String>>,
+        #[serde(rename = "lavfi.scd.score")]
+        score: Option<Option<String>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct FrameProbeRoot {
+        frames: Vec<FrameEntry>,
+    }
     let mut frames = Vec::new();
-    if let Some(arr) = v.get("frames").and_then(|a| a.as_array()) {
-        for f in arr {
-            let pts = f.get("pts_time")
-                .and_then(|x| x.as_str())
-                .map_or(0.0, |s| s.parse::<f64>().unwrap_or(0.0));
-            let sz = f.get("pkt_size")
-                .and_then(|x| x.as_str())
-                .map_or(0u64, |s| s.parse::<u64>().unwrap_or(0));
-            let tags = &f["tags"];
-            frames.push(FrameData {
-                pts,
-                size_bytes: sz,
-                si: tag_val(tags, "lavfi.siti.si"),
-                ti: tag_val(tags, "lavfi.siti.ti"),
-                score: tag_val(tags, "lavfi.scd.score"),
-            });
+    if let Ok(root) = serde_json::from_str::<FrameProbeRoot>(&json) {
+        let parse_f64 = |o: Option<String>| o.as_deref().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let parse_u64 = |o: Option<String>| o.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        for f in root.frames {
+            let pts = parse_f64(f.pts_time.flatten());
+            let sz = parse_u64(f.pkt_size.flatten());
+            let (si, ti, score) = match f.tags.flatten() {
+                Some(t) => (
+                    parse_f64(t.si.flatten()),
+                    parse_f64(t.ti.flatten()),
+                    parse_f64(t.score.flatten()),
+                ),
+                None => (0.0, 0.0, 0.0),
+            };
+            frames.push(FrameData { pts, size_bytes: sz, si, ti, score });
         }
     }
     // ffprobe cannot take a filter graph in this build, so the per-frame scores above
@@ -617,52 +636,24 @@ fn encode_one(input: &str, encoder: &str, crf: u32, out: PathBuf, log: &crate::f
     crate::ffmpeg::run_cmd_cancelled(&a, log, cancelled, registry, None).0
 }
 
-/// Extract the exact reference segment from the source, re-encoded losslessly (x264 crf 0) with the
-/// same trim+setpts filter as the encoded chunk so frame 0..N is pixel-aligned for VMAF comparison.
-/// Video only.
-fn extract_reference(input: &str, start: usize, end: usize, out: PathBuf, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize) -> bool {
-    if !fs::exists(input).unwrap_or(false) || end <= start {
+/// Extract the exact reference segment from the source, re-encoded losslessly (x264 crf 0), using
+/// the same two-stage fast keyframe seeking as the pre-extraction pass so only the requested frame
+/// range is decoded. Video only.
+fn extract_reference(input: &str, start_s: f64, frames: usize, out: PathBuf, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize, lookback_s: f64) -> bool {
+    if !fs::exists(input).unwrap_or(false) || frames == 0 {
         return false;
     }
-    let ff = embed::ffmpeg_path();
-    let a: Vec<String> = vec![
-        ff.to_string_lossy().into(),
-        "-hide_banner".into(), "-loglevel".into(), "error".into(),
-        "-y".into(),
-        "-threads".into(), threads_per_worker.to_string(),
-        "-i".into(), input.into(),
-        "-vf".into(), format!("trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS"),
-        "-c:v".into(), "libx264".into(),
-        "-crf".into(), "0".into(),
-        "-preset".into(), "ultrafast".into(),
-        "-an".into(),
-        out.display().to_string(),
-    ];
-    crate::ffmpeg::run_cmd_cancelled(&a, log, cancelled, registry, None).0 && fs::exists(&out).unwrap_or(false)
-}
-
-/// Frame rate (frames/sec) of the source for seek math: prefer ffprobe's `r_frame_rate`, fall back
-/// to a per-chunk estimate (frame count / reported duration), then 30 fps.
-fn source_fps(input: &str, ranges: &[ChunkRange], log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> f64 {
-    let probed = crate::ffmpeg::probe_stream_info(input, log, cancelled, registry)
-        .map(|s| if s.fps_num > 0 && s.fps_den > 0 { s.fps_num as f64 / s.fps_den as f64 } else { 0.0 })
-        .unwrap_or(0.0);
-    if probed > 0.0 { return probed; }
-    // Fallback: derive the average frame rate from a chunk's own frame count / duration.
-    for r in ranges {
-        let frames = r.end_idx.saturating_sub(r.start_idx) as f64;
-        if frames > 0.0 && r.duration_s > 0.0 { return frames / r.duration_s; }
-    }
-    30.0
+    let args = reference_extraction_args(input, start_s, frames, lookback_s, threads_per_worker, &out);
+    crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None).0 && fs::exists(&out).unwrap_or(false)
 }
 
 /// Build the ffmpeg argument list that extracts one lossless reference clip with two-stage fast
 /// keyframe seeking: `-ss` before `-i` jumps near the chunk start via the container index, and the
-/// second (output-side) `-ss` plus `-frames:v` decode exactly the requested frame range.
-fn reference_extraction_args(input: &str, start: usize, end: usize, fps: f64, threads: usize, out: &Path) -> Vec<String> {
-    let coarse = ((start as f64 / fps) - 5.0).max(0.0);
-    let fine = (start as f64 / fps) - coarse;
-    let frames = end.saturating_sub(start);
+/// second (output-side) `-ss` plus `-frames:v` decode exactly the requested frame range. `start_s`
+/// is the real pts_time of the chunk's first frame, so the seek stays correct on VFR content.
+fn reference_extraction_args(input: &str, start_s: f64, frames: usize, lookback_s: f64, threads: usize, out: &Path) -> Vec<String> {
+    let coarse = (start_s - lookback_s).max(0.0);
+    let fine = start_s - coarse;
     vec![
         embed::ffmpeg_path().to_string_lossy().into(),
         "-hide_banner".into(), "-loglevel".into(), "error".into(),
@@ -683,10 +674,11 @@ fn reference_extraction_args(input: &str, start: usize, end: usize, fps: f64, th
 /// Pre-extraction of every pending chunk's lossless reference clip (x264 crf 0) so each SVT-AV1
 /// encode decodes a short segment instead of re-decoding the whole source from frame 0: each
 /// pending chunk is extracted with two-stage fast keyframe seeking (container-index seek to a
-/// point 5 seconds before the chunk, then an exact output-side seek). Chunks already trusted via
-/// state.json resume immediately and skip extraction; existing reference clips (> 1 KB) are reused
-/// as-is. Returns the number of clips extracted now.
-fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_state: &Arc<Mutex<JobState>>, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize) -> usize {
+/// point `lookback_s` seconds before the chunk start, then an exact output-side seek). Chunks
+/// already trusted via state.json resume immediately and skip extraction; existing reference
+/// clips (> 1 KB) are reused as-is. Progress is reported to `progress` per extracted chunk.
+/// Returns the number of clips extracted now.
+fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_state: &Arc<Mutex<JobState>>, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize, lookback_s: f64, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>) -> usize {
     // Collect the pending chunks (untrusted, no usable reference) in index order.
     let mut pending: Vec<usize> = Vec::new();
     for idx in 0..ranges.len() {
@@ -710,7 +702,6 @@ fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_sta
     let total = pending.len();
     if total == 0 { return 0; }
     crate::ffmpeg::log_push(log, format!("[PHASE] Pre-extracting {} reference chunks via fast keyframe seeking...", total));
-    let fps = source_fps(input, ranges, log, cancelled, registry);
     let mut extracted = 0usize;
     for &idx in &pending {
         // Stop claiming new extractions once cancellation is requested.
@@ -719,12 +710,19 @@ fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_sta
         }
         let r = &ranges[idx];
         let ref_path = wd.join(format!("ref_{idx}.mp4"));
-        let args = reference_extraction_args(input, r.start_idx, r.end_idx, fps, threads_per_worker, &ref_path);
+        let args = reference_extraction_args(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), lookback_s, threads_per_worker, &ref_path);
         if crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None).0 && fs::exists(&ref_path).unwrap_or(false) {
             extracted += 1;
         } else {
             // Drop partial clips so a stale file isn't mistaken for a valid reference.
             let _ = fs::remove_file(&ref_path);
+        }
+        // Report per-chunk extraction progress to the UI.
+        {
+            let mut p = progress.lock().unwrap();
+            if p.completed < p.total_chunks {
+                p.completed += 1;
+            }
         }
     }
     crate::ffmpeg::log_push(log, format!("[REF] Extracted {extracted}/{total} reference chunks"));
@@ -742,7 +740,7 @@ fn worker_count(encoder: &str) -> usize {
     if is_gpu {
         cpus.min(2)
     } else {
-        cpus.min(4)
+        cpus.min(8)
     }.max(1)
 }
 
@@ -824,6 +822,39 @@ pub fn physical_core_count() -> usize {
     })
 }
 
+/// Worker count for Auto mode: derived from available CPU threads and source resolution, so
+/// heavy 4K/UHD workloads get fewer (heavier) workers while HD and lower content can be encoded
+/// in more parallel streams.
+pub fn auto_worker_count(threads: usize, height: u32) -> usize {
+    if height >= 2160 {
+        match threads {
+            0..=8 => 1,
+            9..=16 => 2,
+            17..=24 => 3,
+            _ => 4,
+        }
+    } else {
+        match threads {
+            0..=4 => 1,
+            5..=8 => 2,
+            9..=14 => 3,
+            15..=24 => 4,
+            _ => 6,
+        }
+    }
+}
+
+/// Human-readable resolution label for log messages (e.g. "1080p", "4K").
+pub fn resolution_label(height: u32) -> String {
+    if height == 0 {
+        "unknown".to_string()
+    } else if height >= 2160 {
+        "4K".to_string()
+    } else {
+        format!("{height}p")
+    }
+}
+
 /// Build the `-svtav1-params` argument list: clone `preset_args`, then merge an `lp=<threads>`
 /// thread count into the params string (SVT-AV1 per-thread worker count). If an existing
 /// `-svtav1-params` entry is present its value is extended with `:lp=...` (unless already set);
@@ -855,6 +886,17 @@ fn svtav1_params(preset_args: &[String], threads: usize, hdr: &crate::ffmpeg::Hd
                 frags.push(format!("film-grain={grain_level}"));
                 frags.push("film-grain-denoise=0".to_string());
             }
+            // Quality tuning: force tune=0 (quality mode) and enable the quantization matrix with
+            // qm-min=0. Merged cleanly with existing params (e.g. film-grain, HDR flags): an
+            // existing fragment with the same key is replaced.
+            for kv in ["tune=0", "enable-qm=1", "qm-min=0"] {
+                let key = kv.split('=').next().unwrap();
+                if let Some(i) = frags.iter().position(|f| f.starts_with(&format!("{key}="))) {
+                    frags[i] = kv.to_string();
+                } else {
+                    frags.push(kv.to_string());
+                }
+            }
             let merged = frags.join(":");
             if let Some(n) = out.get_mut(i + 1) {
                 *n = merged;
@@ -872,6 +914,16 @@ fn svtav1_params(preset_args: &[String], threads: usize, hdr: &crate::ffmpeg::Hd
             if grain_enabled {
                 frags.push(format!("film-grain={grain_level}"));
                 frags.push("film-grain-denoise=0".to_string());
+            }
+            // Quality tuning: force tune=0 (quality mode) and enable the quantization matrix with
+            // qm-min=0. An existing fragment with the same key replaces it.
+            for kv in ["tune=0", "enable-qm=1", "qm-min=0"] {
+                let key = kv.split('=').next().unwrap();
+                if let Some(i) = frags.iter().position(|f| f.starts_with(&format!("{key}="))) {
+                    frags[i] = kv.to_string();
+                } else {
+                    frags.push(kv.to_string());
+                }
             }
             out.push("-svtav1-params".into());
             out.push(frags.join(":"));
@@ -1006,9 +1058,9 @@ pub fn estimate_svtav1_grain(noise_metric: f64) -> u32 {
 /// frame of its reference clip against a Gaussian-blurred copy via SSIM. Returns `(1 - SSIM_All) * 100`
 /// at the 25th percentile (higher = noisier); 0.0 when nothing could be parsed. Extracts the
 /// reference clip first so the probe decodes a short segment instead of the whole input file.
-fn estimate_ref_noise(input: &str, start: usize, end: usize, ref_path: &Path, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize) -> f64 {
+fn estimate_ref_noise(input: &str, start_s: f64, frames: usize, ref_path: &Path, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize, lookback_s: f64) -> f64 {
     if fs::metadata(ref_path).map(|m| m.len()).unwrap_or(0) <= 1024 {
-        extract_reference(input, start, end, ref_path.to_path_buf(), log, cancelled, registry, threads_per_worker);
+        extract_reference(input, start_s, frames, ref_path.to_path_buf(), log, cancelled, registry, threads_per_worker, lookback_s);
     }
     percentile_25(&probe_clip_noise(ref_path, log))
 }
@@ -1062,7 +1114,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
 
 /// Encode an explicit list of ChunkRanges in parallel with per-chunk verification and closed-loop
 /// retry, then join via concat demuxer and remux with the source's non-video streams into `output`.
-    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String]) -> ChunkRunResult {
+    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String], lookback_s: f64) -> ChunkRunResult {
     let wd_owner = new_workdir(output);
     let wd = wd_owner.path.clone();
     let n = ranges.len();
@@ -1140,18 +1192,28 @@ fn percentile_25(vals: &[f64]) -> f64 {
     // Per-worker thread budget: never oversubscribe physical cores across the parallel workers.
     let phys_cores = physical_core_count();
     let threads_per_worker = (phys_cores / threads).clamp(1, 3);
-    let vmaf_threads = threads_per_worker.clamp(1, 2);
+    let vmaf_threads = threads_per_worker.clamp(1, 4);
     crate::ffmpeg::log_push(log, format!("[SETUP] phys_cores={phys_cores} workers={threads} threads_per_worker={threads_per_worker} vmaf_threads={vmaf_threads}"));
-    // Single-pass pre-extraction of every pending chunk's lossless reference clip so the per-chunk
-    // encodes decode short segments instead of re-decoding the whole source (O(N^2) full decodes).
-    let ref_extracted = pre_extract_references(input, &ranges_owned, &wd, &job_state, log, cancelled, registry, threads_per_worker);
-    crate::ffmpeg::log_push(log, format!("[SETUP] pre-extracted {ref_extracted}/{n} lossless reference clips"));
+    // Initialize live progress before the reference pre-extraction so the UI shows the extraction
+    // phase (done/total) while the lossless reference clips are being extracted.
     {
         let mut p = progress.lock().unwrap();
         p.set_total(n);
         p.completed = 0;
         p.total_retries = 0;
+        p.current_phase = "Extracting references".into();
         p.start();
+    }
+    // Single-pass pre-extraction of every pending chunk's lossless reference clip so the per-chunk
+    // encodes decode short segments instead of re-decoding the whole source (O(N^2) full decodes).
+    let ref_extracted = pre_extract_references(input, &ranges_owned, &wd, &job_state, log, cancelled, registry, threads_per_worker, lookback_s, progress.clone());
+    crate::ffmpeg::log_push(log, format!("[SETUP] pre-extracted {ref_extracted}/{n} lossless reference clips"));
+    // Reset the progress bar for the encoding phase: the extraction phase counted its own
+    // completed chunks and each chunk will be advanced again during encoding.
+    {
+        let mut p = progress.lock().unwrap();
+        p.completed = 0;
+        p.current_phase = "Encoding & checking scenes".into();
     }
     let final_paths = Arc::new(Mutex::new(vec![None as Option<PathBuf>; n]));
     let scores = Arc::new(Mutex::new(vec![None as Option<crate::quality::ChunkScore>; n]));
@@ -1229,7 +1291,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                             match reuse {
                                 Some(level) => level,
                                 None => {
-                                    let noise = estimate_ref_noise(input, r.start_idx, r.end_idx, &ref_path, log, cancelled, registry, threads_per_worker);
+                                    let noise = estimate_ref_noise(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), &ref_path, log, cancelled, registry, threads_per_worker, lookback_s);
                                     let level = estimate_svtav1_grain(noise);
                                     crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] scene noise={:.3} -> film-grain={level}", noise));
                                     level
@@ -1248,7 +1310,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                         did_accept = true;
                                         crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] Resuming from cached chunk ({} bytes, {} frames)", m.len(), expected_frames));
                                         let have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024
-                                            || extract_reference(input, r.start_idx, r.end_idx, ref_path.clone(), log, cancelled, registry, threads_per_worker);
+                                            || extract_reference(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), ref_path.clone(), log, cancelled, registry, threads_per_worker, lookback_s);
                                         if have_ref {
                                             match crate::quality::verify_chunk(&canonical.to_string_lossy(), &ref_path.to_string_lossy(), backend, ten_bit, log, cancelled, registry, &wd, vmaf_threads) {
                                                 Ok(sc) => {
@@ -1282,7 +1344,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     let will_encode = best_enc.is_none();
                     if best_enc.is_none() {
                         // Reference segment must exist before the first verification.
-                        let _have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024 || extract_reference(input, r.start_idx, r.end_idx, ref_path.clone(), log, cancelled, registry, threads_per_worker);
+                        let _have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024 || extract_reference(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), ref_path.clone(), log, cancelled, registry, threads_per_worker, lookback_s);
                         // Warm-start the initial CRF from the rolling mean of recent winning CRFs, blended
                         // with this chunk's relative scene-complexity offset vs. the base CRF.
                         let base_crf = quality_to_crf(target_quality) as f64;
@@ -1722,6 +1784,14 @@ pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log
 use std::sync::{Arc, Mutex};
     use super::{ChunkRange, FilmGrainMode};
 
+    fn fixture_input() -> String {
+        crate::test_utils::test_video().to_string_lossy().into_owned()
+    }
+
+    fn fixture_output(stem: &str) -> String {
+        crate::test_utils::temp_output(stem).to_string_lossy().into_owned()
+    }
+
     #[test]
     fn warm_start_crf_and_adaptive_tolerance_work() {
         // CrfHistory: rolling mean computed over the retained window, oldest entries evict first.
@@ -1841,13 +1911,13 @@ use std::sync::{Arc, Mutex};
         let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
             Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
 
-        let input = "G:\\av1test\\tA.mp4";
-        assert!(std::path::Path::new(input).exists(), "short test source '{}' missing", input);
-        let output = "G:\\av1test\\_codegen_test.mkv";
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source '{}' missing", input);
+        let output = fixture_output("_codegen_test.mkv");
 
         // Mirror the app's default target-quality -> CRF mapping.
         let crf = crate::chunk_encode::quality_to_crf(90.0);
-        let ok = crate::chunk_encode::encode_whole_file(input, output, "libsvtav1", crf, &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 0);
+        let ok = crate::chunk_encode::encode_whole_file(&input, &output, "libsvtav1", crf, &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 0);
         let dump = if !ok {
             log.lock().unwrap()
                 .entries
@@ -1860,8 +1930,8 @@ use std::sync::{Arc, Mutex};
         };
         assert!(ok, "encode_whole_file failed (crf={})\n{}", crf, dump);
 
-        let meta = std::fs::metadata(output).expect("output file missing after encode");
-        assert!((meta.len() as u64) > 500_000, "output too small: {} bytes", meta.len());
+        let meta = std::fs::metadata(&output).expect("output file missing after encode");
+        assert!((meta.len() as u64) > 10_000, "output too small: {} bytes", meta.len());
 
         // Full sequential decode of the generated MKV must complete without error — this is
         // the same start-to-finish path a player walks when it 'plays from t=0'.
@@ -1897,10 +1967,10 @@ use std::sync::{Arc, Mutex};
     fn cut_clip_detects_scene_boundaries() {
         let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
             Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
-        let input = "G:\\av1test\\tA.mp4";
-        assert!(std::path::Path::new(input).exists(), "short test source '{}' missing", input);
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source '{}' missing", input);
 
-        let frames = crate::chunk_encode::probe_frames(input, &log, None, None);
+        let frames = crate::chunk_encode::probe_frames(&input, &log, None, None);
         assert!(!frames.is_empty(), "no frames parsed");
 
         // The active detector must now see real per-frame scores (not all-zero),
@@ -1938,8 +2008,8 @@ use std::sync::{Arc, Mutex};
         // ffprobe failed to parse the filter graph and returned zero frames.
         let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
             Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
-        let input = "G:\\av1test\\tA.mp4";
-        assert!(std::path::Path::new(input).exists(), "short test source missing");
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
         let base = std::env::temp_dir().join(format!("chunk_encoder_brackets_{}", std::process::id()));
         if base.exists() { let _ = std::fs::remove_dir_all(&base); }
         std::fs::create_dir_all(&base).unwrap();
@@ -1953,9 +2023,9 @@ use std::sync::{Arc, Mutex};
     #[test]
     fn reproduce_verify_chunk_paths() {
         use std::fs;
-        let input = "G:\\av1test\\tA.mp4";
-        assert!(std::path::Path::new(input).exists(), "short test source missing");
-        let wd_owner = super::new_workdir("G:\\av1test\\_repro_out.mp4");
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
+        let wd_owner = super::new_workdir(&fixture_output("_repro_out.mp4"));
         let wd = wd_owner.path.clone();
         let refp = wd.join("ref_repro_0.mp4");
         let encp = wd.join("enc_repro_0.mp4");
@@ -1964,7 +2034,7 @@ use std::sync::{Arc, Mutex};
         }
         let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
             Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
-        let ok_ref = super::extract_reference(input, 0, 52, refp.clone(), &log, None, None, 1);
+        let ok_ref = super::extract_reference(&input, 0.0, 52, refp.clone(), &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S);
         println!(
             "REF created? {} | ref_exists={}",
             ok_ref,
@@ -1994,10 +2064,10 @@ use std::sync::{Arc, Mutex};
     fn run_chunked_end_to_end_produces_score_and_isolates_temp() {
         let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
             Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
-        let input = "G:\\av1test\\tA.mp4";
-        assert!(std::path::Path::new(input).exists(), "short test source missing");
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
         // Drive scene detection exactly like the GUI/engine path does, then feed real ranges.
-        let analysis = crate::chunk_encode::analyze(input, &log, None, None).expect("pre-analysis failed");
+        let analysis = crate::chunk_encode::analyze(&input, &log, None, None).expect("pre-analysis failed");
         assert!(!analysis.scenes.is_empty(), "expected detected scenes for tA.mp4");
         // Validate the per-scene CRF path the engine now uses (crfs_at_base):
         // length must match scene count and every value stay within [CRF_FLOOR..=CRF_CEIL].
@@ -2015,13 +2085,14 @@ use std::sync::{Arc, Mutex};
             crf: initial_crf,
             duration_s: sc.duration_s,
             grain_level: 0,
+            start_s: sc.start_s,
         }).collect();
         let backend = crate::quality::detect_metric_backend(&log);
-        let output = "G:\\av1test\\_codegen_chunk_e2e.mp4";
-        if std::fs::metadata(output).is_ok() { let _ = std::fs::remove_file(output); }
+        let output = fixture_output("_codegen_chunk_e2e.mp4");
+        if std::fs::metadata(&output).is_ok() { let _ = std::fs::remove_file(&output); }
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         // Source average bitrate (bps) for the min-bitrate-floor check in run_chunked.
-        let src_bps = crate::ffmpeg::probe_stream_info(input, &log, None, None)
+        let src_bps = crate::ffmpeg::probe_stream_info(&input, &log, None, None)
             .map(|s| {
                 if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps }
                 else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration }
@@ -2030,13 +2101,13 @@ use std::sync::{Arc, Mutex};
             .unwrap_or(0.0);
 
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress.clone(), 2, 1, None, None, &[],
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress.clone(), 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
             .collect::<Vec<_>>().join("\n");
         assert!(res.ok, "run_chunked failed (panic-free?)\n{}", dump);
-        assert!(std::fs::metadata(output).is_ok(), "output file missing after chunked encode");
+        assert!(std::fs::metadata(&output).is_ok(), "output file missing after chunked encode");
         // Scores vec must be sized to n and populated — this is the path that previously panicked.
         assert_eq!(res.scores.len(), ranges.len());
         assert!(!res.scores.iter().all(|s| s.is_none()), "no per-chunk VMAF scores recorded");
@@ -2058,10 +2129,10 @@ use std::sync::{Arc, Mutex};
     fn run_chunked_resumes_from_cached_chunks() {
         let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
             Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
-        let input = "G:\\av1test\\tA.mp4";
-        assert!(std::path::Path::new(input).exists(), "short test source missing");
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
         // Drive scene detection exactly like the GUI/engine path does.
-        let analysis = crate::chunk_encode::analyze(input, &log, None, None).expect("pre-analysis failed");
+        let analysis = crate::chunk_encode::analyze(&input, &log, None, None).expect("pre-analysis failed");
         assert!(!analysis.scenes.is_empty(), "expected detected scenes for tA.mp4");
         let initial_crf = crate::chunk_encode::quality_to_crf(90.0);
         let ranges: Vec<ChunkRange> = analysis.scenes.iter().map(|sc| ChunkRange {
@@ -2070,11 +2141,12 @@ use std::sync::{Arc, Mutex};
             crf: initial_crf,
             duration_s: sc.duration_s,
             grain_level: 0,
+            start_s: sc.start_s,
         }).collect();
         let backend = crate::quality::detect_metric_backend(&log);
-        let output = "G:\\av1test\\_codegen_resume_test.mp4";
-        if std::fs::metadata(output).is_ok() { let _ = std::fs::remove_file(output); }
-        let src_bps = crate::ffmpeg::probe_stream_info(input, &log, None, None)
+        let output = fixture_output("_codegen_resume_test.mp4");
+        if std::fs::metadata(&output).is_ok() { let _ = std::fs::remove_file(&output); }
+        let src_bps = crate::ffmpeg::probe_stream_info(&input, &log, None, None)
             .map(|s| {
                 if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps }
                 else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration }
@@ -2084,29 +2156,29 @@ use std::sync::{Arc, Mutex};
 
         // Pre-populate the workdir with completed chunks + references, exactly as a previous
         // (cancelled) run would have left them: chunk_{idx}.mp4 / ref_{idx}.mp4.
-        let wd = crate::embed::job_tmp_dir(std::path::Path::new(output));
+        let wd = crate::embed::job_tmp_dir(std::path::Path::new(&output));
         std::fs::create_dir_all(&wd).ok();
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let refp = wd.join(format!("ref_{i}.mp4"));
-            assert!(super::extract_reference(input, r.start_idx, r.end_idx, refp.clone(), &log, None, None, 1), "pre-reference failed for chunk {i}");
+            assert!(super::extract_reference(&input, r.start_s, r.end_idx.saturating_sub(r.start_idx), refp.clone(), &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S), "pre-reference failed for chunk {i}");
             assert!(super::encode_one(&refp.to_string_lossy(), "libsvtav1", initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false), "pre-encode failed for chunk {i}");
             assert!(std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0) > 1024, "cached chunk too small");
         }
         // Write the matching job-state fingerprint so the resume run keeps (rather than clears) the cache.
-        let state = super::current_job_state(input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
+        let state = super::current_job_state(&input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
         let _ = std::fs::write(wd.join("state.json"), serde_json::to_string_pretty(&state.to_json()).unwrap());
 
         // Second run over the same ranges must resume from the cached chunks and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
             .collect::<Vec<_>>().join("\n");
         assert!(res.ok, "resume run failed\n{}", dump);
-        assert!(std::fs::metadata(output).is_ok(), "output file missing after resume run");
+        assert!(std::fs::metadata(&output).is_ok(), "output file missing after resume run");
         let resume_lines = dump.lines().filter(|l| l.contains("Resuming from cached chunk")).count();
         assert_eq!(resume_lines, ranges.len(), "expected resume from every cached chunk, got {}/{}", resume_lines, ranges.len());
         // Full sequential decode of the joined output (same start-to-finish path a player walks).
@@ -2128,7 +2200,7 @@ use std::sync::{Arc, Mutex};
         // state.json must survive a serialize/deserialize round-trip with the completed_chunks
         // ledger intact — this is what makes instant resume work across runs.
         let mut state = super::current_job_state(
-            "G:\\av1test\\tA.mp4", "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
+            &fixture_input(), "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
         state.completed_chunks.insert(0, super::VerifiedChunk { file_size: 12345, frames: 48, mean_score: 91.5, p5_score: 70.0, crf: 26.0, grain_level: 12 });
         let json = serde_json::to_string_pretty(&state).unwrap();
         let parsed: super::JobState = serde_json::from_str(&json).expect("deserialization failed");
@@ -2148,10 +2220,10 @@ use std::sync::{Arc, Mutex};
     fn run_chunked_instant_resume_from_state_json() {
         let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
             Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
-        let input = "G:\\av1test\\tA.mp4";
-        assert!(std::path::Path::new(input).exists(), "short test source missing");
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
         // Drive scene detection exactly like the GUI/engine path does.
-        let analysis = crate::chunk_encode::analyze(input, &log, None, None).expect("pre-analysis failed");
+        let analysis = crate::chunk_encode::analyze(&input, &log, None, None).expect("pre-analysis failed");
         assert!(!analysis.scenes.is_empty(), "expected detected scenes for tA.mp4");
         let initial_crf = crate::chunk_encode::quality_to_crf(90.0);
         let ranges: Vec<ChunkRange> = analysis.scenes.iter().map(|sc| ChunkRange {
@@ -2160,11 +2232,12 @@ use std::sync::{Arc, Mutex};
             crf: initial_crf,
             duration_s: sc.duration_s,
             grain_level: 0,
+            start_s: sc.start_s,
         }).collect();
         let backend = crate::quality::detect_metric_backend(&log);
-        let output = "G:\\av1test\\_codegen_instant_resume_test.mp4";
-        if std::fs::metadata(output).is_ok() { let _ = std::fs::remove_file(output); }
-        let src_bps = crate::ffmpeg::probe_stream_info(input, &log, None, None)
+        let output = fixture_output("_codegen_instant_resume_test.mp4");
+        if std::fs::metadata(&output).is_ok() { let _ = std::fs::remove_file(&output); }
+        let src_bps = crate::ffmpeg::probe_stream_info(&input, &log, None, None)
             .map(|s| {
                 if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps }
                 else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration }
@@ -2174,16 +2247,16 @@ use std::sync::{Arc, Mutex};
 
         // Pre-encode every chunk (no references needed — instant resume skips those) and record each
         // in the job-state ledger with its real on-disk size + expected frame count.
-        let wd = crate::embed::job_tmp_dir(std::path::Path::new(output));
+        let wd = crate::embed::job_tmp_dir(std::path::Path::new(&output));
         std::fs::create_dir_all(&wd).ok();
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let refp = wd.join(format!("ref_{i}.mp4"));
-            assert!(super::extract_reference(input, r.start_idx, r.end_idx, refp.clone(), &log, None, None, 1), "pre-reference failed for chunk {i}");
+            assert!(super::extract_reference(&input, r.start_s, r.end_idx.saturating_sub(r.start_idx), refp.clone(), &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S), "pre-reference failed for chunk {i}");
             assert!(super::encode_one(&refp.to_string_lossy(), "libsvtav1", initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false), "pre-encode failed for chunk {i}");
             assert!(std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0) > 1024, "cached chunk too small");
         }
-        let mut state = super::current_job_state(input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
+        let mut state = super::current_job_state(&input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let size = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
@@ -2196,13 +2269,13 @@ use std::sync::{Arc, Mutex};
         // VMAF verification) and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
             .collect::<Vec<_>>().join("\n");
         assert!(res.ok, "instant-resume run failed\n{}", dump);
-        assert!(std::fs::metadata(output).is_ok(), "output file missing after instant-resume run");
+        assert!(std::fs::metadata(&output).is_ok(), "output file missing after instant-resume run");
         let instant_lines = dump.lines().filter(|l| l.contains("instant resume from state.json")).count();
         assert_eq!(instant_lines, ranges.len(), "expected instant resume for every chunk, got {}/{}", instant_lines, ranges.len());
         // No chunk should fall through to the verify-based resume path on a clean instant resume.
@@ -2217,9 +2290,9 @@ use std::sync::{Arc, Mutex};
         // grain bypass produced.
         let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
             Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
-        let input = "G:\\av1test\\tA.mp4";
-        assert!(std::path::Path::new(input).exists(), "short test source missing");
-        let analysis = crate::chunk_encode::analyze(input, &log, None, None).expect("pre-analysis failed");
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
+        let analysis = crate::chunk_encode::analyze(&input, &log, None, None).expect("pre-analysis failed");
         assert!(!analysis.scenes.is_empty(), "expected detected scenes for tA.mp4");
         let initial_crf = crate::chunk_encode::quality_to_crf(90.0);
         let ranges: Vec<ChunkRange> = analysis.scenes.iter().map(|sc| ChunkRange {
@@ -2228,11 +2301,12 @@ use std::sync::{Arc, Mutex};
             crf: initial_crf,
             duration_s: sc.duration_s,
             grain_level: 0,
+            start_s: sc.start_s,
         }).collect();
         let backend = crate::quality::detect_metric_backend(&log);
-        let output = "G:\\av1test\\_codegen_grain_score_test.mp4";
-        if std::fs::metadata(output).is_ok() { let _ = std::fs::remove_file(output); }
-        let src_bps = crate::ffmpeg::probe_stream_info(input, &log, None, None)
+        let output = fixture_output("_codegen_grain_score_test.mp4");
+        if std::fs::metadata(&output).is_ok() { let _ = std::fs::remove_file(&output); }
+        let src_bps = crate::ffmpeg::probe_stream_info(&input, &log, None, None)
             .map(|s| {
                 if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps }
                 else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration }
@@ -2242,7 +2316,7 @@ use std::sync::{Arc, Mutex};
 
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2270,9 +2344,9 @@ use std::sync::{Arc, Mutex};
         // persisted, so the overall video average never feeds 0.0.
         let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
             Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
-        let input = "G:\\av1test\\tA.mp4";
-        assert!(std::path::Path::new(input).exists(), "short test source missing");
-        let analysis = crate::chunk_encode::analyze(input, &log, None, None).expect("pre-analysis failed");
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
+        let analysis = crate::chunk_encode::analyze(&input, &log, None, None).expect("pre-analysis failed");
         assert!(!analysis.scenes.is_empty(), "expected detected scenes for tA.mp4");
         let initial_crf = crate::chunk_encode::quality_to_crf(90.0);
         let ranges: Vec<ChunkRange> = analysis.scenes.iter().map(|sc| ChunkRange {
@@ -2281,11 +2355,12 @@ use std::sync::{Arc, Mutex};
             crf: initial_crf,
             duration_s: sc.duration_s,
             grain_level: 0,
+            start_s: sc.start_s,
         }).collect();
         let backend = crate::quality::detect_metric_backend(&log);
-        let output = "G:\\av1test\\_codegen_legacy_zero_resume_test.mp4";
-        if std::fs::metadata(output).is_ok() { let _ = std::fs::remove_file(output); }
-        let src_bps = crate::ffmpeg::probe_stream_info(input, &log, None, None)
+        let output = fixture_output("_codegen_legacy_zero_resume_test.mp4");
+        if std::fs::metadata(&output).is_ok() { let _ = std::fs::remove_file(&output); }
+        let src_bps = crate::ffmpeg::probe_stream_info(&input, &log, None, None)
             .map(|s| {
                 if s.avg_bitrate_bps > 0.0 { s.avg_bitrate_bps }
                 else if s.duration > 0.0 { (s.size_bytes as f64 * 8.0) / s.duration }
@@ -2295,16 +2370,16 @@ use std::sync::{Arc, Mutex};
 
         // Pre-encode every chunk plus its reference (as a cancelled run would leave them), then write
         // the job-state ledger with legacy 0.0 scores but correct sizes/frames.
-        let wd = crate::embed::job_tmp_dir(std::path::Path::new(output));
+        let wd = crate::embed::job_tmp_dir(std::path::Path::new(&output));
         std::fs::create_dir_all(&wd).ok();
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let refp = wd.join(format!("ref_{i}.mp4"));
-            assert!(super::extract_reference(input, r.start_idx, r.end_idx, refp.clone(), &log, None, None, 1), "pre-reference failed for chunk {i}");
+            assert!(super::extract_reference(&input, r.start_s, r.end_idx.saturating_sub(r.start_idx), refp.clone(), &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S), "pre-reference failed for chunk {i}");
             assert!(super::encode_one(&refp.to_string_lossy(), "libsvtav1", initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false), "pre-encode failed for chunk {i}");
             assert!(std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0) > 1024, "cached chunk too small");
         }
-        let mut state = super::current_job_state(input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false);
+        let mut state = super::current_job_state(&input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false);
         for (i, r) in ranges.iter().enumerate() {
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let size = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
@@ -2317,7 +2392,7 @@ use std::sync::{Arc, Mutex};
         // re-persisted with a real score.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            input, output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[],
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2388,6 +2463,62 @@ use std::sync::{Arc, Mutex};
         let joined = params.join(" ");
         assert!(joined.contains("film-grain=5"), "enabled grain must override preset film-grain: {}", joined);
         assert!(!joined.contains("film-grain=3"), "old preset film-grain=3 must be replaced: {}", joined);
+    }
+
+    #[test]
+    fn auto_worker_count_scales_with_resolution_and_threads() {
+        // HD (< 2160p): more threads means more workers, capped at 6.
+        assert_eq!(super::auto_worker_count(0, 1080), 1);
+        assert_eq!(super::auto_worker_count(4, 1080), 1);
+        assert_eq!(super::auto_worker_count(5, 1080), 2);
+        assert_eq!(super::auto_worker_count(7, 1080), 2);
+        assert_eq!(super::auto_worker_count(9, 1080), 3);
+        assert_eq!(super::auto_worker_count(11, 1080), 3);
+        assert_eq!(super::auto_worker_count(14, 1080), 3);
+        assert_eq!(super::auto_worker_count(15, 1080), 4);
+        assert_eq!(super::auto_worker_count(16, 1080), 4);
+        assert_eq!(super::auto_worker_count(24, 1080), 4);
+        assert_eq!(super::auto_worker_count(32, 1080), 6);
+        // 4K (>= 2160p): fewer, heavier workers.
+        assert_eq!(super::auto_worker_count(0, 2160), 1);
+        assert_eq!(super::auto_worker_count(4, 2160), 1);
+        assert_eq!(super::auto_worker_count(7, 2160), 1);
+        assert_eq!(super::auto_worker_count(8, 2160), 1);
+        assert_eq!(super::auto_worker_count(9, 2160), 2);
+        assert_eq!(super::auto_worker_count(11, 2160), 2);
+        assert_eq!(super::auto_worker_count(16, 2160), 2);
+        assert_eq!(super::auto_worker_count(17, 2160), 3);
+        assert_eq!(super::auto_worker_count(24, 2160), 3);
+        assert_eq!(super::auto_worker_count(32, 2160), 4);
+        // The result must always be within the UI worker options.
+        for threads in [0usize, 4, 7, 11, 16, 32] {
+            for height in [720u32, 1080, 2160, 4320] {
+                let w = super::auto_worker_count(threads, height);
+                assert!([0usize, 1, 2, 3, 4, 6, 8].contains(&w), "worker count {w} not in allowed options (threads={threads}, height={height})");
+            }
+        }
+    }
+
+    #[test]
+    fn svtav1_params_enable_tune_zero_and_qm() {
+        // No preset params: tune=0/enable-qm=1/qm-min=0 must be present exactly once.
+        let params = super::svtav1_params(&[], 4, &crate::ffmpeg::HdrMetadata::default(), 0, false);
+        let joined = params.join(" ");
+        assert!(joined.contains("tune=0"), "tune=0 missing: {}", joined);
+        assert!(joined.contains("enable-qm=1"), "enable-qm=1 missing: {}", joined);
+        assert!(joined.contains("qm-min=0"), "qm-min=0 missing: {}", joined);
+        assert_eq!(joined.matches("tune=").count(), 1, "tune=0 must appear exactly once: {}", joined);
+        assert_eq!(joined.matches("enable-qm=").count(), 1, "enable-qm=1 must appear exactly once: {}", joined);
+        assert_eq!(joined.matches("qm-min=").count(), 1, "qm-min=0 must appear exactly once: {}", joined);
+
+        // With an existing -svtav1-params preset: same-key fragments are replaced, others preserved.
+        let params = super::svtav1_params(&["-svtav1-params".into(), "tune=2:film-grain=5".into()], 4, &crate::ffmpeg::HdrMetadata::default(), 0, false);
+        let joined = params.join(" ");
+        assert!(joined.contains("tune=0"), "preset tune=2 must be replaced by tune=0: {}", joined);
+        assert!(!joined.contains("tune=2"), "stale tune=2 must be removed: {}", joined);
+        assert!(joined.contains("film-grain=5"), "existing film-grain=5 must be preserved: {}", joined);
+        assert!(joined.contains("enable-qm=1"), "enable-qm=1 missing: {}", joined);
+        assert!(joined.contains("qm-min=0"), "qm-min=0 missing: {}", joined);
     }
 
     #[test]
@@ -2465,17 +2596,18 @@ use std::sync::{Arc, Mutex};
         std::fs::write(&ref1, vec![1u8; 3000]).unwrap();
 
         let ranges = vec![
-            ChunkRange { start_idx: 0, end_idx: 10, crf: 30, duration_s: 1.0, grain_level: 0 },
-            ChunkRange { start_idx: 10, end_idx: 20, crf: 30, duration_s: 1.0, grain_level: 0 },
-            ChunkRange { start_idx: 20, end_idx: 30, crf: 30, duration_s: 1.0, grain_level: 0 },
+            ChunkRange { start_idx: 0, end_idx: 10, crf: 30, duration_s: 1.0, grain_level: 0, start_s: 0.0 },
+            ChunkRange { start_idx: 10, end_idx: 20, crf: 30, duration_s: 1.0, grain_level: 0, start_s: 1.0 },
+            ChunkRange { start_idx: 20, end_idx: 30, crf: 30, duration_s: 1.0, grain_level: 0, start_s: 2.0 },
         ];
-        let job_state = super::current_job_state("G:\\av1test\\tA.mp4", "libsvtav1", &[], 90.0, super::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
+        let job_state = super::current_job_state(&fixture_input(), "libsvtav1", &[], 90.0, super::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
         let mut job_state = job_state;
         job_state.completed_chunks.insert(0, super::VerifiedChunk { file_size: 2000, frames: 10, mean_score: 90.0, p5_score: 80.0, crf: 30.0, grain_level: 0 });
         let job_state = Arc::new(Mutex::new(job_state));
         let log: crate::ffmpeg::CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
 
-        let extracted = super::pre_extract_references("G:\\av1test\\tA.mp4", &ranges, &base, &job_state, &log, None, None, 1);
+        let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(3)));
+        let extracted = super::pre_extract_references(&fixture_input(), &ranges, &base, &job_state, &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S, progress);
         assert_eq!(extracted, 1, "only chunk 2's reference should be newly extracted (got {extracted})");
         assert!(!base.join("ref_0.mp4").exists(), "trusted chunk 0 must not get a new reference");
         assert!(base.join("ref_1.mp4").exists(), "existing reference for chunk 1 must be reused");
@@ -2487,7 +2619,7 @@ use std::sync::{Arc, Mutex};
     #[test]
     fn reference_extraction_args_use_two_stage_fast_seek() {
         let out = std::path::PathBuf::from("ref_2.mp4");
-        let args = super::reference_extraction_args("in.mp4", 20, 30, 24.0, 1, &out);
+        let args = super::reference_extraction_args("in.mp4", 0.833333, 10, 10.0, 1, &out);
         let joined = args.join(" ");
         // Exactly two -ss flags: the coarse (input-side, container-index) seek must precede -i,
         // the fine (output-side) seek must follow it.
@@ -2506,17 +2638,17 @@ use std::sync::{Arc, Mutex};
     #[test]
     fn reference_extraction_args_seek_calculation() {
         let out = std::path::PathBuf::from("ref_3.mp4");
-        // Frame 100 at 30 fps is t=3.3333s: the coarse seek clamps to 0 and the fine seek covers
-        // the whole offset.
-        let args = super::reference_extraction_args("in.mp4", 100, 130, 30.0, 4, &out);
+        // The chunk starts at t=3.333333s and the lookback (10.0s) exceeds that, so the coarse seek
+        // clamps to 0 and the fine seek covers the whole offset.
+        let args = super::reference_extraction_args("in.mp4", 3.333333, 30, 10.0, 4, &out);
         let joined = args.join(" ");
         assert!(joined.contains("-ss 0.000000"), "coarse seek must clamp to 0 for early chunks: {}", joined);
         assert!(joined.contains("-ss 3.333333"), "fine seek must be exact: {}", joined);
         assert!(joined.contains("-frames:v 30"), "frame count must be requested: {}", joined);
-        // Frame 1000 at 25 fps is t=40s: coarse seek jumps to t-5s, fine seek stays 5s.
-        let args = super::reference_extraction_args("in.mp4", 1000, 1030, 25.0, 4, &out);
+        // The chunk starts at t=40s: coarse seek jumps to t-10s, fine seek stays 10s.
+        let args = super::reference_extraction_args("in.mp4", 40.0, 30, 10.0, 4, &out);
         let joined = args.join(" ");
-        assert!(joined.contains("-ss 35.000000"), "coarse seek must be start-5s: {}", joined);
-        assert!(joined.contains("-ss 5.000000"), "fine seek must be the remaining offset: {}", joined);
+        assert!(joined.contains("-ss 30.000000"), "coarse seek must be start-lookback: {}", joined);
+        assert!(joined.contains("-ss 10.000000"), "fine seek must be the remaining offset: {}", joined);
     }
 }

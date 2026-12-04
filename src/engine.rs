@@ -59,6 +59,7 @@ pub fn run_workflow(
     preset_idx: usize,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
     registry: Option<&crate::ffmpeg::ProcessRegistry>,
+    seek_lookback_s: f64,
 ) -> EngineResult {
     // 1. Probe source (for display + fallback duration).
     let src = ffmpeg::probe_stream_info(input, log, cancelled, registry);
@@ -74,6 +75,18 @@ pub fn run_workflow(
 
     // Probe HDR (PQ/HLG) colorimetry so we can force 10-bit and propagate metadata downstream.
     let hdr = ffmpeg::probe_hdr(input, log, cancelled, registry);
+
+    // Auto workers: when the caller requests workers == 0, resolve a resolution-aware worker
+    // count from the available CPU threads and the source height.
+    let workers = if workers == 0 {
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let h = src.as_ref().map(|s| s.height).unwrap_or(0);
+        let resolved = chunk_encode::auto_worker_count(threads, h);
+        crate::ffmpeg::log_push(log, format!("[SETUP] workers=auto->{} ({} threads, {})", resolved, threads, chunk_encode::resolution_label(h)));
+        resolved
+    } else {
+        workers
+    };
 
     // MP4 container compatibility: when the output is MP4/M4V and the source carries codecs MP4
     // cannot store natively, warn that those streams may be converted or dropped on remux.
@@ -153,7 +166,7 @@ pub fn run_workflow(
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            match crate::quality::verify_chunk(output, input, backend, ten_bit, log, cancelled, registry, vcwd.as_path(), chunk_encode::physical_core_count().clamp(1, 2)) {
+            match crate::quality::verify_chunk(output, input, backend, ten_bit, log, cancelled, registry, vcwd.as_path(), chunk_encode::physical_core_count().clamp(1, 4)) {
                 Ok(sc) => { quality.mean = sc.mean; quality.percentile5 = sc.p5; },
                 Err(e) => crate::ffmpeg::log_push(log, format!("[VERIFY] whole-file check failed: {}", e)),
             }
@@ -170,14 +183,14 @@ pub fn run_workflow(
          let scene_crfs: Vec<u32> = analysis.crfs_at_base(initial_crf as f64);
           let ranges: Vec<chunk_encode::ChunkRange> = analysis.scenes.iter()
               .zip(scene_crfs.iter())
-              .map(|(sc, crf)| chunk_encode::ChunkRange { start_idx: sc.start_idx, end_idx: sc.end_idx, crf: *crf, duration_s: sc.duration_s, grain_level: 0 })
+               .map(|(sc, crf)| chunk_encode::ChunkRange { start_idx: sc.start_idx, end_idx: sc.end_idx, crf: *crf, duration_s: sc.duration_s, grain_level: 0, start_s: sc.start_s })
               .collect();
          scene_crf = scene_crfs.clone();
 
          crate::ffmpeg::log_push(log, "[PHASE] Encoding & checking scenes".to_string());
          { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding & checking scenes".into(); }
             let res = chunk_encode::run_chunked(
-                  input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args,
+                  input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s,
             );
         if res.ok {
             ok_passes += 1;
