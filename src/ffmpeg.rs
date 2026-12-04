@@ -270,6 +270,15 @@ impl LiveProgress {
     }
 }
 
+/// Estimated remaining time until every queued file is expected to finish, derived while a file is
+/// still encoding from the active file's projected total duration (elapsed + file ETA) times the
+/// number of still-pending items, plus the active file's own remaining ETA. Keeping this estimate
+/// lets the "Queue ETA" indicator stay non-zero for the first active file of a run (before any item
+/// has completed) instead of showing 00:00.
+pub fn estimated_queue_eta(elapsed_secs: f64, file_eta_secs: f64, remaining_pending: usize) -> f64 {
+    (elapsed_secs + file_eta_secs) * remaining_pending as f64 + file_eta_secs
+}
+
 /// HDR (PQ / HLG) metadata probed from the source stream. Missing fields are `None`.
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct HdrMetadata {

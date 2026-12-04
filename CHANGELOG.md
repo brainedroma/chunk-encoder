@@ -1,6 +1,16 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.73`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.74`).
+
+## v0.74 (2026-12-04)
+
+### New features
+- **OS-synced theme with explicit override.** A new "Theme" control in the console toolbar cycles between Auto, Dark and Light. "Auto" follows the operating system's color preference at runtime; "Dark" and "Light" force a fixed theme. The choice is persisted to settings.json as `theme` (`"auto"`, `"dark"` or `"light"`), replacing the legacy `theme_dark` boolean which is still read for backward compatibility.
+
+### Changed
+- **Queue ETA stays meaningful during the first active file.** Previously, "Queue ETA" on the progress bar showed 00:00 while the first file of a run was still encoding (no item had completed yet, so the worker's queue estimate was not populated). It now falls back to an estimate derived from the active file's projected duration and the number of pending items, so it remains useful throughout the whole run.
+- **Consistent per-file quality summary in the queue.** Completed queue rows now render their mean and p5 (worst-frame) scores through a single shared formatter, producing `<metric>=<mean> p5=<p5>` (e.g. `VMAF=96.10 p5=93.85`) in both the success and fallback code paths.
+- **User manuals regenerated and bundled.** The Italian and English user manuals are regenerated to document the new controls (theme, audio, min-bitrate, save log, hide FFmpeg commands, stop-after-current, the 7-tier preset and worker options), and the release ZIPs now ship the manuals together with the CHANGELOG alongside the executable.
 
 ## v0.73 (2026-12-04)
 

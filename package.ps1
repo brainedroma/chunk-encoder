@@ -160,7 +160,7 @@ $defaultSettings = @{
     ten_bit = $true
     floor_enabled = $false
     floor_pct = 60.0
-    theme_dark = $false
+    theme = "auto"
     batch_output_dir = ""
     work_dir = ""
     add_av1_suffix = $false
@@ -169,6 +169,19 @@ $defaultSettings = @{
 } | ConvertTo-Json
 Set-Content -Path (Join-Path $WinStage "settings.json") -Value $defaultSettings
 Set-Content -Path (Join-Path $LinuxStage "settings.json") -Value $defaultSettings
+
+# Ship the user manuals and changelog inside every release zip; regenerate the manuals if missing.
+if (-not (Test-Path (Join-Path $Root "manual-it.pdf")) -or -not (Test-Path (Join-Path $Root "manual-en.pdf"))) {
+    Write-Host "Regenerating user manuals via make_manual.py ..."
+    python (Join-Path $Root "make_manual.py") 2>&1 | Out-Null
+}
+foreach ($m in @("manual-it.pdf", "manual-en.pdf")) {
+    if (-not (Test-Path (Join-Path $Root $m))) { throw "Manual not found after generation: $m" }
+    Copy-Item (Join-Path $Root $m) (Join-Path $WinStage $m) -Force
+    Copy-Item (Join-Path $Root $m) (Join-Path $LinuxStage $m) -Force
+}
+Copy-Item (Join-Path $Root "CHANGELOG.md") (Join-Path $WinStage "CHANGELOG.md") -Force
+Copy-Item (Join-Path $Root "CHANGELOG.md") (Join-Path $LinuxStage "CHANGELOG.md") -Force
 
 Write-Host "=== [4/5] Verifying staging ..."
 if ((Get-Item (Join-Path $WinStage "chunk-encoder.exe")).Length -le 0) { throw "Windows executable is empty" }

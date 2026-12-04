@@ -241,13 +241,24 @@ struct SavedPrefs {
     ten_bit: bool,
     floor_enabled: bool,
     floor_pct: f32,
-    theme_dark: bool,
+    theme_mode: ThemeMode,
     batch_output_dir: String,
     add_av1_suffix: bool,
     skip_existing: bool,
     save_log: bool,
     hide_ffmpeg_cmds: bool,
     audio_codec_idx: usize,
+}
+
+/// Theme selection for the window. `Auto` follows the operating system's preferred color scheme at
+/// runtime; `Dark` / `Light` force a fixed theme regardless of the OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Auto,
+    Dark,
+    Light,
 }
 
 fn load_settings() -> Option<SavedPrefs> {
@@ -273,7 +284,19 @@ fn load_settings() -> Option<SavedPrefs> {
         ten_bit: v.get("ten_bit").and_then(|x| x.as_bool()).unwrap_or(true),
         floor_enabled: v.get("floor_enabled").and_then(|x| x.as_bool()).unwrap_or(false),
         floor_pct: v.get("floor_pct").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(60.0).clamp(10.0, 100.0),
-        theme_dark: v.get("theme_dark").and_then(|x| x.as_bool()).unwrap_or(false),
+        theme_mode: match v.get("theme") {
+            Some(t) => match t.as_str().map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("auto") => ThemeMode::Auto,
+                Some("dark") => ThemeMode::Dark,
+                Some("light") => ThemeMode::Light,
+                _ => ThemeMode::Auto,
+            },
+            None => match v.get("theme_dark").and_then(|x| x.as_bool()) {
+                Some(true) => ThemeMode::Dark,
+                Some(false) => ThemeMode::Light,
+                None => ThemeMode::Auto,
+            },
+        },
         batch_output_dir: v.get("batch_output_dir").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
         // Read the new "add_av1_suffix" key, falling back to the legacy "keep_av1_suffix" for old settings.json files.
         add_av1_suffix: v.get("add_av1_suffix").and_then(|x| x.as_bool())
@@ -300,7 +323,7 @@ fn save_settings(p: &SavedPrefs) {
         "ten_bit": p.ten_bit,
         "floor_enabled": p.floor_enabled,
         "floor_pct": p.floor_pct,
-        "theme_dark": p.theme_dark,
+        "theme": serde_json::to_value(&p.theme_mode).unwrap_or(serde_json::Value::String("auto".into())),
         "batch_output_dir": p.batch_output_dir,
         "add_av1_suffix": p.add_av1_suffix,
         "skip_existing": p.skip_existing,
@@ -558,6 +581,7 @@ pub struct Av1App {
     floor_enabled: bool,
     floor_pct: f32,
     theme_dark: bool,
+    theme_mode: ThemeMode,
     preset_idx: usize,
     workers: usize,
     output_is_auto: bool,
@@ -623,17 +647,17 @@ impl Av1App {
         // Restore persisted UI settings from settings.json next to the executable (if present).
         let saved = load_settings();
         let (encoder_idx, format_idx, target_quality, film_grain_mode, film_grain_level, ten_bit, floor_enabled, floor_pct,
-            theme_dark, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, save_log, hide_ffmpeg_cmds, audio_codec_idx, saved_prefs) =
+            theme_mode, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, save_log, hide_ffmpeg_cmds, audio_codec_idx, saved_prefs) =
             match saved {
                 Some(p) => {
                     let batch_output_dir = if p.batch_output_dir.is_empty() { None } else { Some(PathBuf::from(p.batch_output_dir.clone())) };
                     (p.encoder_idx, p.format_idx, p.target_quality, p.film_grain_mode, p.film_grain_level, p.ten_bit, p.floor_enabled,
-                        p.floor_pct, p.theme_dark, p.preset_idx, p.workers,
+                        p.floor_pct, p.theme_mode, p.preset_idx, p.workers,
                         batch_output_dir, p.add_av1_suffix, p.skip_existing, p.save_log, p.hide_ffmpeg_cmds, p.audio_codec_idx, p,
                     )
                 }
                 None => (
-                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, false, 2, 0, None, false, true, false, false, 0,
+                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, 2, 0, None, false, true, false, false, 0,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
@@ -646,7 +670,7 @@ impl Av1App {
                         ten_bit: true,
                         floor_enabled: false,
                         floor_pct: 60.0,
-                        theme_dark: false,
+                        theme_mode: ThemeMode::Auto,
                         batch_output_dir: String::new(),
                         add_av1_suffix: false,
                         skip_existing: true,
@@ -683,7 +707,8 @@ impl Av1App {
             ten_bit,
             floor_enabled,
             floor_pct,
-            theme_dark,
+            theme_mode,
+            theme_dark: matches!(theme_mode, ThemeMode::Dark),
             preset_idx,
             workers,
             output_is_auto: true,
@@ -1009,6 +1034,13 @@ impl Av1App {
         }
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
             let ctx = &ui.ctx();
+            // Resolve the effective theme each frame: in Auto mode follow the OS color preference,
+            // otherwise apply the explicitly selected fixed theme.
+            self.theme_dark = match self.theme_mode {
+                ThemeMode::Auto => ctx.system_theme() == Some(egui::Theme::Dark),
+                ThemeMode::Dark => true,
+                ThemeMode::Light => false,
+            };
             ctx.set_theme(if self.theme_dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
             // Apply the per-theme visual overrides on top of egui's defaults (must follow set_theme).
             ctx.set_visuals(custom_visuals(self.theme_dark));
@@ -1025,7 +1057,7 @@ impl Av1App {
                 ten_bit: self.ten_bit,
                 floor_enabled: self.floor_enabled,
                 floor_pct: self.floor_pct,
-                theme_dark: self.theme_dark,
+                theme_mode: self.theme_mode,
                 batch_output_dir: self.batch_output_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
                 add_av1_suffix: self.add_av1_suffix,
                 skip_existing: self.skip_existing,
@@ -1517,6 +1549,15 @@ impl Av1App {
         } else {
             String::new()
         };
+        // While a file is still encoding, prefer the worker-maintained queue ETA; when that has not
+        // yet been populated (first active file of the run), fall back to an estimate derived from
+        // the active file's projected total duration so "Queue ETA" never shows 00:00.
+        let remaining_pending = self.queue.lock().unwrap().iter().filter(|it| matches!(it.status, QueueStatus::Pending)).count();
+        let queue_eta = if queue_eta_secs > 0.0 {
+            queue_eta_secs
+        } else {
+            crate::ffmpeg::estimated_queue_eta(elapsed_secs, p.eta_secs, remaining_pending)
+        };
         let status = if finished {
             if phase == "Cancelled" {
                 // Cancelled: show the real fraction of chunks completed before Cancel (no jump to 100%).
@@ -1529,7 +1570,7 @@ impl Av1App {
             }
         } else if busy && total > 0 {
             if total_files > 1 {
-                format!("{}[File {}/{}] {:.0}% — {}/{} chunks | Elapsed: {} | File ETA: {} | Queue ETA: {}", phase_prefix, current_file, total_files, frac * 100.0, completed, total, fmt_duration(elapsed_secs), fmt_duration(p.eta_secs), fmt_duration(queue_eta_secs))
+                format!("{}[File {}/{}] {:.0}% — {}/{} chunks | Elapsed: {} | File ETA: {} | Queue ETA: {}", phase_prefix, current_file, total_files, frac * 100.0, completed, total, fmt_duration(elapsed_secs), fmt_duration(p.eta_secs), fmt_duration(queue_eta))
             } else {
                 format!("{}{:.0}% — {}/{} chunks (Last VMAF: {:.1} | Elapsed: {} | ETA: {})", phase_prefix, frac * 100.0, completed, total, last_score.unwrap_or(0.0), fmt_duration(elapsed_secs), fmt_duration(p.eta_secs))
             }
@@ -1761,8 +1802,20 @@ impl Av1App {
                 if h.button("Clear").clicked() { crate::ffmpeg::clear_log(&self.shared_log); h.ctx().request_repaint(); }
             });
             g.with_layout(Layout::right_to_left(Align::TOP), |h| {
-                if h.button(if self.theme_dark {"Dark"} else {"Light"}).clicked() {
-                    self.theme_dark = !self.theme_dark;
+                let mode_label = match self.theme_mode {
+                    ThemeMode::Auto => if self.theme_dark { "Auto (Dark)" } else { "Auto (Light)" },
+                    ThemeMode::Dark => "Dark",
+                    ThemeMode::Light => "Light",
+                };
+                if h.button(mode_label)
+                    .on_hover_text("Cycles the theme: Auto (follows OS) -> Dark -> Light -> Auto.")
+                    .clicked()
+                {
+                    self.theme_mode = match self.theme_mode {
+                        ThemeMode::Auto => ThemeMode::Dark,
+                        ThemeMode::Dark => ThemeMode::Light,
+                        ThemeMode::Light => ThemeMode::Auto,
+                    };
                     h.ctx().request_repaint();
                 }
             });
@@ -1893,9 +1946,9 @@ fn run_queue_worker(
                 (Ok(src), Ok(out)) => {
                     let src_mb = src.len() as f64 / (1024.0 * 1024.0);
                     let out_mb = out.len() as f64 / (1024.0 * 1024.0);
-                    format!("{:.2}->{:.2} MB · {}={:.2} (p5 {:.2})", src_mb, out_mb, metric_label, res.quality.mean, res.quality.percentile5)
+                    format!("{:.2}->{:.2} MB {}", src_mb, out_mb, quality_summary(metric_label.as_str(), res.quality.mean, res.quality.percentile5))
                 }
-                _ => format!("{}={:.2} (p5 {:.2})", metric_label, res.quality.mean, res.quality.percentile5),
+                _ => quality_summary(metric_label.as_str(), res.quality.mean, res.quality.percentile5),
             };
             QueueStatus::Done(summary)
         };
@@ -1989,6 +2042,11 @@ fn install_panic_hook() {
     }));
 }
 
+/// Format the per-file quality summary shown on completed queue rows: `<metric>=<mean> p5=<p5>`.
+fn quality_summary(metric_label: &str, mean: f64, p5: f64) -> String {
+    format!("{}={:.2} p5={:.2}", metric_label, mean, p5)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1999,6 +2057,43 @@ mod tests {
 
     fn fixture_output(stem: &str) -> PathBuf {
         crate::test_utils::temp_output(stem)
+    }
+
+    #[test]
+    fn theme_mode_serializes_lowercase_and_roundtrips() {
+        // Serialization uses lowercase names regardless of the variant.
+        assert_eq!(serde_json::to_string(&ThemeMode::Auto).unwrap(), "\"auto\"");
+        assert_eq!(serde_json::to_string(&ThemeMode::Dark).unwrap(), "\"dark\"");
+        assert_eq!(serde_json::to_string(&ThemeMode::Light).unwrap(), "\"light\"");
+
+        // Deserialization round-trips every variant.
+        assert_eq!(serde_json::from_str::<ThemeMode>("\"auto\"").unwrap(), ThemeMode::Auto);
+        assert_eq!(serde_json::from_str::<ThemeMode>("\"dark\"").unwrap(), ThemeMode::Dark);
+        assert_eq!(serde_json::from_str::<ThemeMode>("\"light\"").unwrap(), ThemeMode::Light);
+
+        // The default mode is Auto (follows the OS preference when nothing is saved).
+        assert_eq!(ThemeMode::default(), ThemeMode::Auto);
+    }
+
+    #[test]
+    fn estimated_queue_eta_stays_positive_for_first_active_file() {
+        use crate::ffmpeg::estimated_queue_eta;
+        // With pending items behind a running file the estimate must be non-zero and strictly
+        // larger than the active file's own remaining ETA.
+        let eta = estimated_queue_eta(60.0, 120.0, 2);
+        assert!(eta > 120.0, "estimate should exceed the active file's own ETA: {}", eta);
+        assert_eq!(eta, 480.0);
+
+        // No pending items left -> the estimate collapses to the active file's own ETA.
+        assert_eq!(estimated_queue_eta(60.0, 120.0, 0), 120.0);
+        // Zero elapsed + zero file ETA yields a zero estimate (nothing left to project).
+        assert_eq!(estimated_queue_eta(0.0, 0.0, 5), 0.0);
+    }
+
+    #[test]
+    fn quality_summary_formats_vmaf_and_p5() {
+        assert_eq!(quality_summary("VMAF", 96.10, 93.85), "VMAF=96.10 p5=93.85");
+        assert_eq!(quality_summary("XPSNR", 75.0, 61.25), "XPSNR=75.00 p5=61.25");
     }
 
     #[test]
@@ -2016,7 +2111,7 @@ mod tests {
             ten_bit: false,
             floor_enabled: true,
             floor_pct: 42.0,
-            theme_dark: true,
+            theme_mode: ThemeMode::Dark,
             batch_output_dir: String::new(),
             add_av1_suffix: true,
             skip_existing: false,
