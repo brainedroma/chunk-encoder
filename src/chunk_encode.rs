@@ -671,6 +671,44 @@ fn reference_extraction_args(input: &str, start_s: f64, frames: usize, lookback_
     ]
 }
 
+/// Build the ffmpeg argument list that extracts one lossless reference clip using exact
+/// frame-accurate seeking: `-i <source> -ss <start_s>` (output-side seek only, no fast input-side
+/// `-ss`) decodes up to `start_s` and lands exactly on the chunk's first frame, staying correct even
+/// when the source container has a keyframe/PTS discontinuity that misaligns the fast two-stage seek.
+fn reference_extraction_args_exact_seek(input: &str, start_s: f64, frames: usize, threads: usize, out: &Path) -> Vec<String> {
+    vec![
+        embed::ffmpeg_path().to_string_lossy().into(),
+        "-hide_banner".into(), "-loglevel".into(), "error".into(),
+        "-y".into(),
+        "-threads".into(), threads.to_string(),
+        "-i".into(), input.into(),
+        "-ss".into(), format!("{start_s:.6}"),
+        "-frames:v".into(), frames.to_string(),
+        "-c:v".into(), "libx264".into(),
+        "-crf".into(), "0".into(),
+        "-preset".into(), "ultrafast".into(),
+        "-an".into(),
+        out.display().to_string(),
+    ]
+}
+
+/// Extract one lossless reference clip with exact frame-accurate decoding (output-side seek only),
+/// used as a fallback when the fast two-stage seek produces an empty or PTS-misaligned reference.
+fn extract_reference_exact_seek(input: &str, start_s: f64, frames: usize, out: PathBuf, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize) -> bool {
+    if !fs::exists(input).unwrap_or(false) || frames == 0 {
+        return false;
+    }
+    let args = reference_extraction_args_exact_seek(input, start_s, frames, threads_per_worker, &out);
+    crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None).0 && fs::exists(&out).unwrap_or(false)
+}
+
+/// A fast two-stage seeked reference is suspect when the initial encoded quality against it is
+/// abnormally low — the signature of a keyframe/PTS discontinuity in the source container that
+/// misaligns the reference relative to the chunk being encoded.
+fn should_reextract_reference(mean: f64, p5: f64) -> bool {
+    mean < 65.0 || p5 < 20.0
+}
+
 /// Pre-extraction of every pending chunk's lossless reference clip (x264 crf 0) so each SVT-AV1
 /// encode decodes a short segment instead of re-decoding the whole source from frame 0: each
 /// pending chunk is extracted with two-stage fast keyframe seeking (container-index seek to a
@@ -1275,6 +1313,8 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     let mut cancelled_mid = false;
                     // Path of the most recent attempt file created in this chunk (for cancel-time cleanup).
                     let mut last_enc: Option<PathBuf> = None;
+                    // Set once this chunk's reference has been re-extracted with exact seek (fallback path).
+                    let mut ref_exact_seek_done = false;
 
                     // Checkpoint/resume: reuse a chunk completed by a previous run instead of
                     // re-encoding it. A chunk recorded in state.json is trusted outright (zero
@@ -1371,6 +1411,14 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     if best_enc.is_none() {
                         // Reference segment must exist before the first verification.
                         let _have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024 || extract_reference(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), ref_path.clone(), log, cancelled, registry, threads_per_worker, lookback_s);
+                        // Fallback: if the fast two-stage seek produced an empty/corrupt reference (0 frames), re-extract it with
+                        // exact frame-accurate decoding so the encode starts from a correctly-aligned reference.
+                        if probe_chunk_frame_count(&ref_path, log).unwrap_or(0) == 0 {
+                            if extract_reference_exact_seek(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), ref_path.clone(), log, cancelled, registry, threads_per_worker) {
+                                crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] empty reference suspected PTS misalignment -> re-extracting ref with exact seek"));
+                            }
+                            ref_exact_seek_done = true;
+                        }
                         // Warm-start the initial CRF from the rolling mean of recent winning CRFs, blended
                         // with this chunk's relative scene-complexity offset vs. the base CRF.
                         let base_crf = quality_to_crf(target_quality) as f64;
@@ -1410,6 +1458,16 @@ Ok(sc) => {
     let met_bits = min_kbps <= 0.0 || kbps >= min_kbps;
     // First-attempt early-exit: accept when the mean is within the adaptive tolerance and the worst-case
     // percentile + bitrate floor are still protected. Retries use the strict acceptance rule.
+    // Fallback: the fast two-stage seek can misalign the reference on a container with a
+    // keyframe/PTS discontinuity, producing an abnormally low initial quality score. Re-extract
+    // this chunk's reference with exact frame-accurate decoding and retry the chunk encode.
+    if !ref_exact_seek_done && should_reextract_reference(m, p) {
+        ref_exact_seek_done = true;
+        if extract_reference_exact_seek(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), ref_path.clone(), log, cancelled, registry, threads_per_worker) {
+            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] low VMAF ({m:.2}) suspected PTS misalignment -> re-extracting ref with exact seek"));
+        }
+        continue;
+    }
     let accepted = would_accept(m, p, met_bits, a, target_quality, tol);
     // (per-attempt mean/p5/bits/accept decision is recorded via log_success/log_retry below)
     if accepted {
@@ -2672,6 +2730,40 @@ use std::sync::{Arc, Mutex};
         assert!(joined.contains("-preset ultrafast"), "ultrafast preset: {}", joined);
         assert!(joined.contains("-an"), "video only: {}", joined);
         assert!(joined.contains("ref_2.mp4"), "output path: {}", joined);
+    }
+
+    #[test]
+    fn reference_extraction_args_use_exact_seek_without_fast_input() {
+        let out = std::path::PathBuf::from("ref_exact.mp4");
+        // Exact-seek extraction must use a single output-side -ss (no fast input-side -ss before -i),
+        // so the first frame lands exactly on start_s even when the container has PTS discontinuities.
+        let args = super::reference_extraction_args_exact_seek("in.mp4", 10.0, 30, 4, &out);
+        let joined = args.join(" ");
+        // Exactly one -ss, and it must come AFTER -i (output-side seek only).
+        let ss_positions: Vec<usize> = args.iter().enumerate().filter(|(_, a)| a.as_str() == "-ss").map(|(i, _)| i).collect();
+        assert_eq!(ss_positions.len(), 1, "single output-side seek expected: {}", joined);
+        let i_pos = args.iter().position(|a| a.as_str() == "-i").unwrap();
+        assert!(ss_positions[0] > i_pos, "-ss must be output-side (after -i): {}", joined);
+        assert!(joined.contains("-ss 10.000000"), "exact seek to the chunk's first frame: {}", joined);
+        assert!(joined.contains("-frames:v 30"), "exact frame count must be requested: {}", joined);
+        assert!(joined.contains("-c:v libx264"), "lossless codec: {}", joined);
+        assert!(joined.contains("-crf 0"), "crf 0: {}", joined);
+        assert!(joined.contains("-preset ultrafast"), "ultrafast preset: {}", joined);
+        assert!(joined.contains("-an"), "video only: {}", joined);
+        assert!(joined.contains("ref_exact.mp4"), "output path: {}", joined);
+    }
+
+    #[test]
+    fn reextract_reference_fallback_trigger_condition() {
+        // The fallback triggers when the initial encoded quality is abnormally low: mean < 65.0 or p5 < 20.0.
+        assert!(super::should_reextract_reference(64.9, 90.0), "low mean alone must trigger");
+        assert!(super::should_reextract_reference(80.0, 19.9), "low p5 alone must trigger");
+        assert!(super::should_reextract_reference(50.0, 10.0), "both low must trigger");
+        assert!(!super::should_reextract_reference(70.0, 80.0), "good score must not trigger");
+        assert!(!super::should_reextract_reference(100.0, 95.0), "strong score must not trigger");
+        // Boundary values: exactly at the thresholds does not trigger (strictly below).
+        assert!(!super::should_reextract_reference(65.0, 65.0), "boundary mean must not trigger");
+        assert!(!super::should_reextract_reference(90.0, 20.0), "boundary p5 must not trigger");
     }
 
     #[test]

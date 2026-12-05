@@ -2,6 +2,11 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.75`).
 
+## v0.76 (2026-12-05)
+
+### Changed
+- **Exact-seek reference fallback on PTS-misaligned chunks.** The fast two-stage (input-side + output-side) seek used to extract each chunk's reference clip can land on the wrong frame — or produce an empty clip — when the source container has a PTS discontinuity or missing keyframes. When that happens, the chunk is now re-encoded once from a frame-accurate reference: the reference is re-extracted using a single exact (output-side) `-ss` with an explicit frame count, and the chunk encode is retried at the same CRF. The fallback is triggered when the extracted reference contains zero frames or when the initial encoded quality score is abnormally low (mean < 65.0 or worst-frame p5 < 20.0), and runs at most once per chunk so it cannot oscillate with the retry loop. Unit tests cover the exact-seek argument generation and the trigger condition.
+
 ## v0.75 (2026-12-05)
 
 ### Changed
