@@ -200,19 +200,12 @@ pub fn run_workflow(
         if res.ok {
             ok_passes += 1;
         }
-        // Aggregate the per-chunk scores into a single overall metric.
-        let mut sum = 0.0f64;
-        let mut minp5 = f64::MAX;
-        let mut cnt = 0usize;
-        for s in &res.scores {
-            if let Some(sc) = s {
-                sum += sc.mean;
-                if sc.p5 < minp5 { minp5 = sc.p5; }
-                cnt += 1;
-            }
-        }
-        quality.mean = if cnt > 0 { sum / cnt as f64 } else { 0.0 };
-        quality.percentile5 = if cnt > 0 { minp5 } else { 0.0 };
+        // Aggregate the per-chunk scores into a single overall metric, weighted by each chunk's frame count so the
+        // final episode VMAF/SSIM reflects the real temporal extent of every promoted chunk (not a uniform average
+        // over chunks or an unweighted minimum).
+        let (agg_mean, agg_p5) = chunk_encode::aggregate_chunk_quality(&res.scores, &ranges);
+        quality.mean = agg_mean;
+        quality.percentile5 = agg_p5;
         for (i, sc) in res.scores.iter().enumerate() {
             let smean = match sc { Some(s) => s.mean, None => 0.0 };
             let sp5 = match sc { Some(s) => s.p5, None => 0.0 };

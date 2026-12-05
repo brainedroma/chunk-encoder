@@ -1,6 +1,11 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.74`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.75`).
+
+## v0.75 (2026-12-05)
+
+### Changed
+- **Episode quality is now a frame-weighted aggregate.** The single overall VMAF/SSIM mean and worst-case p5 reported in the UI and the text report are computed as the frame-count-weighted average across all promoted chunks (each verified frame-exact against its own reference clip), replacing the previous uniform per-chunk average combined with an unweighted minimum. Because every chunk's score is now weighted by how many frames it actually covers, a long low-quality scene correctly pulls the result down instead of being diluted by short high-quality chunks, and the number no longer depends on a redundant whole-file verification pass over the remuxed output. The calculation lives in a dedicated `aggregate_chunk_quality` helper with unit tests for weighted, missing-chunk, and empty inputs.
 
 ## v0.74 (2026-12-04)
 

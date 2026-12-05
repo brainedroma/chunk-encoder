@@ -952,6 +952,32 @@ pub struct ChunkRunResult {
     pub scores: Vec<Option<crate::quality::ChunkScore>>,
 }
 
+/// Frame/duration-weighted aggregate of per-chunk verification scores into a single episode metric.
+/// Each chunk contributes proportionally to its frame count (`end_idx - start_idx`), so the result reflects the real
+/// temporal extent of every promoted chunk rather than a uniform average over chunks or an unweighted minimum.
+/// Returns `(mean, p5)` on the 0..100 scale; `(0.0, 0.0)` when no verified chunk carries frames.
+pub fn aggregate_chunk_quality(scores: &[Option<crate::quality::ChunkScore>], ranges: &[ChunkRange]) -> (f64, f64) {
+    let mut total_frames = 0u64;
+    let mut weighted_mean = 0.0f64;
+    let mut weighted_p5 = 0.0f64;
+    for (i, score) in scores.iter().enumerate() {
+        if i >= ranges.len() { break; }
+        if let Some(sc) = score {
+            let frames = ranges[i].end_idx.saturating_sub(ranges[i].start_idx) as u64;
+            if frames > 0 {
+                total_frames += frames;
+                weighted_mean += sc.mean * frames as f64;
+                weighted_p5 += sc.p5 * frames as f64;
+            }
+        }
+    }
+    if total_frames > 0 {
+        (weighted_mean / total_frames as f64, weighted_p5 / total_frames as f64)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 /// Run the pre-analysis: frame probe + scene detection + complexity + CRF assignment.
 pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Result<ChunkAnalysis, String> {
     let frames = probe_frames(input, log, cancelled, registry);
@@ -2663,5 +2689,40 @@ use std::sync::{Arc, Mutex};
         let joined = args.join(" ");
         assert!(joined.contains("-ss 30.000000"), "coarse seek must be start-lookback: {}", joined);
         assert!(joined.contains("-ss 10.000000"), "fine seek must be the remaining offset: {}", joined);
+    }
+
+    #[test]
+    fn aggregate_chunk_quality_weights_by_frame_count() {
+        use crate::quality::ChunkScore;
+        // Chunk 0 covers 10 frames (0..10) with a strong score; chunk 1 covers 20 frames (10..30) with a weaker
+        // score. The frame-weighted mean must be 70.0, not the unweighted average of (90 + 60) / 2 = 75.0, proving the
+        // result is weighted by each chunk's temporal extent.
+        let scores = vec![
+            Some(ChunkScore { mean: 90.0, p5: 80.0 }),
+            Some(ChunkScore { mean: 60.0, p5: 50.0 }),
+        ];
+        let ranges = vec![
+            ChunkRange { start_idx: 0, end_idx: 10, crf: 30, duration_s: 1.0, grain_level: 0, start_s: 0.0 },
+            ChunkRange { start_idx: 10, end_idx: 30, crf: 30, duration_s: 1.0, grain_level: 0, start_s: 1.0 },
+        ];
+        let (mean, p5) = super::aggregate_chunk_quality(&scores, &ranges);
+        assert!((mean - 70.0).abs() < 1e-9, "weighted mean should be 70.0, got {}", mean);
+        assert!((p5 - 60.0).abs() < 1e-9, "weighted p5 should be 60.0, got {}", p5);
+    }
+
+    #[test]
+    fn aggregate_chunk_quality_ignores_missing_and_zero_frame_chunks() {
+        use crate::quality::ChunkScore;
+        // A None score must not contribute at all; a zero-frame chunk must not divide by zero.
+        let scores = vec![Some(ChunkScore { mean: 90.0, p5: 80.0 }), None];
+        let ranges = vec![
+            ChunkRange { start_idx: 0, end_idx: 10, crf: 30, duration_s: 1.0, grain_level: 0, start_s: 0.0 },
+            ChunkRange { start_idx: 10, end_idx: 20, crf: 30, duration_s: 1.0, grain_level: 0, start_s: 1.0 },
+        ];
+        let (mean, p5) = super::aggregate_chunk_quality(&scores, &ranges);
+        assert!((mean - 90.0).abs() < 1e-9, "only the verified chunk should count, got {}", mean);
+        assert!((p5 - 80.0).abs() < 1e-9, "only the verified chunk should count, got {}", p5);
+
+        assert_eq!(super::aggregate_chunk_quality(&[], &[]), (0.0, 0.0));
     }
 }
