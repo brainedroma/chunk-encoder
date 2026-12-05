@@ -1,6 +1,11 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.75`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.77`).
+
+## v0.77 (2026-12-05)
+
+### Changed
+- **Robust scene detection with low-threshold retry and fixed-chunk fallback.** When the default ffmpeg `scdet` pass finds no hard cuts on a video longer than 20 s, it now retries once at half the threshold to catch soft fades and low-contrast transitions that the default score (≥ 4.0) misses. If that second pass also finds nothing, the video is split into regular 12 s fixed-duration chunks using real frame timestamps instead of falling back to a single monolithic encode. An abnormal scdet exit and a zero-event result are now logged with a short excerpt of ffmpeg stderr so failures are visible. Unit tests cover the fixed-interval boundary calculation, the half-threshold retry, and the stderr excerpt helper.
 
 ## v0.76 (2026-12-05)
 

@@ -81,6 +81,11 @@ pub struct ChunkRange {
 
 const SCORE_THRESHOLD: f64 = 4.0;   // real cuts are high outliers (~>=4); uniform motion stays low
 const MIN_SCENE_SECONDS: f64 = 0.5;
+/// Retry scene detection at half the threshold only when the primary pass found no cuts on a video
+/// longer than this (soft fades / low-contrast animation often register as cuts below the default).
+const SCDET_RETRY_DURATION_S: f64 = 20.0;
+/// Fixed-duration chunk size used when no scene cuts can be detected at all (regular slicing).
+const FIXED_CHUNK_SECONDS: f64 = 12.0;
 /// Default lookback (seconds before a chunk start) used by two-stage fast keyframe seeking when
 /// extracting lossless reference clips.
 pub const DEFAULT_SEEK_LOOKBACK_S: f64 = 10.0;
@@ -362,53 +367,103 @@ fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&Ato
     // default to 0. Run one ffmpeg pass that applies scdet and merge each emitted score
     // onto its frame by timestamp.
     if !frames.is_empty() {
-        let ff = embed::ffmpeg_path();
-        let args: Vec<String> = vec![
-            ff.to_string_lossy().into(),
-            "-hide_banner".into(),
-            "-v".into(), "info".into(),
-            "-i".into(), base.into(),
-            "-vf".into(), format!("scdet=threshold={SCORE_THRESHOLD}").into(),
-            "-an".into(),
-            "-f".into(), "null".into(),
-            "-".into(),
-        ];
-        let (ok, _, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
+        let (ok, stderr, n_events) = run_scdet_pass(&mut frames, input, log, cancelled, registry, SCORE_THRESHOLD);
         if !ok {
-            return frames;
-        }
-        let mut events: Vec<(f64, f64)> = Vec::new();
-        for line in stderr.lines() {
-            if !line.contains("[Parsed_scdet") { continue; }
-            let t = num_after(line, "lavfi.scd.time:");
-            let s = num_after(line, "lavfi.scd.score:");
-            match (t, s) {
-                (Some(t), Some(s)) => events.push((t, s)),
-                _ => {}
-            }
-        }
-        // Align each event to the nearest frame by pts and store its score.
-        if !events.is_empty() {
-            let pts: Vec<f64> = frames.iter().map(|fr| fr.pts).collect();
-            let fd = frame_duration_from_frames(&frames);
-            let eps = if fd > 0.005 { fd * 2.0 } else { 0.03 };
-            for (t, s) in events {
-                let lo = pts.partition_point(|&p| p < t);
-                let mut chosen: Option<usize> = None;
-                let mut bestd = f64::INFINITY;
-                for j in [lo.saturating_sub(1), lo] {
-                    if j >= pts.len() || j >= frames.len() { continue; }
-                    let d = (pts[j] - t).abs();
-                    if d <= eps && d < bestd {
-                        bestd = d;
-                        chosen = Some(j);
-                    }
-                }
-                if let Some(idx) = chosen { frames[idx].score = s; }
-            }
+            crate::ffmpeg::log_push(log, format!("[SCDET] scdet pass exited abnormally; stderr tail: {}", stderr_excerpt(&stderr, 5)));
+        } else if n_events == 0 {
+            crate::ffmpeg::log_push(log, format!("[SCDET] scdet found no scene changes above threshold {:.1}; the video may lack hard cuts", SCORE_THRESHOLD));
         }
     }
     frames
+}
+
+/// Run the ffmpeg `scdet` pass at `threshold` over `input`, merging each emitted score onto its
+/// matching frame (by PTS) in place. Returns `(ok, stderr, event_count)` where `event_count` is the
+/// number of raw scene-change events the filter reported before frame alignment.
+fn run_scdet_pass(
+    frames: &mut Vec<FrameData>,
+    input: &str,
+    log: &crate::ffmpeg::CmdLog,
+    cancelled: Option<&AtomicBool>,
+    registry: Option<&crate::ffmpeg::ProcessRegistry>,
+    threshold: f64,
+) -> (bool, String, usize) {
+    let file = Path::new(input);
+    let cwd = match file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        Some(_) | None => PathBuf::from("."),
+    };
+    let base = match file.file_name() {
+        Some(b) => b.to_string_lossy().to_string(),
+        None => String::new(),
+    };
+    if base.is_empty() {
+        return (false, String::new(), 0);
+    }
+    let ff = embed::ffmpeg_path();
+    let args: Vec<String> = vec![
+        ff.to_string_lossy().into(),
+        "-hide_banner".into(),
+        "-v".into(), "info".into(),
+        "-i".into(), base.into(),
+        "-vf".into(), format!("scdet=threshold={threshold}").into(),
+        "-an".into(),
+        "-f".into(), "null".into(),
+        "-".into(),
+    ];
+    let (ok, _, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
+    // Collect the raw scene-change events the filter reported.
+    let mut events: Vec<(f64, f64)> = Vec::new();
+    for line in stderr.lines() {
+        if !line.contains("[Parsed_scdet") { continue; }
+        let t = num_after(line, "lavfi.scd.time:");
+        let s = num_after(line, "lavfi.scd.score:");
+        match (t, s) {
+            (Some(t), Some(s)) => events.push((t, s)),
+            _ => {}
+        }
+    }
+    // Align each event to the nearest frame by pts and store its score (only when the pass succeeded).
+    let n_events = events.len();
+    if ok && !events.is_empty() {
+        let pts: Vec<f64> = frames.iter().map(|fr| fr.pts).collect();
+        let fd = frame_duration_from_frames(frames);
+        let eps = if fd > 0.005 { fd * 2.0 } else { 0.03 };
+        for (t, s) in events {
+            let lo = pts.partition_point(|&p| p < t);
+            let mut chosen: Option<usize> = None;
+            let mut bestd = f64::INFINITY;
+            for j in [lo.saturating_sub(1), lo] {
+                if j >= pts.len() || j >= frames.len() { continue; }
+                let d = (pts[j] - t).abs();
+                if d <= eps && d < bestd {
+                    bestd = d;
+                    chosen = Some(j);
+                }
+            }
+            if let Some(idx) = chosen { frames[idx].score = s; }
+        }
+    }
+    (ok, stderr, n_events)
+}
+
+/// Compact excerpt of ffmpeg stderr for logging: every line mentioning an error or warning, plus a
+/// short tail when there is nothing notable — enough to show why scene detection failed without a wall.
+fn stderr_excerpt(stderr: &str, tail_lines: usize) -> String {
+    let lines: Vec<&str> = stderr.lines().collect();
+    let notable: Vec<&str> = lines.iter().copied().filter(|l| {
+        l.to_ascii_lowercase().contains("error")
+            || l.contains("warn")
+            || l.contains("Failed")
+            || l.contains("Could not")
+    }).collect();
+    if notable.is_empty() {
+        let mut tail = lines.iter().rev().take(tail_lines).copied().collect::<Vec<_>>();
+        tail.reverse();
+        tail.join("\n")
+    } else {
+        notable.join("\n")
+    }
 }
 
 fn frame_duration_from_frames(frames: &[FrameData]) -> f64 {
@@ -419,8 +474,8 @@ fn frame_duration_from_frames(frames: &[FrameData]) -> f64 {
     }
 }
 
-/// Build the list of half-open scene boundaries from per-frame data.
-fn detect_scenes(frames: &[FrameData], fd: f64) -> Vec<usize> {
+/// Build the list of half-open scene boundaries from per-frame data using the given score threshold.
+fn detect_scenes_at(frames: &[FrameData], fd: f64, threshold: f64) -> Vec<usize> {
     let n = frames.len();
     if n == 0 {
         return vec![];
@@ -429,7 +484,7 @@ fn detect_scenes(frames: &[FrameData], fd: f64) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(i, fr)| {
-            if fr.score >= SCORE_THRESHOLD {
+            if fr.score >= threshold {
                 Some((i, fr.score))
             } else {
                 None
@@ -465,6 +520,32 @@ fn detect_scenes(frames: &[FrameData], fd: f64) -> Vec<usize> {
         kept.push(*b);
     }
     kept
+}
+
+/// Build the list of half-open scene boundaries from per-frame data at the default threshold.
+fn detect_scenes(frames: &[FrameData], fd: f64) -> Vec<usize> {
+    detect_scenes_at(frames, fd, SCORE_THRESHOLD)
+}
+
+/// When no scene cuts are detected, split the video into fixed-duration chunks of `chunk_seconds`.
+/// Boundaries fall on real frame PTS; the final chunk absorbs any remainder. Returns internal frame
+/// indices (strictly increasing, within (0, n)).
+fn fixed_interval_boundaries(frames: &[FrameData], chunk_seconds: f64) -> Vec<usize> {
+    let n = frames.len();
+    if n <= 1 || chunk_seconds <= 0.0 {
+        return vec![];
+    }
+    let t0 = frames[0].pts;
+    let mut bounds: Vec<usize> = Vec::new();
+    let mut target = chunk_seconds;
+    for i in 1..n {
+        let elapsed = (frames[i].pts - t0).max(0.0);
+        while elapsed >= target {
+            bounds.push(i);
+            target += chunk_seconds;
+        }
+    }
+    bounds
 }
 
 fn normalize(vals: &[f64]) -> Vec<f64> {
@@ -1018,13 +1099,28 @@ pub fn aggregate_chunk_quality(scores: &[Option<crate::quality::ChunkScore>], ra
 
 /// Run the pre-analysis: frame probe + scene detection + complexity + CRF assignment.
 pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Result<ChunkAnalysis, String> {
-    let frames = probe_frames(input, log, cancelled, registry);
+    let mut frames = probe_frames(input, log, cancelled, registry);
     if frames.is_empty() {
         return Ok(ChunkAnalysis { n_frames: 0, duration: 0.0, scenes: vec![] });
     }
     let fd = frame_duration_from_frames(&frames);
     let total_dur = frames.last().unwrap().pts + fd;
-    let boundaries = detect_scenes(&frames, fd);
+    let mut boundaries = detect_scenes(&frames, fd);
+    if boundaries.is_empty() && total_dur > SCDET_RETRY_DURATION_S {
+        // Primary scdet found no cuts on a long video: retry once at half the threshold to catch
+        // soft fades / low-contrast transitions that the default threshold misses.
+        crate::ffmpeg::log_push(log, format!("[SCDET] 0 cuts on {:.1}s video (>{:.1}s): retrying scdet at half threshold ({:.1})", total_dur, SCDET_RETRY_DURATION_S, SCORE_THRESHOLD / 2.0));
+        let (_ok, _stderr, _n) = run_scdet_pass(&mut frames, input, log, cancelled, registry, SCORE_THRESHOLD / 2.0);
+        boundaries = detect_scenes_at(&frames, fd, SCORE_THRESHOLD / 2.0);
+    }
+    if boundaries.is_empty() && total_dur > SCDET_RETRY_DURATION_S {
+        // Still no cuts after the retry: split into regular fixed-duration chunks rather than one monolithic pass.
+        boundaries = fixed_interval_boundaries(&frames, FIXED_CHUNK_SECONDS);
+        crate::ffmpeg::log_push(log, format!("[SCDET] still 0 cuts after low-threshold retry: splitting into {:.0}s fixed-duration chunks ({} internal boundaries)", FIXED_CHUNK_SECONDS, boundaries.len()));
+    } else if boundaries.is_empty() {
+        // Short video with no cuts: keep a single chunk (existing behavior).
+        crate::ffmpeg::log_push(log, format!("[SCDET] 0 cuts on {:.1}s video (<={}s): using a single pass", total_dur, SCDET_RETRY_DURATION_S));
+    }
     // Real per-packet sizes (lavfi `pkt_size` is unreliable for container streams).
     let pkts = crate::analyze::get_video_packets(input, log, cancelled, registry);
     let mut bounds = vec![0usize];
@@ -1873,7 +1969,7 @@ pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log
     #[cfg(test)]
     mod tests {
 use std::sync::{Arc, Mutex};
-    use super::{ChunkRange, FilmGrainMode};
+    use super::{ChunkRange, FilmGrainMode, FrameData};
 
     fn fixture_input() -> String {
         crate::test_utils::test_video().to_string_lossy().into_owned()
@@ -2816,5 +2912,59 @@ use std::sync::{Arc, Mutex};
         assert!((p5 - 80.0).abs() < 1e-9, "only the verified chunk should count, got {}", p5);
 
         assert_eq!(super::aggregate_chunk_quality(&[], &[]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn fixed_interval_boundaries_splits_at_real_pts() {
+        // 30 fps video, 30 s long → fixed 12 s chunks must land boundaries on frame 360 and 720.
+        let frames: Vec<FrameData> = (0..900)
+            .map(|i| FrameData { pts: i as f64 / 30.0, size_bytes: 0, si: 0.5, ti: 0.5, score: 0.0 })
+            .collect();
+        assert_eq!(super::fixed_interval_boundaries(&frames, 12.0), vec![360, 720], "boundaries must fall on 12s frame multiples");
+    }
+
+    #[test]
+    fn fixed_interval_boundaries_short_video_no_split() {
+        // A 5 s video (< 12 s chunk) cannot be split and returns no internal boundaries.
+        let frames: Vec<FrameData> = (0..150)
+            .map(|i| FrameData { pts: i as f64 / 30.0, size_bytes: 0, si: 0.5, ti: 0.5, score: 0.0 })
+            .collect();
+        assert!(super::fixed_interval_boundaries(&frames, 12.0).is_empty(), "short video must not be split");
+    }
+
+    #[test]
+    fn fixed_interval_boundaries_edge_cases() {
+        // Fewer than two frames or a non-positive chunk size never yields a boundary.
+        let single = vec![FrameData { pts: 0.0, size_bytes: 0, si: 0.5, ti: 0.5, score: 0.0 }];
+        assert!(super::fixed_interval_boundaries(&single, 12.0).is_empty());
+        assert!(super::fixed_interval_boundaries(&[], 12.0).is_empty());
+        assert!(super::fixed_interval_boundaries(&single, 0.0).is_empty());
+    }
+
+    #[test]
+    fn low_threshold_retry_catches_soft_cuts() {
+        // Every frame scores below the default threshold (4.0) but above half of it (2.0), so the
+        // default pass finds no cuts while the half-threshold retry must recover them.
+        let frames: Vec<FrameData> = (0..300)
+            .map(|i| FrameData { pts: i as f64 / 30.0, size_bytes: 0, si: 0.5, ti: 0.5, score: 3.0 })
+            .collect();
+        assert!(super::detect_scenes(&frames, 1.0 / 30.0).is_empty(), "default threshold must ignore 3.0 scores");
+        let at_half = super::detect_scenes_at(&frames, 1.0 / 30.0, 2.0);
+        assert!(!at_half.is_empty(), "half-threshold pass must detect the soft cuts");
+    }
+
+    #[test]
+    fn stderr_excerpt_prefers_notable_lines() {
+        let raw = "line one\n[info] ok\nERROR: something failed\ntail a\ntail b\n";
+        let ex = super::stderr_excerpt(raw, 5);
+        assert!(ex.contains("ERROR: something failed"), "notable error line must be included: {}", ex);
+        assert!(!ex.contains("line one"), "unrelated normal line should not fill the excerpt");
+    }
+
+    #[test]
+    fn stderr_excerpt_falls_back_to_tail_when_no_errors() {
+        let raw = "a\nb\nc\nd\ne\n";
+        let ex = super::stderr_excerpt(raw, 2);
+        assert_eq!(ex, "d\ne", "without notable lines only the tail may be returned: {}", ex);
     }
 }
