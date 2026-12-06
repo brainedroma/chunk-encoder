@@ -1,6 +1,12 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.78`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.79`).
+
+## v0.79 (2026-12-06)
+
+### Changed
+- **Concat list no longer breaks on apostrophes in paths.** The ffmpeg `concat` demuxer list was written with absolute, single-quoted file paths, so a working directory whose name contains an apostrophe or other special character (e.g. derived from `Che Pasticcio L'amore!.mkv`) produced a malformed `file '...'` entry that the demuxer mangled, silently failing the join. The list now records only each chunk's filename as a relative entry (`file 'chunk_0.mp4'`); because `list.txt` lives alongside the chunks, the demuxer resolves it against that directory and the workdir's own name never appears, so no escaping is required and the list stays portable. A unit test writes the generated list for an apostrophe-named workdir and confirms the real concat demuxer accepts it and produces non-empty output.
+- **Work dir preserved across failed runs; removal gated on a verified output.** The temporary `.av1_work_*` directory is now removed only after the final concat and the audio/subtitle remux both succeed and the final output file is verified to be non-empty (size > 0), instead of merely after the first existing output file. A run that fails mid-remux — or produces a zero-byte output — now keeps its chunk artifacts so a later run can resume rather than re-encode; the non-empty check applies to both the chunked and whole-file paths.
 
 ## v0.78 (2026-12-06)
 

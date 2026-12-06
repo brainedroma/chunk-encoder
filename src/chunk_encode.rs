@@ -1703,8 +1703,10 @@ Ok(sc) => {
         match &final_paths.lock().unwrap()[i] {
             Some(p) => match fs::metadata(p) {
                 Ok(m) if m.len() > 0 => {
-                    // Forward-slash paths with single-quote escaping so the concat-demuxer list is portable.
-                    lines.push(format!("file '{}'", p.to_string_lossy().replace('\\', "/")));
+                    // Chunk-relative filename: list.txt shares the workdir, so the concat demuxer resolves
+                    // the entry against that directory; the workdir's own name (which may contain apostrophes
+                    // or other special characters) never appears in the entry and needs no escaping.
+                    lines.push(concat_list_line(p));
                 }
                 Ok(m) => {
                     missing += 1;
@@ -1728,13 +1730,13 @@ Ok(sc) => {
     let combined = wd.join("combined_video.mkv");
     let (concat_ok, _stdout, concat_stderr) = {
         let args = concat_args(&ff, &list_path, &combined);
-        crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None)
+        crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&wd))
     };
     // A failing concat is logged with its captured stderr instead of failing silently.
     if !concat_ok && !concat_stderr.is_empty() {
         crate::ffmpeg::log_error(log, format!("[CONCAT] ffmpeg failed: {}", concat_stderr));
     }
-    if !fs::exists(&combined).unwrap_or(false) {
+    if !file_non_empty(&combined) {
         return ChunkRunResult { ok: false, scores: scores.lock().unwrap().clone() };
     }
 
@@ -1830,6 +1832,20 @@ fn verify_promoted(dst: &Path) -> std::io::Result<u64> {
 /// `-fflags +igndts` is applied to the input so the demuxer ignores stale/absent timestamps and
 /// keeps the stream monotonic across chunk boundaries; the output-side `+genpts` (which re-stamped
 /// the copied packets) is dropped so it does not disturb their interleaving in the container.
+/// Build one concat-demuxer list entry for a chunk path. The entry uses only the chunk's filename
+/// (list.txt lives in the same directory as the chunks), so the workdir's own name — which may
+/// contain apostrophes or other special characters — never appears in the entry and needs no
+/// escaping; this keeps the concat list portable and robust to quirky path characters.
+fn concat_list_line(chunk: &Path) -> String {
+    let name = chunk.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| chunk.to_string_lossy());
+    format!("file '{}'", name.replace('\\', "/"))
+}
+
+/// True when the file exists and is non-empty, i.e. a successful, complete output.
+fn file_non_empty(path: impl AsRef<std::path::Path>) -> bool {
+    fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+}
+
 fn concat_args(ff: &Path, list_path: &Path, combined: &Path) -> Vec<String> {
     vec![
         ff.to_string_lossy().into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
@@ -1901,7 +1917,7 @@ fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &st
     args
 }
 
-/// Run `join_and_remux` over the candidate stream maps and return true when the output exists.
+/// Run `join_and_remux` over the candidate stream maps and return true when the output exists and is non-empty.
 fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, hdr: &crate::ffmpeg::HdrMetadata, audio_codec: &str, audio_bitrate: u32) -> bool {
     let ff = embed::ffmpeg_path();
     let ext = output.rsplit_once('.').map(|(_, p)| p.to_lowercase()).unwrap_or_default();
@@ -1919,7 +1935,7 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
         let args = remux_args(&ff, combined, input, maps, &ext, hdr, output, audio_codec, audio_bitrate);
         if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { return false; } }
         let (ok, _stdout, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
-        if ok && fs::exists(output).unwrap_or(false) {
+        if ok && file_non_empty(output) {
             return true;
         }
         // A failed remux attempt is logged with its captured stderr instead of failing silently.
@@ -1961,7 +1977,7 @@ pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log
         a.push("-an".into());
         a.push(combined.display().to_string());
         if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { return false; } }
-        if !crate::ffmpeg::run_cmd_cancelled(&a, log, cancelled, registry, None).0 || !fs::exists(&combined).unwrap_or(false) {
+        if !crate::ffmpeg::run_cmd_cancelled(&a, log, cancelled, registry, None).0 || !file_non_empty(&combined) {
             return false;
         }
     } else {
@@ -2210,6 +2226,45 @@ use std::sync::{Arc, Mutex};
         std::fs::copy(input, &target).expect("copy tA.mp4 to bracketed name");
         let frames = crate::chunk_encode::probe_frames(&target.to_string_lossy(), &log, None, None);
         assert!(!frames.is_empty(), "no frames parsed for bracketed filename");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concat_list_uses_relative_filename_for_apostrophe_workdir() {
+        // Regression test: workdirs whose names contain apostrophes/special chars used to emit
+        // absolute paths into the concat list, which the demuxer mangled on the apostrophe. The
+        // fix emits chunk-relative filenames (list.txt shares the workdir, so they resolve) and
+        // only removes the workdir after a verified, non-empty final output.
+        let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
+            Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
+        let base = std::env::temp_dir().join(format!("chunk_encoder_concat_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(&base).unwrap();
+        // Workdir name with an apostrophe (the realistic failure case).
+        let wd = base.join(".av1_work_L'amore!");
+        std::fs::create_dir_all(&wd).unwrap();
+        let chunk = wd.join("chunk_0.mp4");
+        std::fs::copy(input, &chunk).expect("copy tA.mp4 to chunk");
+
+        // The generated list entry must be a clean relative filename: no workdir name, no backslashes.
+        let line = super::concat_list_line(&chunk);
+        assert_eq!(line, "file 'chunk_0.mp4'");
+        assert!(!line.contains('\\'), "list entry must not contain backslashes");
+        assert!(!line.contains("amore"), "workdir name must not leak into the list entry");
+
+        // End-to-end: the real concat demuxer must accept the generated list and produce output.
+        let list_path = wd.join("list.txt");
+        std::fs::write(&list_path, line).unwrap();
+        let combined = wd.join("combined_video.mkv");
+        let ff = crate::embed::ffmpeg_path();
+        let args = super::concat_args(&ff, &list_path, &combined);
+        let (ok, _, stderr) = crate::ffmpeg::run_cmd(&args, &log);
+        assert!(ok, "concat failed: {}", stderr);
+        let len = std::fs::metadata(&combined).map(|m| m.len()).unwrap_or(0);
+        assert!(len > 0, "concat produced empty output");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 

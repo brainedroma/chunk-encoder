@@ -31,8 +31,8 @@ F_MONO = "MONO" if MONO else "Helvetica"
 JSON_EXAMPLE = """{
   "format_idx": 0,
   "encoder_idx": 0,
-  "preset_idx": 1,
-  "workers": 2,
+  "preset_idx": 2,
+  "workers": 0,
   "metric_idx": 0,
   "target_quality": 94.0,
   "film_grain_mode": "Auto",
@@ -43,7 +43,10 @@ JSON_EXAMPLE = """{
   "theme": "auto",
   "batch_output_dir": "",
   "add_av1_suffix": false,
-  "skip_existing": true
+  "skip_existing": true,
+  "save_log": false,
+  "hide_ffmpeg_cmds": false,
+  "audio_codec_idx": 0
 }"""
 
 # Each cell is one inseparable block: (kind, italian, english).
@@ -53,11 +56,11 @@ JSON_EXAMPLE = """{
 CELLS = [
     ("h", "1. Panoramica", "1. Overview"),
     ("p",
-     "ChunkEncoder è un'applicazione desktop per codificare video in AV1 con controllo della qualità percepiva impostato tramite una soglia numerica (70-99). Il sorgente viene suddiviso automaticamente in scene; ciascuna scena è codificata in modo indipendente in un loop chiuso e verificata contro la qualità richiesta, con retry adattivi quando il risultato non raggiunge l'obiettivo.",
-     "ChunkEncoder is a desktop application that encodes video to AV1 with perceptual-quality control set through a numeric target (70-99). The source is automatically split into scenes; each scene is encoded independently in a closed loop and verified against the requested quality, with adaptive retries when a result does not reach the target."),
+     "ChunkEncoder è un'applicazione desktop che codifica video in AV1 con controllo della qualità percepiva, impostato tramite una soglia numerica (70-99). A differenza di una codifica a CRF fisso, che applica la stessa compressione a tutte le scene indipendentemente dal contenuto, il sorgente viene suddiviso automaticamente in scene e ciascuna scena viene codificata in modo indipendente in un loop chiuso: ogni tentativo viene verificato contro la qualità richiesta misurando la metrica percettiva scelta (VMAF, XPSNR o SSIM) su due dimensioni, la media e il p5 (percentile 5, caso peggiore). Questo evita di sprecare bit sulle scene semplici o piatte, che con un CRF fisso verrebbero comunque codificate ad alta qualità, proteggendo al contempo le scene con moto complesso, dettagli o grana che richiedono più dati per mantenere la stessa qualità percepita.",
+     "ChunkEncoder is a desktop application that encodes video to AV1 with perceptual-quality control set through a numeric target (70-99). Unlike a content-blind fixed-CRF encode, which applies the same compression to every scene regardless of its content, the source is automatically split into scenes and each scene is encoded independently in a closed loop: every attempt is verified against the requested quality by measuring the chosen perceptual metric (VMAF, XPSNR or SSIM) on two dimensions, the mean and the p5 (5th percentile, worst case). This avoids wasting bits on simple or flat scenes, which a fixed CRF would still encode at high quality, while protecting scenes with complex motion, detail or grain that need more data to preserve the same perceived quality."),
     ("p",
-     "Il flusso di lavoro si compone di tre fasi: (1) analisi del sorgente e rilevamento delle scene; (2) codifica per-scena in loop chiuso con verifica percettiva e retry adattivi; (3) giunzione dei segmenti, remux nel contenitore richiesto e generazione del rapporto.",
-     "The workflow has three phases: (1) source analysis and scene detection; (2) per-scene closed-loop encoding with perceptual verification and adaptive retries; (3) segment joining, remux into the requested container, and report generation."),
+     "Il flusso di lavoro si compone di tre fasi. (1) Analisi del sorgente: rilevamento delle scene dal segnale di scena, calcolo della complessità per scena e analisi del rumore, per assegnare un CRF iniziale appropriato. (2) Codifica per-scena ottimizzata: estrazione rapida dei keyframe di riferimento in due fasi (con fallback automatico a seek esatto quando vengono rilevate discontinuità PTS nel sorgente o misallineamenti con VMAF basso), seguita dall'encoding in loop chiuso eseguito in parallelo da più worker. (3) Aggregazione e giunzione: la qualità finale è calcolata come media pesata per frame/durata direttamente dai chunk verificati, senza una verifica ridondante sull'intero file; i segmenti vengono giunti tramite un demuxer concat che gestisce nomi contenenti apostrofi o altri caratteri speciali; il risultato viene remuxato nel contenitore richiesto e viene generato un rapporto dettagliato.",
+     "The workflow has three phases. (1) Source analysis: scene detection from the scene signal, per-scene complexity calculation and noise analysis, to assign an appropriate initial CRF. (2) Optimized per-scene encoding: fast two-stage keyframe reference extraction (with an automatic exact-seek fallback when the source has PTS discontinuities or low-VMAF misalignments are detected), followed by closed-loop encoding run in parallel by multiple workers. (3) Aggregation and joining: the final quality is computed as a frame/duration-weighted average directly from the verified chunks, without a redundant whole-file verification; the segments are joined through a concat demuxer that handles names containing apostrophes or other special characters; the result is remuxed into the requested container and a detailed report is generated."),
 
     ("h", "2. Interfaccia grafica", "2. Graphical interface"),
     ("p",
@@ -145,14 +148,20 @@ CELLS = [
      "Report\nA text report (<name>_report.txt) is generated next to the output, containing codec, resolution, fps, bitrate, encoder, passes, and measured quality."),
     ("h", "4. Controllo della qualità", "4. Quality control"),
     ("p",
-     "Ogni scena viene verificata misurando la metrica percettiva (VMAF, XPSNR o SSIM) sull'output rispetto al sorgente, calcolando sia il valore medio sia il p5 (percentile 5, caso peggiore). Un attempt è accettato quando la media è >= target e il p5 è >= target. Nel primo attempt la tolleranza sulla media è rilassata di 0.40 punti se il target è < 96, altrimenti di 0.25. La soglia sul p5 si amplia a target-3.5 quando la media supera già il target di almeno 2 punti (per proteggere da frame di coda/fade-to-black), altrimenti target-0.2 nel primo attempt e target negli altri. Tutti i punteggi sono su scala 0-100.",
-     "Each scene is verified by measuring the perceptual metric (VMAF, XPSNR or SSIM) on the output against the source, computing both the mean and the p5 (5th percentile, worst case). An attempt is accepted when the mean is at or above the target AND the p5 is at or above the target. On the first attempt the mean tolerance is relaxed by 0.40 points if the target is below 96, else by 0.25. The p5 threshold widens to target-3.5 when the mean already exceeds the target by 2+ points (protecting against end-credit / fade-to-black frames), otherwise target-0.2 on the first attempt and target afterwards. All scores are on a 0-100 scale."),
+     "Ogni scena viene verificata misurando la metrica percettiva (VMAF, XPSNR o SSIM) sull'output rispetto al sorgente, calcolando sia il valore medio sia il p5 (percentile 5, caso peggiore). Un attempt è accettato quando la media è >= target e il p5 è >= target. Nel primo attempt la tolleranza sulla media è rilassata di 0.40 punti se il target è < 96, altrimenti di 0.25. Tutti i punteggi sono su scala 0-100.",
+     "Each scene is verified by measuring the perceptual metric (VMAF, XPSNR or SSIM) on the output against the source, computing both the mean and the p5 (5th percentile, worst case). An attempt is accepted when the mean is at or above the target AND the p5 is at or above the target. On the first attempt the mean tolerance is relaxed by 0.40 points if the target is below 96, else by 0.25. All scores are on a 0-100 scale."),
+    ("p",
+     "Il loop chiuso abbassa il CRF (cioè aggiunge dati) ad ogni retry finché non raggiunge il target, fino a un massimo di 6 retry (al più 7 tentativi totali) oppure al CRF floor di 14. Il floor a CRF 14 corrisponde a una compressione quasi lossless: su frame molto complessi o problematici, scendere ulteriormente sotto 14 gonfierebbe il bitrate oltre quello del sorgente senza un miglioramento percepibile significativo, quindi il loop si ferma lì conservando comunque l'attempt migliore (il punteggio più alto). Limitare i retry evita loop infiniti sui frame più difficili.",
+     "The closed loop lowers the CRF (i.e. increases data) on every retry until it reaches the target, up to a maximum of 6 retries (at most 7 attempts in total) or the CRF floor of 14. A floor at CRF 14 corresponds to near-lossless compression: on very complex or pathological frames, going further below 14 would inflate the bitrate beyond that of the source without any meaningful perceived improvement, so the loop stops there while still keeping the best attempt (highest score). Capping the retries prevents infinite loops on the hardest frames."),
+    ("p",
+     "La soglia sul p5 è adattiva: si amplia a target - 3.5 quando la media supera già il target di almeno 2 punti, altrimenti è target - 0.2 nel primo attempt e target negli altri. Questa regola gestisce il paradosso VMAF delle scene con sfondo nero e testo bianco (codice di coda, fade-to-black): su questi frame anche una variazione di una sola gradazione di luminanza fa crollare il p5 della metrica anche se la qualità visiva percepita resta invariata; senza la soglia adattiva, il loop continuerebbe a ritentare inutilmente e ad alzare il bitrate per frame che in realtà sono perfetti. La condizione media >= target + 2.0 garantisce che il rilassamento sul p5 scatti solo quando l'intero contenuto è già sopra l'obiettivo.",
+     "The p5 threshold is adaptive: it widens to target - 3.5 when the mean already exceeds the target by at least 2 points, otherwise it is target - 0.2 on the first attempt and target on subsequent attempts. This rule handles the VMAF black-screen / white-text paradox (end-credits, fade-to-black): on such frames even a one-step luma change drops the metric's p5 even though perceived visual quality stays unchanged; without the adaptive threshold the loop would keep retrying pointlessly and inflate the bitrate for frames that are actually perfect. The mean >= target + 2.0 condition ensures the p5 relaxation only kicks in once the whole content is already above target."),
     ("p",
      "La qualità target viene mappata in un CRF tramite quality_to_crf(q) = (60.0 - q * 0.3) clamped tra 14 e 52, arrotondato intero. Qualità target più alte -> CRF più bassi (meno compressione): 99 -> CRF 30, 90 -> CRF 33, 85 -> CRF 34, 70 -> CRF 39. Il CRF non è uniforme: i CRF per scena sono derivati dalla complessità del contenuto (bitrate + segnali di complessità), quindi le scene complesse partono da un CRF più alto rispetto a quelle piatte. Il CRF iniziale è solo uno warm-start; il loop chiuso lo aggiusta.",
      "The target quality maps to a CRF via quality_to_crf(q) = (60.0 - q * 0.3) clamped to 14-52, truncated to an integer. Higher targets -> lower CRF (less compression): 99 -> CRF 30, 90 -> CRF 33, 85 -> CRF 34, 70 -> CRF 39. The CRF is not flat: per-scene CRFs are derived from content complexity (bitrate + complexity signals), so complex scenes start at a higher CRF than flat ones. The initial CRF is only a warm-start; the closed loop adjusts it."),
     ("p",
-     "Il floor di bitrate (se abilitato) impedisce di comprimere eccessivamente contenuti semplici: l'output non scende al di sotto della percentuale impostata del bitrate medio del sorgente (min_bitrate_fraction = floor_pct / 100).",
-     "The bitrate floor (when enabled) prevents over-compressing simple content: the output does not drop below the set percentage of the source average bitrate (min_bitrate_fraction = floor_pct / 100)."),
+     "Il floor di bitrate (se abilitato) impedisce di comprimere eccessivamente contenuti semplici o a basso dettaglio: l'output non scende al di sotto della percentuale impostata del bitrate medio del sorgente (min_bitrate_fraction = floor_pct / 100). Utile da abilitare quando si vogliono evitare artefatti su gradienti scuri, animazione pulita o altre scene a bassa varianza che altrimenti verrebbero compressi troppo; non va abilitato se il contenuto è già complesso e si vuole il massimo rapporto di compressione.",
+     "The bitrate floor (when enabled) prevents over-compressing simple or low-detail content: the output does not drop below the set percentage of the source average bitrate (min_bitrate_fraction = floor_pct / 100). It is useful to enable when you want to avoid artifacts on dark gradients, clean animation or other low-variance scenes that would otherwise be compressed too much; do not enable it when the content is already complex and you want the maximum compression ratio."),
 
     ("h", "5. Grano pellicola", "5. Film grain"),
     ("p",
@@ -245,8 +254,8 @@ CELLS = [
       "theme\nInterface theme: \"auto\" (follows the OS), \"dark\", or \"light\". Default: \"auto\"."),
     ("opt", "batch_output_dir\nCartella di output di batch.",
      "batch_output_dir\nBatch output directory."),
-    ("opt", "keep_av1_suffix\nMantieni il suffisso _av1 (default true).",
-     "keep_av1_suffix\nKeep the _av1 suffix (default true)."),
+    ("opt", "add_av1_suffix\nAggiunge il suffisso _av1 al nome di output auto-generato (default false).",
+      "add_av1_suffix\nAdd the _av1 suffix to the auto-generated output name (default false)."),
     ("opt", "skip_existing\nSalta se l'output esiste già (default true).",
       "skip_existing\nSkip if the output file already exists (default true)."),
     ("opt", "save_log\nSalva il log completo dell'operazione in <output>.log (default false).",
@@ -281,7 +290,7 @@ def main(lang, out_path):
     pdf.multi_cell(w=content_w, text="Manuale d'uso" if lang == "it" else "User manual", align="L")
     pdf.set_xy(MARGIN, pdf.y)
     pdf.set_font(F_REG, "", 9)
-    pdf.multi_cell(w=content_w, text="Versione 0.74" if lang == "it" else "Version 0.74", align="L")
+    pdf.multi_cell(w=content_w, text="Versione 0.79" if lang == "it" else "Version 0.79", align="L")
     y = pdf.y + 6.0
 
     def est_lines(text, w):
