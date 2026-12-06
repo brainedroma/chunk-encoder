@@ -7,7 +7,7 @@ use crate::analyze::DistributionSummary;
 pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io::Result<()> {
     let mut s = String::new();
     s.push_str("=== ChunkEncoder Report ===\n");
-    s.push_str(&format!("Generated: {}s since epoch\n", now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()));
+    s.push_str(&format!("Generated: {}\n", format_utc_timestamp()));
     s.push_str("--- Input ---\n");
     s.push_str(&format!("  Path: {}\n", result.input));
     if let Some(src) = &result.source {
@@ -19,6 +19,27 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
     } else {
         s.push_str("  (source info unavailable)\n");
     }
+
+    // Effective job settings actually applied to this run.
+    s.push_str("--- Settings ---\n");
+    s.push_str(&format!("  Ten-bit: {}\n", if result.ten_bit { "Yes" } else { "No" }));
+    s.push_str(&format!("  Workers: {}\n", result.workers));
+    s.push_str(&format!("  Min bitrate fraction: {}\n", result.min_bitrate_fraction));
+    s.push_str(&format!("  Film grain: {}\n", result.film_grain_mode.label()));
+    s.push_str(&format!("  Audio codec: {}\n", result.audio_codec_label));
+    s.push_str(&format!("  Elapsed time: {}\n", format_elapsed(result.elapsed_seconds)));
+
+    // File sizes and compression ratio.
+    s.push_str("--- Size ---\n");
+    s.push_str(&format!("  Input size: {}\n", human_size(result.input_size_bytes)));
+    s.push_str(&format!("  Output size: {}\n", human_size(result.output_size_bytes)));
+    let ratio = if result.input_size_bytes > 0 && result.output_size_bytes > 0 {
+        result.output_size_bytes as f64 / result.input_size_bytes as f64
+    } else {
+        0.0
+    };
+    s.push_str(&format!("  Compression ratio: {:.2}x\n", ratio));
+
     s.push_str("--- Encoder ---\n");
     s.push_str(&format!("  Selected: {}\n", result.encoder));
     s.push_str(&format!("  Preset: {}\n", result.preset));
@@ -35,6 +56,10 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
     } else {
         s.push_str("--- Scene Bitrate Distribution --- (none detected)\n");
     }
+
+    // Per-chunk output bitrate distribution of the encoded segments.
+    s.push_str("--- Output Bitrate Distribution ---\n");
+    s.push_str(&output_bitrate_distribution(&result.chunks));
 
     // Final results.
     s.push_str("--- Result ---\n");
@@ -56,6 +81,25 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
         }
     }
 
+    // Per-chunk CRF / retry / film-grain statistics.
+    s.push_str("--- CRF / Retry / Grain ---\n");
+    if result.chunks.is_empty() {
+        s.push_str("  (no chunks measured)\n");
+    } else {
+        let crfs: Vec<u32> = result.chunks.iter().map(|o| o.crf).collect();
+        let min_crf = *crfs.iter().min().unwrap_or(&0);
+        let max_crf = *crfs.iter().max().unwrap_or(&0);
+        s.push_str(&format!("  Chunks measured: {}\n", result.chunks.len()));
+        s.push_str(&format!("  CRF range used: {} - {}\n", min_crf, max_crf));
+        let retries = result.chunks.iter().filter(|o| o.attempts > 1).count();
+        let extra_attempts: usize = result.chunks.iter().map(|o| o.attempts.saturating_sub(1)).sum();
+        s.push_str(&format!("  Chunks requiring retry: {} ({} extra attempts)\n", retries, extra_attempts));
+        let first_ok = result.chunks.iter().filter(|o| o.first_attempt_accepted).count();
+        s.push_str(&format!("  Chunks accepted on first attempt: {}\n", first_ok));
+        let grain_chunks = result.chunks.iter().filter(|o| o.grain_level > 0).count();
+        s.push_str(&format!("  Chunks with film grain: {}\n", grain_chunks));
+    }
+
     // Error.
     if let Some(err) = &result.error {
         s.push_str("--- Error ---\n");
@@ -66,8 +110,88 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
     Ok(())
 }
 
-fn now() -> std::time::SystemTime {
-    std::time::SystemTime::now()
+/// Format a UTC timestamp as `YYYY-MM-DD HH:MM:SS UTC` using Hinnant's civil-from-days algorithm.
+fn format_utc_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = secs / 86400;
+    let sod = secs % 86400;
+    let h = sod / 3600;
+    let m = (sod % 3600) / 60;
+    let s = sod % 60;
+    let z = days as i64;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if mo <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC", year, mo, d, h, m, s)
+}
+
+/// Format an elapsed duration as `<X>s` (< 60s) or `<X>m <Y>s` (>= 60s).
+fn format_elapsed(seconds: f64) -> String {
+    if seconds < 60.0 {
+        format!("{:.1}s", seconds)
+    } else {
+        let m = (seconds / 60.0).floor() as u64;
+        let s = (seconds - m as f64 * 60.0).round() as u64;
+        format!("{}m {}s", m, s)
+    }
+}
+
+/// Human-readable byte size.
+fn human_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{} B", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Histogram of per-chunk output bitrate plus min/max/avg.
+fn output_bitrate_distribution(outcomes: &[crate::chunk_encode::ChunkOutcome]) -> String {
+    let kbps: Vec<f64> = outcomes.iter()
+        .filter(|o| o.duration_s > 0.0 && o.file_size > 0)
+        .map(|o| (o.file_size as f64 * 8.0) / (o.duration_s * 1000.0))
+        .collect();
+    if kbps.is_empty() {
+        return "  (no per-chunk output bitrate available)\n".to_string();
+    }
+    let min = kbps.iter().cloned().fold(f64::INFINITY, f64::min);
+    let max = kbps.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let avg = kbps.iter().sum::<f64>() / kbps.len() as f64;
+    const BUCKETS: usize = 10;
+    let range = max - min;
+    let mut counts = vec![0usize; BUCKETS];
+    for &b in &kbps {
+        let idx = if range > 0.0 {
+            ((b - min) / range * BUCKETS as f64).floor() as usize
+        } else {
+            0
+        };
+        let idx = idx.min(BUCKETS - 1);
+        counts[idx] += 1;
+    }
+    let mut out = String::new();
+    out.push_str(&format!("  Min output bitrate: {} kbps\n", min as u64));
+    out.push_str(&format!("  Max output bitrate: {} kbps\n", max as u64));
+    out.push_str(&format!("  Avg output bitrate: {} kbps\n", avg as u64));
+    for (i, &c) in counts.iter().enumerate() {
+        if c > 0 {
+            let lo = min + i as f64 * range / BUCKETS as f64;
+            let hi = min + (i + 1) as f64 * range / BUCKETS as f64;
+            out.push_str(&format!("  [{}k, {}k): {}\n", lo as u64, hi as u64, c));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -97,6 +221,32 @@ mod tests {
             error: None,
             scene_crf: vec![20, 21],
             preset: "Balanced".into(),
+            ten_bit: false,
+            film_grain_mode: crate::chunk_encode::FilmGrainMode::Fixed(3),
+            audio_codec_label: "Copy".into(),
+            workers: 4,
+            min_bitrate_fraction: 0.6,
+            output_size_bytes: 15_000_000,
+            input_size_bytes: 30_000_000,
+            elapsed_seconds: 75.0,
+            chunks: vec![
+                crate::chunk_encode::ChunkOutcome {
+                    file_size: 5_000_000,
+                    duration_s: 10.0,
+                    crf: 20,
+                    grain_level: 3,
+                    attempts: 1,
+                    first_attempt_accepted: true,
+                },
+                crate::chunk_encode::ChunkOutcome {
+                    file_size: 10_000_000,
+                    duration_s: 10.0,
+                    crf: 16,
+                    grain_level: 3,
+                    attempts: 2,
+                    first_attempt_accepted: false,
+                },
+            ],
         }
     }
 
@@ -117,6 +267,17 @@ mod tests {
         // Per-segment listing was dropped — no "  [N]:" lines remain.
         assert!(!content.contains("  [0]:"), "per-segment listing should be removed");
         assert!(!content.contains("  [1]:"), "per-segment listing should be removed");
+        // Effective job settings section.
+        assert!(content.contains("Ten-bit: No"), "missing ten-bit setting");
+        assert!(content.contains("Workers: 4"), "missing worker count");
+        assert!(content.contains("Audio codec: Copy"), "missing audio codec label");
+        assert!(content.contains("Elapsed time: 1m 15s"), "missing elapsed time");
+        // Per-chunk CRF / retry / grain statistics.
+        assert!(content.contains("Chunks measured: 2"), "missing chunk count");
+        assert!(content.contains("CRF range used: 16 - 20"), "missing CRF range");
+        assert!(content.contains("Chunks requiring retry: 1 (1 extra attempts)"), "missing retry stats");
+        assert!(content.contains("Chunks accepted on first attempt: 1"), "missing first-attempt stat");
+        assert!(content.contains("Chunks with film grain: 2"), "missing film grain count");
         let _ = std::fs::remove_file(&path);
     }
 }

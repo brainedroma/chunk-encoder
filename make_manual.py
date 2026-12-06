@@ -144,8 +144,8 @@ CELLS = [
      "Giunzione e remux\nI segmenti sono giunti in un unico file, poi remuxati nel contenitore selezionato (mp4/mkv/webm/m4v). I sottotitoli preservano il container originale quando possibile, con fallback graduale (video+audio+sottotitoli -> video+audio -> video-only).",
      "Join & remux\nSegments are joined into a single file, then remuxed into the selected container (mp4/mkv/webm/m4v). Subtitles preserve the original container when possible, with gradual fallback (video+audio+subtitle -> video+audio -> video-only)."),
     ("opt",
-     "Rapporto\nViene generato un file testo del rapporto (<name>_report.txt) accanto all'output, contenente codec, risoluzione, fps, bitrate, codificatore, passaggi e qualità misurata.",
-     "Report\nA text report (<name>_report.txt) is generated next to the output, containing codec, resolution, fps, bitrate, encoder, passes, and measured quality."),
+      "Rapporto\nViene generato un file testo del rapporto (<name>_report.txt) accanto all'output. Oltre a codec, risoluzione, fps, bitrate, codificatore, passaggi e qualità misurata, ora include: il timestamp in UTC; le impostazioni effettivamente applicate alla job (ten-bit, worker, frazione di bitrate minimo, modalità di grain, codec audio, durata di esecuzione); le dimensioni di input/output e il rapporto di compressione; la distribuzione del bitrate di output per chunk; e le statistiche per chunk su CRF usato, retry e granularità cinematografica.",
+      "Report\nA text report (<name>_report.txt) is generated next to the output. Besides codec, resolution, fps, bitrate, encoder, passes, and measured quality, it now includes: the UTC timestamp; the settings actually applied to the job (ten-bit, workers, min-bitrate fraction, film-grain mode, audio codec, elapsed time); the input/output sizes and compression ratio; the per-chunk output-bitrate distribution; and per-chunk statistics on the CRF used, retries, and film grain."),
     ("h", "4. Controllo della qualità", "4. Quality control"),
     ("p",
      "Ogni scena viene verificata misurando la metrica percettiva (VMAF, XPSNR o SSIM) sull'output rispetto al sorgente, calcolando sia il valore medio sia il p5 (percentile 5, caso peggiore). Un attempt è accettato quando la media è >= target e il p5 è >= target. Nel primo attempt la tolleranza sulla media è rilassata di 0.40 punti se il target è < 96, altrimenti di 0.25. Tutti i punteggi sono su scala 0-100.",
@@ -290,7 +290,7 @@ def main(lang, out_path):
     pdf.multi_cell(w=content_w, text="Manuale d'uso" if lang == "it" else "User manual", align="L")
     pdf.set_xy(MARGIN, pdf.y)
     pdf.set_font(F_REG, "", 9)
-    pdf.multi_cell(w=content_w, text="Versione 0.79" if lang == "it" else "Version 0.79", align="L")
+    pdf.multi_cell(w=content_w, text="Versione 0.80" if lang == "it" else "Version 0.80", align="L")
     y = pdf.y + 6.0
 
     def est_lines(text, w):

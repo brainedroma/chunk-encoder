@@ -1,6 +1,11 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.79`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.80`).
+
+## v0.80 (2026-12-06)
+
+### Changed
+- **Text report now documents the effective job, file sizes, and per-chunk encoding statistics.** The generated `<name>_report.txt` (written next to the output) previously covered only codec, resolution, fps, bitrate, encoder, passes, and measured quality. It now also records a human-readable UTC generation timestamp; the settings actually applied to the run (ten-bit, worker count, min-bitrate fraction, film-grain mode, audio codec, and elapsed wall-clock time); the input and output file sizes in human-readable form plus the compression ratio; a per-chunk output-bitrate distribution (min/max/average and a 10-bucket histogram of the encoded segments); and per-chunk statistics on the CRF range used, the number of chunks that required a retry (and how many extra attempts that involved), how many were accepted on the first attempt, and how many carry film grain. A unit test asserts all of these fields appear in the rendered report.
 
 ## v0.79 (2026-12-06)
 

@@ -33,6 +33,24 @@ pub struct EngineResult {
     pub scene_crf: Vec<u32>,
     /// Human-readable encoder speed tier label applied to the accepted run.
     pub preset: String,
+    /// Whether ten-bit encoding was requested for this run.
+    pub ten_bit: bool,
+    /// Film-grain mode applied to the accepted run.
+    pub film_grain_mode: crate::chunk_encode::FilmGrainMode,
+    /// Human-readable audio codec label for the accepted run.
+    pub audio_codec_label: String,
+    /// Number of worker processes used for the accepted run.
+    pub workers: usize,
+    /// Minimum output bitrate as a fraction of source average bitrate.
+    pub min_bitrate_fraction: f64,
+    /// Byte size of the produced output file (0 if absent).
+    pub output_size_bytes: u64,
+    /// Byte size of the input file (0 if unknown).
+    pub input_size_bytes: u64,
+    /// Wall-clock duration of this workflow run in seconds.
+    pub elapsed_seconds: f64,
+    /// Per-chunk outcomes collected during the encode (aligned by chunk index).
+    pub chunks: Vec<crate::chunk_encode::ChunkOutcome>,
 }
 
 /// Per-chunk record for the live log / report.
@@ -66,6 +84,7 @@ pub fn run_workflow(
     audio_codec: &str,
     audio_bitrate: u32,
 ) -> EngineResult {
+    let start = std::time::Instant::now();
     // 1. Probe source (for display + fallback duration).
     let src = ffmpeg::probe_stream_info(input, log, cancelled, registry);
     let src_avg_bps = src.as_ref().map(|s| {
@@ -147,6 +166,7 @@ pub fn run_workflow(
     let mut passes: Vec<PassRecord> = Vec::new();
     let mut scene_crf: Vec<u32> = Vec::new();
     let mut ok_passes = 0usize;
+    let mut chunks: Vec<crate::chunk_encode::ChunkOutcome> = Vec::new();
 
     if analysis.n_frames == 0 || analysis.scenes.is_empty() {
         // Degraded mode: whole-file encode at a single CRF, then verify against the full source.
@@ -180,6 +200,16 @@ pub fn run_workflow(
         }
           { let mut p = progress.lock().unwrap(); p.advance(); }
          passes.push(PassRecord { pass: 1, crf, score_mean: quality.mean, score_p5: quality.percentile5, accepted: ok });
+          // Degraded (whole-file) run: record a single synthetic chunk outcome so the report's
+          // bitrate distribution and CRF/grain stats include the whole-file output.
+          chunks.push(crate::chunk_encode::ChunkOutcome {
+              file_size: std::fs::metadata(output).map(|m| m.len()).unwrap_or(0),
+              duration_s: src.as_ref().map(|s| s.duration).unwrap_or(0.0),
+              crf,
+              grain_level: if film_grain_mode.is_on() { 1 } else { 0 },
+              attempts: 1,
+              first_attempt_accepted: ok,
+          });
      } else {
         // Closed-loop per-chunk encoding with perceptual verification + retry (inside run_chunked).
          let initial_crf = chunk_encode::quality_to_crf(target_quality);
@@ -200,6 +230,7 @@ pub fn run_workflow(
         if res.ok {
             ok_passes += 1;
         }
+        chunks = res.chunks.iter().filter_map(|c| c.clone()).collect();
         // Aggregate the per-chunk scores into a single overall metric, weighted by each chunk's frame count so the
         // final episode VMAF/SSIM reflects the real temporal extent of every promoted chunk (not a uniform average
         // over chunks or an unweighted minimum).
@@ -250,6 +281,12 @@ pub fn run_workflow(
         Some(format!("No pass produced a valid encoded video at '{}'", output))
     };
 
+    // Report values derived from the produced artifacts and the run's wall-clock timing.
+    let output_size_bytes = out_info.as_ref().map(|s| s.size_bytes).unwrap_or_else(|| std::fs::metadata(output).map(|m| m.len()).unwrap_or(0));
+    let input_size_bytes = src.as_ref().map(|s| s.size_bytes).unwrap_or_else(|| std::fs::metadata(input).map(|m| m.len()).unwrap_or(0));
+    let elapsed_seconds = start.elapsed().as_secs_f64();
+    let audio_codec_label = if audio_codec.to_lowercase() == "copy" { "Copy".into() } else { format!("Opus {}k", audio_bitrate / 1000) };
+
     let mut result = EngineResult {
         input: input.to_string(),
         output: output.to_string(),
@@ -265,6 +302,15 @@ pub fn run_workflow(
         error: hard_error,
         scene_crf,
         preset: crate::config::preset_label(preset_idx).to_string(),
+        ten_bit,
+        film_grain_mode,
+        audio_codec_label,
+        workers,
+        min_bitrate_fraction,
+        output_size_bytes,
+        input_size_bytes,
+        elapsed_seconds,
+        chunks,
     };
     result.passes = passes;
 

@@ -62,6 +62,14 @@ impl FilmGrainMode {
     pub fn is_on(&self) -> bool {
         !matches!(self, FilmGrainMode::Off)
     }
+    /// Human-readable label for the report / UI.
+    pub fn label(&self) -> String {
+        match self {
+            FilmGrainMode::Off => "Off".into(),
+            FilmGrainMode::Auto => "Auto".into(),
+            FilmGrainMode::Fixed(level) => format!("Fixed (level {})", level),
+        }
+    }
 }
 
 /// One half-open frame-index range to encode at a given CRF (initial value; retries adjust it).
@@ -97,7 +105,7 @@ pub const MIN_BITRATE_FRACTION: f64 = 0.6;
     // before giving up, so the per-chunk bitrate floor has a real chance to be reached.
     const MAX_RETRIES: usize = 12;
     const RETRY_STEP: f64 = 4.0;
-const HARD_CRF_FLOOR: f64 = 14.0;
+pub const HARD_CRF_FLOOR: f64 = 14.0;
 
 /// Parse a numeric field value that follows `key` in a line of ffmpeg stderr output.
 fn num_after(s: &str, key: &str) -> Option<f64> {
@@ -1070,11 +1078,30 @@ fn recompute_crf(complexity: f64, base_crf: f64) -> u32 {
     crf as u32
 }
 
+/// Per-chunk outcome captured during the chunked encode+verify loop (indexed by chunk index).
+#[derive(Debug, Default, Clone)]
+pub struct ChunkOutcome {
+    /// Byte size of the final encoded chunk file on disk.
+    pub file_size: u64,
+    /// Duration of this chunk in seconds.
+    pub duration_s: f64,
+    /// CRF used by the accepted (best) attempt for this chunk.
+    pub crf: u32,
+    /// SVT-AV1 film-grain level applied to this chunk (0 = off).
+    pub grain_level: u32,
+    /// Number of actual encode attempts made for this chunk.
+    pub attempts: usize,
+    /// True when the chunk was accepted on its very first encode attempt.
+    pub first_attempt_accepted: bool,
+}
+
 /// Result of running the chunked encode+verify loop over all scenes.
 #[derive(Default)]
 pub struct ChunkRunResult {
     pub ok: bool,
     pub scores: Vec<Option<crate::quality::ChunkScore>>,
+    /// Per-chunk outcomes (indexed by chunk index).
+    pub chunks: Vec<Option<ChunkOutcome>>,
 }
 
 /// Frame/duration-weighted aggregate of per-chunk verification scores into a single episode metric.
@@ -1383,6 +1410,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
     }
     let final_paths = Arc::new(Mutex::new(vec![None as Option<PathBuf>; n]));
     let scores = Arc::new(Mutex::new(vec![None as Option<crate::quality::ChunkScore>; n]));
+    let chunk_outcomes = Arc::new(Mutex::new(vec![None as Option<ChunkOutcome>; n]));
     let claimed = Arc::new(Mutex::new(0usize));
     // Shared history of recent winning CRFs, used to warm-start later chunks near the
     // recently-observed effective compression level.
@@ -1410,6 +1438,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     let mut best_score: Option<crate::quality::ChunkScore> = None;
                     let mut best_enc: Option<PathBuf> = None;
                     let mut did_accept = false;
+                    let mut attempts = 0usize;
                     let mut cur_crf = r.crf as f64;
                     // Set when Cancel is observed mid-attempt; drives partial-file cleanup + worker exit.
                     let mut cancelled_mid = false;
@@ -1540,7 +1569,8 @@ fn percentile_25(vals: &[f64]) -> f64 {
                          let enc_path = wd.join(format!("chunk_{idx}_{a}.mp4"));
                             last_enc = Some(enc_path.clone());
                           // Encode from the pre-extracted lossless reference: no re-trim and no full-source decode.
-                          let ok = encode_one(&ref_path.to_string_lossy(), encoder, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, &hdr, &preset_args, threads_per_worker, grain, film_grain_mode.is_on());
+                          attempts += 1;
+                           let ok = encode_one(&ref_path.to_string_lossy(), encoder, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, &hdr, &preset_args, threads_per_worker, grain, film_grain_mode.is_on());
                                 // (attempt progress is recorded via log_push/log_retry below)
                             // Cancel check right after encoding.
                             if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { cancelled_mid = true; break; } }
@@ -1675,6 +1705,17 @@ Ok(sc) => {
                     // Canonical holds the chunk after promotion (or was reused from cache); point the
                     // concat list at the file that actually exists on disk, not the transient attempt path.
                     final_paths.lock().unwrap()[idx] = if canonical.exists() { Some(canonical.clone()) } else if best_enc.is_some() { best_enc.clone() } else { None };
+                    // Record this chunk's outcome for the report (bitrate distribution, CRF/retry/grain stats).
+                    let final_path = final_paths.lock().unwrap()[idx].clone();
+                    let file_size = final_path.as_ref().and_then(|p| fs::metadata(p).ok().map(|m| m.len())).unwrap_or(0);
+                    chunk_outcomes.lock().unwrap()[idx] = Some(ChunkOutcome {
+                        file_size,
+                        duration_s: r.duration_s,
+                        crf: cur_crf as u32,
+                        grain_level: r.grain_level,
+                        attempts,
+                        first_attempt_accepted: did_accept && attempts <= 1,
+                    });
                 }
             });
         }
@@ -1691,7 +1732,7 @@ Ok(sc) => {
     if let Some(c) = cancelled {
         if c.load(Ordering::Relaxed) {
             crate::ffmpeg::log_push(log, format!("[PHASE] Cancelled — skipping join & remux"));
-            return ChunkRunResult { ok: false, scores: scores.lock().unwrap().clone() };
+            return ChunkRunResult { ok: false, scores: scores.lock().unwrap().clone(), chunks: chunk_outcomes.lock().unwrap().clone() };
         }
     }
     crate::ffmpeg::log_push(log, format!("[PHASE] Joining segments & remuxing"));
@@ -1721,7 +1762,7 @@ Ok(sc) => {
         }
     }
     if missing > 0 {
-        return ChunkRunResult { ok: false, scores: scores.lock().unwrap().clone() };
+        return ChunkRunResult { ok: false, scores: scores.lock().unwrap().clone(), chunks: chunk_outcomes.lock().unwrap().clone() };
     }
     let list_path = wd.join("list.txt");
     fs::write(&list_path, lines.join("\n")).ok();
@@ -1737,14 +1778,14 @@ Ok(sc) => {
         crate::ffmpeg::log_error(log, format!("[CONCAT] ffmpeg failed: {}", concat_stderr));
     }
     if !file_non_empty(&combined) {
-        return ChunkRunResult { ok: false, scores: scores.lock().unwrap().clone() };
+        return ChunkRunResult { ok: false, scores: scores.lock().unwrap().clone(), chunks: chunk_outcomes.lock().unwrap().clone() };
     }
 
     let ok = join_and_remux(&combined, input, output, log, cancelled, registry, hdr, audio_codec, audio_bitrate);
     // Remove the working directory only on success; failed/cancelled runs keep their
     // chunk artifacts so a later run can resume instead of re-encoding.
     if ok { wd_owner.finish(); }
-    ChunkRunResult { ok, scores: scores.lock().unwrap().clone() }
+    ChunkRunResult { ok, scores: scores.lock().unwrap().clone(), chunks: chunk_outcomes.lock().unwrap().clone() }
 }
 
 /// Atomically promote an encoded chunk (`src`) to its canonical path (`dst`) so a torn, partial
