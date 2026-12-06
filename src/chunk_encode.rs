@@ -280,7 +280,8 @@ fn parse_count(text: &str) -> Option<usize> {
 /// Escape a filename for use as the value of the lavfi `movie=` option: `[`/`]` delimit filter
 /// subgraphs, and `\`, `'`, `=`, `:`, `,`, `;` are option/graph separators, so every one of them
 /// must be backslash-escaped to stay literal.
-fn escape_lavfi_filename(name: &str) -> String {
+#[allow(dead_code)]
+pub fn escape_lavfi_filename(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
         match c {
@@ -295,7 +296,7 @@ fn escape_lavfi_filename(name: &str) -> String {
 }
 
 /// Probe per-frame data (pts_time, size, si/ti, scdet score) using lavfi.
-fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Vec<FrameData> {
+pub fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Vec<FrameData> {
     let file = Path::new(input);
     let cwd = match file.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -310,12 +311,17 @@ fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&Ato
         return vec![];
     }
     let ff = embed::ffprobe_path();
+    // Pass the base filename as a raw `-i` argument (cwd already set to the parent directory)
+    // instead of embedding it in a lavfi `movie=` filter value: raw path arguments are not run
+    // through the filtergraph parser, so names with apostrophes, brackets, colons or spaces
+    // always resolve correctly. Restrict to the first video stream so the frame list matches
+    // what the lavfi `movie=` source returned (video-only, not audio).
     let args: Vec<String> = vec![
         ff.to_string_lossy().into(),
         "-v".into(), "error".into(),
-            "-f".into(), "lavfi".into(),
-            "-i".into(), format!("movie={}", escape_lavfi_filename(&base)),
-            "-show_entries".into(), "frame=pts_time,pict_type,pkt_size,tags:frame_tags".into(),
+        "-i".into(), base.into(),
+        "-select_streams".into(), "v:0".into(),
+        "-show_entries".into(), "frame=pts_time,pict_type,pkt_size,tags:frame_tags".into(),
         "-of".into(), "json".into(),
     ];
     let (_ok, stdout, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));

@@ -134,3 +134,28 @@ impl DistributionSummary {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    /// Regression test for filenames that carry an apostrophe inside a word, square brackets
+    /// around a quality tag, and unquoted spaces (the common TV-rip title form). Before the
+    /// lavfi `movie=` escaping was hardened, ffprobe failed to parse the filter graph on such
+    /// names and returned zero frames, silently degrading the whole run to a single-file encode.
+    #[test]
+    fn scene_analysis_survives_apostrophe_and_brackets_in_filename() {
+        let input = crate::test_utils::test_video();
+        assert!(input.exists(), "test fixture missing");
+        let dir = crate::test_utils::test_dir();
+        let target = dir.join("Geronimo Stilton - 1x16 - Che Pasticcio L'amore! [WEBRip 1080p].mp4");
+        if target.exists() {
+            let _ = std::fs::remove_file(&target);
+        }
+        std::fs::copy(&input, &target).expect("copy fixture to special-character name");
+        let log: Arc<Mutex<crate::ffmpeg::LogStore>> = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
+        let frames = crate::chunk_encode::probe_frames(&target.to_string_lossy(), &log, None, None);
+        assert!(!frames.is_empty(), "no frames parsed for apostrophe+bracket filename (lavfi movie= parse failure)");
+        let _ = std::fs::remove_file(&target);
+    }
+}

@@ -1,6 +1,12 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.77`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.78`).
+
+## v0.78 (2026-12-06)
+
+### Changed
+- **Robust scene analysis for filenames with special characters.** The per-frame probe embedded the input path in a lavfi `movie=` filter value, which requires backslash-escaping; that handled brackets and colons but not apostrophes, so a typical TV-rip title such as `Geronimo Stilton - 1x16 - Che Pasticcio L'amore! [WEBRip 1080p].mkv` failed to parse and yielded zero frames, silently degrading the whole run to a single-file encode. The probe now passes the base filename as a direct `-i` argument (with the working directory set to the file's parent) restricted to the first video stream (`-select_streams v:0`), which resolves names containing apostrophes, brackets, colons or spaces while returning exactly the same video-only frame set the previous lavfi source produced. An end-to-end unit test covers an apostrophe-and-bracket filename.
+- **Fixed-interval chunk fallback reliably reached for long videos without cuts.** Because scene analysis no longer collapses to zero frames on special-character filenames, videos longer than 20 s that still report no hard cuts after the half-threshold retry are now consistently split into regular 12 s fixed-duration chunks (using real frame timestamps) instead of falling back to encoding the entire file as a single chunk.
 
 ## v0.77 (2026-12-05)
 
