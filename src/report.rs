@@ -48,13 +48,38 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
     // Distribution summary.
     if !result.distribution.is_empty() {
         let sum = DistributionSummary::from(&result.distribution);
-        s.push_str("--- Scene Bitrate Distribution ---\n");
+        s.push_str("--- Source Scene Bitrate Distribution ---\n");
         s.push_str(&format!("  Segments: {}\n", sum.num_segments));
         s.push_str(&format!("  Min bitrate: {} kbps\n", (sum.min_bitrate_bps / 1000.0) as u64));
         s.push_str(&format!("  Max bitrate: {} kbps\n", (sum.max_bitrate_bps / 1000.0) as u64));
         s.push_str(&format!("  Avg bitrate: {} kbps\n", (sum.avg_bitrate_bps / 1000.0) as u64));
     } else {
-        s.push_str("--- Scene Bitrate Distribution --- (none detected)\n");
+        s.push_str("--- Source Scene Bitrate Distribution --- (none detected)\n");
+    }
+
+    // Per-chunk CRF / retry / film-grain statistics.
+    s.push_str("--- CRF / Retry / Grain ---\n");
+    if result.chunks.is_empty() {
+        s.push_str("  (no chunks measured)\n");
+    } else {
+        let crfs: Vec<u32> = result.chunks.iter().map(|o| o.crf).collect();
+        let min_crf = *crfs.iter().min().unwrap_or(&0);
+        let max_crf = *crfs.iter().max().unwrap_or(&0);
+        s.push_str(&format!("  CRF range used: {} - {}\n", min_crf, max_crf));
+        let retries = result.chunks.iter().filter(|o| o.attempts > 1).count();
+        let extra_attempts: usize = result.chunks.iter().map(|o| o.attempts.saturating_sub(1)).sum();
+        s.push_str(&format!("  Chunks requiring retry: {} ({} extra attempts)\n", retries, extra_attempts));
+        let first_ok = result.chunks.iter().filter(|o| o.first_attempt_accepted).count();
+        s.push_str(&format!("  Chunks accepted on first attempt: {}\n", first_ok));
+        let total_chunks = result.chunks.len();
+        let grain_chunks = result.chunks.iter().filter(|o| o.grain_level > 0).count();
+        s.push_str(&format!("  Chunks with film grain: {}/{}\n", grain_chunks, total_chunks));
+        if grain_chunks > 0 {
+            let grain_sum: u32 = result.chunks.iter().filter(|o| o.grain_level > 0).map(|o| o.grain_level).sum();
+            s.push_str(&format!("  Avg film grain (on grained chunks): {:.1}\n", grain_sum as f64 / grain_chunks as f64));
+        } else {
+            s.push_str("  Avg film grain (on grained chunks): -\n");
+        }
     }
 
     // Per-chunk output bitrate distribution of the encoded segments.
@@ -81,25 +106,6 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
         }
     }
 
-    // Per-chunk CRF / retry / film-grain statistics.
-    s.push_str("--- CRF / Retry / Grain ---\n");
-    if result.chunks.is_empty() {
-        s.push_str("  (no chunks measured)\n");
-    } else {
-        let crfs: Vec<u32> = result.chunks.iter().map(|o| o.crf).collect();
-        let min_crf = *crfs.iter().min().unwrap_or(&0);
-        let max_crf = *crfs.iter().max().unwrap_or(&0);
-        s.push_str(&format!("  Chunks measured: {}\n", result.chunks.len()));
-        s.push_str(&format!("  CRF range used: {} - {}\n", min_crf, max_crf));
-        let retries = result.chunks.iter().filter(|o| o.attempts > 1).count();
-        let extra_attempts: usize = result.chunks.iter().map(|o| o.attempts.saturating_sub(1)).sum();
-        s.push_str(&format!("  Chunks requiring retry: {} ({} extra attempts)\n", retries, extra_attempts));
-        let first_ok = result.chunks.iter().filter(|o| o.first_attempt_accepted).count();
-        s.push_str(&format!("  Chunks accepted on first attempt: {}\n", first_ok));
-        let grain_chunks = result.chunks.iter().filter(|o| o.grain_level > 0).count();
-        s.push_str(&format!("  Chunks with film grain: {}\n", grain_chunks));
-    }
-
     // Error.
     if let Some(err) = &result.error {
         s.push_str("--- Error ---\n");
@@ -116,12 +122,17 @@ fn format_utc_timestamp() -> String {
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    format_utc_timestamp_from_secs(secs)
+}
+
+/// Format a UTC timestamp from epoch seconds as `YYYY-MM-DD HH:MM:SS UTC`.
+fn format_utc_timestamp_from_secs(secs: u64) -> String {
     let days = secs / 86400;
     let sod = secs % 86400;
     let h = sod / 3600;
     let m = (sod % 3600) / 60;
     let s = sod % 60;
-    let z = days as i64;
+    let z = days as i64 + 719_468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = z - era * 146097;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -168,29 +179,10 @@ fn output_bitrate_distribution(outcomes: &[crate::chunk_encode::ChunkOutcome]) -
     let min = kbps.iter().cloned().fold(f64::INFINITY, f64::min);
     let max = kbps.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let avg = kbps.iter().sum::<f64>() / kbps.len() as f64;
-    const BUCKETS: usize = 10;
-    let range = max - min;
-    let mut counts = vec![0usize; BUCKETS];
-    for &b in &kbps {
-        let idx = if range > 0.0 {
-            ((b - min) / range * BUCKETS as f64).floor() as usize
-        } else {
-            0
-        };
-        let idx = idx.min(BUCKETS - 1);
-        counts[idx] += 1;
-    }
     let mut out = String::new();
-    out.push_str(&format!("  Min output bitrate: {} kbps\n", min as u64));
-    out.push_str(&format!("  Max output bitrate: {} kbps\n", max as u64));
-    out.push_str(&format!("  Avg output bitrate: {} kbps\n", avg as u64));
-    for (i, &c) in counts.iter().enumerate() {
-        if c > 0 {
-            let lo = min + i as f64 * range / BUCKETS as f64;
-            let hi = min + (i + 1) as f64 * range / BUCKETS as f64;
-            out.push_str(&format!("  [{}k, {}k): {}\n", lo as u64, hi as u64, c));
-        }
-    }
+    out.push_str(&format!("  Min chunk bitrate: {} kbps\n", min as u64));
+    out.push_str(&format!("  Max chunk bitrate: {} kbps\n", max as u64));
+    out.push_str(&format!("  Avg chunk bitrate: {} kbps\n", avg as u64));
     out
 }
 
@@ -273,11 +265,20 @@ mod tests {
         assert!(content.contains("Audio codec: Copy"), "missing audio codec label");
         assert!(content.contains("Elapsed time: 1m 15s"), "missing elapsed time");
         // Per-chunk CRF / retry / grain statistics.
-        assert!(content.contains("Chunks measured: 2"), "missing chunk count");
         assert!(content.contains("CRF range used: 16 - 20"), "missing CRF range");
         assert!(content.contains("Chunks requiring retry: 1 (1 extra attempts)"), "missing retry stats");
         assert!(content.contains("Chunks accepted on first attempt: 1"), "missing first-attempt stat");
-        assert!(content.contains("Chunks with film grain: 2"), "missing film grain count");
+        assert!(content.contains("Chunks with film grain: 2/2"), "missing film grain count");
+        assert!(content.contains("Avg film grain (on grained chunks): 3.0"), "missing avg film grain");
+        // Per-chunk output bitrate distribution (min/max/avg, no histogram).
+        assert!(content.contains("Min chunk bitrate: 4000 kbps"), "missing min chunk bitrate");
+        assert!(content.contains("Max chunk bitrate: 8000 kbps"), "missing max chunk bitrate");
+        assert!(content.contains("Avg chunk bitrate: 6000 kbps"), "missing avg chunk bitrate");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn report_utc_timestamp_formats_real_year() {
+        assert_eq!(format_utc_timestamp_from_secs(1796590000), "2026-12-06 20:46:40 UTC");
     }
 }

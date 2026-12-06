@@ -290,7 +290,7 @@ def main(lang, out_path):
     pdf.multi_cell(w=content_w, text="Manuale d'uso" if lang == "it" else "User manual", align="L")
     pdf.set_xy(MARGIN, pdf.y)
     pdf.set_font(F_REG, "", 9)
-    pdf.multi_cell(w=content_w, text="Versione 0.80" if lang == "it" else "Version 0.80", align="L")
+    pdf.multi_cell(w=content_w, text="Versione 0.81" if lang == "it" else "Version 0.81", align="L")
     y = pdf.y + 6.0
 
     def est_lines(text, w):

@@ -1,6 +1,15 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.80`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.81`).
+
+## v0.81 (2026-12-06)
+
+### Fixed
+- **UTC report timestamp rendered the wrong year.** The civil-from-days date algorithm was missing its epoch offset, so the generation timestamp in `<name>_report.txt` showed a year around `0057` instead of the real one (e.g. `0057-02-03` instead of `2026-12-06` for the same moment). The offset is now applied and the timestamp renders the correct year. A unit test asserts that a fixed epoch-second value formats to `2026-12-06 20:46:40 UTC`.
+
+### Changed
+- **Report grain statistics reflect the level actually used per chunk.** The text report previously reported the film-grain level from the job configuration, which stayed `0` when the level is measured automatically per chunk (`Film grain: Auto`), undercounting the number of chunks with film grain. It now reports the grain level actually applied while encoding each chunk, shows how many of the total chunks carry film grain, and adds the average grain level across those grained chunks.
+- **Report sections reordered and de-duplicated.** The `--- CRF / Retry / Grain ---` section — which no longer repeats the total chunk count already shown in the source-scene distribution above — now appears before `--- Output Bitrate Distribution ---`, and both appear before `--- Result ---`. The output-bitrate distribution now lists only the min/max/average chunk bitrate (no 10-bucket histogram), and the source scene distribution header is renamed to `Source Scene Bitrate Distribution` to distinguish it from the per-chunk output-bitrate distribution.
 
 ## v0.80 (2026-12-06)
 

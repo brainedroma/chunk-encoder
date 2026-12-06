@@ -1712,7 +1712,7 @@ Ok(sc) => {
                         file_size,
                         duration_s: r.duration_s,
                         crf: cur_crf as u32,
-                        grain_level: r.grain_level,
+                        grain_level: grain,
                         attempts,
                         first_attempt_accepted: did_accept && attempts <= 1,
                     });
