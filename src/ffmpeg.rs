@@ -699,10 +699,12 @@ mod tests {
         // Runs the exact code path used when the user picks a file (Browse / drag-and-drop):
         // ffprobe run → JSON parse → fraction/dimensions extraction. A previous off-by-one in
         // parse_fraction_field panicked here on any file with r_frame_rate present.
-        let fixture = r"G:\av1test\tA.mp4";
-        assert!(std::fs::metadata(fixture).is_ok(), "fixture missing: {}", fixture);
+        // Use the shared fixture resolver (env override → G:\av1test\tA.mp4 → generated clip)
+        // so the test runs on any machine, not just one with the fixed dev video present.
+        let fixture = crate::test_utils::test_video();
+        assert!(std::fs::metadata(&fixture).is_ok(), "fixture missing: {}", fixture.display());
         let log: CmdLog = std::sync::Arc::new(std::sync::Mutex::new(LogStore::default()));
-        let info = probe_stream_info(fixture, &log, None, None).expect("probe returned None (ffprobe failed or empty output)");
+        let info = probe_stream_info(&fixture.to_string_lossy(), &log, None, None).expect("probe returned None (ffprobe failed or empty output)");
         assert!(info.width > 0 && info.height > 0, "expected non-zero dimensions, got {}x{}", info.width, info.height);
         assert!(info.fps_num > 0, "expected non-zero fps_num (r_frame_rate must parse), got {}", info.fps_num);
         // The fixture is ~8s; ffprobe reports duration as a quoted string with leading

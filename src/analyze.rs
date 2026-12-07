@@ -46,7 +46,7 @@ fn detect_scenes(input: &str) -> Vec<f64> {
             }
         }
     }
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    times.sort_by(f64::total_cmp);
     times
 }
 
@@ -127,8 +127,8 @@ impl DistributionSummary {
         }
         let bps: Vec<f64> = segments.iter().map(|s| s.bitrate_bps).collect();
         Self {
-            min_bitrate_bps: *bps.iter().min_by(|a, b| a.partial_cmp(b).unwrap()).unwrap(),
-            max_bitrate_bps: *bps.iter().max_by(|a, b| a.partial_cmp(b).unwrap()).unwrap(),
+            min_bitrate_bps: *bps.iter().min_by(|a, b| a.total_cmp(b)).unwrap(),
+            max_bitrate_bps: *bps.iter().max_by(|a, b| a.total_cmp(b)).unwrap(),
             avg_bitrate_bps: bps.iter().sum::<f64>() / bps.len() as f64,
             num_segments: segments.len(),
         }

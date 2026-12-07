@@ -135,13 +135,10 @@ pub fn detect_available(ffmpeg: &str, log: &crate::ffmpeg::CmdLog) -> Vec<String
 }
 
 /// Does the ffmpeg -encoders output contain this encoder id as a distinct token?
+/// Only exact whitespace-delimited tokens count: a substring match would false-positive on
+/// longer names that end with this id (e.g. searching "av1_mf" matching "libav1_mf").
 fn has_encoder_id(text: &str, id: &str) -> bool {
-    text.split_whitespace()
-        .any(|tok| tok == id)
-        || text.lines().any(|l| {
-            l.split_whitespace().any(|t| t == id)
-                || l.trim_end_matches(|c: char| c.is_ascii_alphanumeric() == false).contains(&format!("{} ", id))
-        })
+    text.split_whitespace().any(|tok| tok == id)
 }
 
 /// Pick a sensible default encoder: prefer SVT-AV1 (software reference); fall back to the first

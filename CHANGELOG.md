@@ -2,6 +2,22 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.83 (2026-12-07)
+
+### Fixed
+- **Whole-file encode cache is now validated against a job fingerprint.** The `combined_video.mp4` left in the `.av1_work_*` directory by a previous whole-file run was reused based only on its existence and size, so a resumed run with a different encoder, CRF, or grain level would silently re-attach the stale encode to the new output. The cache is now reused only when the persisted fingerprint (input path + size, encoder, CRF, grain level — stored in `whole_state.json`) matches the current job; otherwise the file is re-encoded.
+- **No more panics on NaN metric/PTS values.** Several sorting and percentile helpers used `partial_cmp().unwrap()`, which panics when a value is NaN (e.g. a malformed `pts_time` in container metadata or a NaN VMAF score). All of them now order with `total_cmp`, so degenerate data degrades gracefully instead of crashing a worker thread.
+- **state.json and the report now record the CRF that was actually accepted.** When a chunk needed retries, the persisted `VerifiedChunk.crf` and the per-chunk report statistics carried the last (discarded) retry CRF instead of the CRF of the attempt that was promoted. The accepted/best attempt's CRF is now tracked separately and persisted.
+- **Encoder detection no longer false-positives on suffix matches.** `has_encoder_id` accepted substring matches, so probing for `av1_mf` could match a longer encoder name ending in `av1_mf` (e.g. `libav1_mf`). It now matches only exact whitespace-delimited tokens of the `ffmpeg -encoders` output.
+
+### Changed
+- **End-to-end probe test no longer depends on a machine-specific fixture path.** `probe_stream_info_end_to_end` now uses the shared fixture resolver (`CHUNK_ENCODER_TEST_VIDEO` env override → `G:\av1test\tA.mp4` → generated clip) so it runs on any machine.
+
+## v0.82 (2026-12-07)
+
+### Changed
+- **Initial CRF warm-start lowered on high-grain scenes at high targets.** When a scene carries heavy analog film grain (grain level >= 15) alongside a high quality target (>= 94.0), the initial warm-start CRF used before the closed loop begins is now lowered by 3 points, or by 4 points when the grain is very heavy (>= 22) at an even higher target (>= 95.0), clamped to the CRF 14 floor. This starts the retry loop closer to lossless so noisy scenes need fewer retries; when the grain or target is below threshold the initial CRF is unchanged. A unit test covers the offset thresholds and the CRF 14 clamp.
+
 ## v0.81 (2026-12-06)
 
 ### Fixed
@@ -10,11 +26,6 @@ All entries below are reconstructed from git history (one release per commit, ta
 ### Changed
 - **Report grain statistics reflect the level actually used per chunk.** The text report previously reported the film-grain level from the job configuration, which stayed `0` when the level is measured automatically per chunk (`Film grain: Auto`), undercounting the number of chunks with film grain. It now reports the grain level actually applied while encoding each chunk, shows how many of the total chunks carry film grain, and adds the average grain level across those grained chunks.
 - **Report sections reordered and de-duplicated.** The `--- CRF / Retry / Grain ---` section — which no longer repeats the total chunk count already shown in the source-scene distribution above — now appears before `--- Output Bitrate Distribution ---`, and both appear before `--- Result ---`. The output-bitrate distribution now lists only the min/max/average chunk bitrate (no 10-bucket histogram), and the source scene distribution header is renamed to `Source Scene Bitrate Distribution` to distinguish it from the per-chunk output-bitrate distribution.
-
-## v0.82 (2026-12-07)
-
-### Changed
-- **Initial CRF warm-start lowered on high-grain scenes at high targets.** When a scene carries heavy analog film grain (grain level >= 15) alongside a high quality target (>= 94.0), the initial warm-start CRF used before the closed loop begins is now lowered by 3 points, or by 4 points when the grain is very heavy (>= 22) at an even higher target (>= 95.0), clamped to the CRF 14 floor. This starts the retry loop closer to lossless so noisy scenes need fewer retries; when the grain or target is below threshold the initial CRF is unchanged. A unit test covers the offset thresholds and the CRF 14 clamp.
 
 ## v0.80 (2026-12-06)
 

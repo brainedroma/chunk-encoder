@@ -231,7 +231,7 @@ if let Some(c) = cancelled { if c.load(std::sync::atomic::Ordering::Relaxed) { r
         let mean = scores.first().copied().unwrap_or(0.0);
         return Ok(ChunkScore { mean, p5: mean });
     }
-    scores.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    scores.sort_by(f64::total_cmp);
     let mean = scores.iter().sum::<f64>() / scores.len() as f64;
     let p5 = percentile_p(&scores, 0.05);
     Ok(ChunkScore { mean, p5 })

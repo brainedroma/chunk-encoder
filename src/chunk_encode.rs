@@ -1314,7 +1314,7 @@ fn parse_leading_number(s: &str) -> Option<f64> {
 fn percentile_25(vals: &[f64]) -> f64 {
     if vals.is_empty() { return 0.0; }
     let mut v = vals.to_vec();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_by(f64::total_cmp);
     let p = ((v.len() - 1) as f64 * 0.25) as usize;
     v[p.min(v.len() - 1)]
 }
@@ -1454,6 +1454,9 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     let mut did_accept = false;
                     let mut attempts = 0usize;
                     let mut cur_crf = r.crf as f64;
+                    // CRF of the attempt that produced the current best result — persisted with the
+                    // chunk so state.json and the report never carry a CRF from a later, discarded retry.
+                    let mut best_crf = cur_crf;
                     // Set when Cancel is observed mid-attempt; drives partial-file cleanup + worker exit.
                     let mut cancelled_mid = false;
                     // Path of the most recent attempt file created in this chunk (for cancel-time cleanup).
@@ -1471,6 +1474,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                             if m.len() > 1024 && m.len() == record.file_size && record.frames == expected_frames {
                                 if record.mean_score > 0.0 {
                                     best_enc = Some(canonical.clone());
+                                    best_crf = record.crf;
                                     did_accept = true;
                                     best_score = Some(crate::quality::ChunkScore { mean: record.mean_score, p5: record.p5_score });
                                     progress.lock().unwrap().set_last_score(record.mean_score);
@@ -1518,6 +1522,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                 match probe_chunk_frame_count(&canonical, log) {
                                     Some(actual) if expected_frames > 0 && actual == expected_frames => {
                                         best_enc = Some(canonical.clone());
+                                        best_crf = r.crf as f64;
                                         did_accept = true;
                                         crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] Resuming from cached chunk ({} bytes, {} frames)", m.len(), expected_frames));
                                         let have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024
@@ -1627,6 +1632,7 @@ Ok(sc) => {
     if accepted {
         best_score = Some(sc.clone());
         best_enc = Some(enc_path.clone());
+        best_crf = cur_crf;
         did_accept = true;
         if a == 0 {
             crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED (within -{tol:.2} mean / -0.20 p5 tolerance)"));
@@ -1644,6 +1650,7 @@ Ok(sc) => {
                                      if best_score.is_none() || m > prev_mean {
                                          best_score = Some(sc.clone());
                                         best_enc = Some(enc_path.clone());
+                                        best_crf = cur_crf;
                                     }
                                       let step = adaptive_retry_step(m, p, target_quality, met_bits);
                                       let next_crf = (cur_crf - step).clamp(HARD_CRF_FLOOR, 52.0);
@@ -1664,6 +1671,7 @@ Ok(sc) => {
                                     if best_enc.is_none() {
                                         best_score = None;
                                         best_enc = Some(enc_path.clone());
+                                        best_crf = cur_crf;
                                     }
                                 }
                                  progress.lock().unwrap().retry();
@@ -1705,7 +1713,7 @@ Ok(sc) => {
                             if let Ok(mm) = fs::metadata(&canonical) {
                                 let mean = best_score.as_ref().map(|s| s.mean).unwrap_or(0.0);
                                 let p5 = best_score.as_ref().map(|s| s.p5).unwrap_or(0.0);
-                                record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, cur_crf, grain);
+                                record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, best_crf, grain);
                             }
                         }
                     }
@@ -1718,7 +1726,7 @@ Ok(sc) => {
                             let mean = match &best_score { Some(s) => s.mean, None => f64::MIN };
                             let p5 = match &best_score { Some(s) => s.p5, None => f64::MIN };
                             crate::ffmpeg::log_warning(log, format!(
-                                "[CHUNK {idx}] max retries exhausted — accepted best-effort crf={cur_crf:.0} mean={mean:.2} p5={p5:.2} bits={kbps:.0}k (target {:.0}, floor {:.0}k)",
+                                "[CHUNK {idx}] max retries exhausted — accepted best-effort crf={best_crf:.0} mean={mean:.2} p5={p5:.2} bits={kbps:.0}k (target {:.0}, floor {:.0}k)",
                                 target_quality, min_kbps));
                         }
                     }
@@ -1733,7 +1741,7 @@ Ok(sc) => {
                     chunk_outcomes.lock().unwrap()[idx] = Some(ChunkOutcome {
                         file_size,
                         duration_s: r.duration_s,
-                        crf: cur_crf as u32,
+                        crf: best_crf as u32,
                         grain_level: grain,
                         attempts,
                         first_attempt_accepted: did_accept && attempts <= 1,
@@ -2016,9 +2024,28 @@ pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log
     let wd = wd_owner.path.clone();
     let ff = embed::ffmpeg_path();
     let combined = wd.join("combined_video.mp4");
-    // Checkpoint/resume: reuse the combined video from a previous run when present.
+    // Checkpoint/resume: reuse the combined video from a previous run only when the encoding
+    // fingerprint (input identity + encoder + CRF + grain level) matches. Without this check a
+    // second run with different parameters would silently reuse the stale combined video.
     let cache_len = fs::metadata(&combined).map(|m| m.len()).unwrap_or(0);
-    if cache_len <= 1024 {
+    let fingerprint = serde_json::json!({
+        "input_path": input,
+        "input_size": fs::metadata(input).map(|m| m.len()).unwrap_or(0),
+        "encoder": encoder,
+        "crf": crf,
+        "grain_level": grain_level,
+    });
+    let cache_matches = cache_len > 1024
+        && fs::read_to_string(wd.join("whole_state.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .map(|old| old == fingerprint)
+            .unwrap_or(false);
+    if cache_len > 1024 && !cache_matches {
+        crate::ffmpeg::log_push(log, "[WHOLE] Encoding parameters changed — discarding stale cached combined video".to_string());
+        let _ = fs::remove_file(&combined);
+    }
+    if cache_len <= 1024 || !cache_matches {
         let threads = physical_core_count();
         let mut a: Vec<String> = vec![
             ff.to_string_lossy().into(),
@@ -2042,6 +2069,10 @@ pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log
         if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { return false; } }
         if !crate::ffmpeg::run_cmd_cancelled(&a, log, cancelled, registry, None).0 || !file_non_empty(&combined) {
             return false;
+        }
+        // Persist the fingerprint so a future resume only reuses this cache when parameters match.
+        if let Ok(json) = serde_json::to_string_pretty(&fingerprint) {
+            let _ = fs::write(wd.join("whole_state.json"), json);
         }
     } else {
         crate::ffmpeg::log_push(log, format!("[WHOLE] Resuming from cached combined video ({} bytes)", cache_len));
