@@ -620,6 +620,20 @@ fn warm_start_crf(rolling_avg: f64, r_crf: u32, base_crf: f64) -> f64 {
     (rolling_avg + (r_crf as f64 - base_crf)).clamp(CRF_FLOOR, CRF_CEIL)
 }
 
+/// Adjust the per-scene initial warm-start CRF when heavy analog film grain is present alongside a
+/// high perceptual target: lower the starting CRF by 3 points (or by 4 points when the grain is very
+/// heavy at an even higher target) so the closed loop starts closer to lossless and burns fewer
+/// retries on noisy scenes. Clamped to the CRF 14 floor; the base CRF is returned unchanged when
+/// the grain or target is below threshold.
+pub fn high_grain_initial_crf(base_crf: f64, target_quality: f64, film_grain: u32) -> f64 {
+    let offset = if target_quality >= 94.0 && film_grain >= 15 {
+        if film_grain >= 22 && target_quality >= 95.0 { 4.0 } else { 3.0 }
+    } else {
+        0.0
+    };
+    (base_crf - offset).clamp(HARD_CRF_FLOOR, CRF_CEIL)
+}
+
 /// CRF value recorded into the shared history after an accepted chunk. When the very first
 /// attempt already overshoots the target by more than 1.5 VMAF points, the chunk needed less
 /// compression than requested: record a nudged-up CRF (clamped to [CRF_FLOOR, CRF_CEIL], not
@@ -1561,6 +1575,14 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                 cur_crf = warm_crf;
                             }
                         }
+                        // High-grain warm-start: when heavy analog film grain coincides with a high
+                        // perceptual target, start the closed loop closer to lossless (lower CRF) so it
+                        // needs fewer retries. Clamped to the CRF 14 floor; a no-op below threshold.
+                        let pre_grain_crf = cur_crf;
+                        cur_crf = high_grain_initial_crf(cur_crf, target_quality, grain);
+                        if cur_crf != pre_grain_crf {
+                            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] high-grain warm-start crf={pre_grain_crf:.1} -> {cur_crf:.1} (grain={grain}, target={target_quality:.0})"));
+                        }
                         
                          for a in 0..=MAX_RETRIES {
                             // Cancel check at the top of every retry iteration.
@@ -2065,6 +2087,22 @@ use std::sync::{Arc, Mutex};
         // Adaptive tolerance tightens near the top of the VMAF scale.
         assert_eq!(super::warm_tolerance(95.0), 0.40);
         assert_eq!(super::warm_tolerance(97.0), 0.25);
+    }
+
+    #[test]
+    fn high_grain_initial_crf_works() {
+        // No offset when the grain or the target is below threshold -> base CRF unchanged.
+        assert_eq!(super::high_grain_initial_crf(30.0, 90.0, 10), 30.0);
+        assert_eq!(super::high_grain_initial_crf(30.0, 93.0, 20), 30.0);
+        // grain >= 15 with target >= 94.0 -> lower by 3 points.
+        assert_eq!(super::high_grain_initial_crf(30.0, 94.0, 15), 27.0);
+        assert_eq!(super::high_grain_initial_crf(30.0, 96.0, 15), 27.0);
+        // grain >= 22 with target >= 95.0 -> lower by 4 points.
+        assert_eq!(super::high_grain_initial_crf(30.0, 95.0, 22), 26.0);
+        assert_eq!(super::high_grain_initial_crf(30.0, 99.0, 30), 26.0);
+        // Clamped to the CRF 14 floor when the offset would go below it.
+        assert_eq!(super::high_grain_initial_crf(16.0, 95.0, 22), 14.0);
+        assert_eq!(super::high_grain_initial_crf(15.0, 94.0, 15), 14.0);
     }
 
     #[test]

@@ -160,6 +160,9 @@ CELLS = [
      "La qualità target viene mappata in un CRF tramite quality_to_crf(q) = (60.0 - q * 0.3) clamped tra 14 e 52, arrotondato intero. Qualità target più alte -> CRF più bassi (meno compressione): 99 -> CRF 30, 90 -> CRF 33, 85 -> CRF 34, 70 -> CRF 39. Il CRF non è uniforme: i CRF per scena sono derivati dalla complessità del contenuto (bitrate + segnali di complessità), quindi le scene complesse partono da un CRF più alto rispetto a quelle piatte. Il CRF iniziale è solo uno warm-start; il loop chiuso lo aggiusta.",
      "The target quality maps to a CRF via quality_to_crf(q) = (60.0 - q * 0.3) clamped to 14-52, truncated to an integer. Higher targets -> lower CRF (less compression): 99 -> CRF 30, 90 -> CRF 33, 85 -> CRF 34, 70 -> CRF 39. The CRF is not flat: per-scene CRFs are derived from content complexity (bitrate + complexity signals), so complex scenes start at a higher CRF than flat ones. The initial CRF is only a warm-start; the closed loop adjusts it."),
     ("p",
+      "Quando la scena presenta un elevato livello di grano pellicola (grain >= 15) insieme a un target di qualità alto (>= 94.0), il CRF di warm-start iniziale viene abbassato di 3 punti (o di 4 punti quando il grain è molto elevato, >= 22, e il target è ancora più alto, >= 95.0), con clamp al floor di CRF 14. Questo fa partire il loop chiuso da una compressione più vicina al lossless, riducendo i retry su scene molto rumorose. Quando grain < 15 o target < 94.0 il CRF iniziale resta invariato.",
+      "When a scene carries a high film-grain level (grain >= 15) together with a high quality target (>= 94.0), the initial warm-start CRF is lowered by 3 points (or by 4 points when the grain is very heavy, >= 22, and the target is even higher, >= 95.0), clamped to the CRF 14 floor. This makes the closed loop start closer to lossless and burn fewer retries on very noisy scenes. When grain < 15 or target < 94.0 the initial CRF is left unchanged."),
+    ("p",
      "Il floor di bitrate (se abilitato) impedisce di comprimere eccessivamente contenuti semplici o a basso dettaglio: l'output non scende al di sotto della percentuale impostata del bitrate medio del sorgente (min_bitrate_fraction = floor_pct / 100). Utile da abilitare quando si vogliono evitare artefatti su gradienti scuri, animazione pulita o altre scene a bassa varianza che altrimenti verrebbero compressi troppo; non va abilitato se il contenuto è già complesso e si vuole il massimo rapporto di compressione.",
      "The bitrate floor (when enabled) prevents over-compressing simple or low-detail content: the output does not drop below the set percentage of the source average bitrate (min_bitrate_fraction = floor_pct / 100). It is useful to enable when you want to avoid artifacts on dark gradients, clean animation or other low-variance scenes that would otherwise be compressed too much; do not enable it when the content is already complex and you want the maximum compression ratio."),
 
@@ -290,7 +293,7 @@ def main(lang, out_path):
     pdf.multi_cell(w=content_w, text="Manuale d'uso" if lang == "it" else "User manual", align="L")
     pdf.set_xy(MARGIN, pdf.y)
     pdf.set_font(F_REG, "", 9)
-    pdf.multi_cell(w=content_w, text="Versione 0.81" if lang == "it" else "Version 0.81", align="L")
+    pdf.multi_cell(w=content_w, text="Versione 0.82" if lang == "it" else "Version 0.82", align="L")
     y = pdf.y + 6.0
 
     def est_lines(text, w):
