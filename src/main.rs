@@ -657,6 +657,9 @@ const OUTPUT_MIN_W: f32 = 470.0;
 /// Bounds for the dynamic grid column gap.
 const GRID_GAP_MIN: f32 = 14.0;
 const GRID_GAP_MAX: f32 = 48.0;
+/// Upper cap for the combined width of the two settings cards; wider windows centre the pair
+/// instead of stretching it to the full content width.
+const MAX_GROUP_W: f32 = 1360.0;
 
 /// Outer width of each settings card so the pair fits exactly inside `avail`: accounts for the
 /// horizontal item spacing between the two frames, PANEL_GAP, and both cards' borders plus inner
@@ -1356,12 +1359,19 @@ impl Av1App {
                 .stroke(egui::Stroke::new(1.0, panel_stroke))
                 .inner_margin(egui::Margin::same(CARD_MARGIN as i8))
         };
-        // The two cards span the exact full content width — the same outer left/right edges as
-        // the Source/Output rows above and the Queue card below — split evenly, accounting for
-        // the horizontal item spacing, the gap, and both cards' borders + inner margins.
+        // The two cards span the full content width up to MAX_GROUP_W, keeping the same outer
+        // left/right edges as the Source/Output rows above and the Queue card below; on wider
+        // windows the pair is centred instead of stretched. Card widths subtract the horizontal
+        // item spacing, the gap, and both cards' borders + inner margins.
         let avail = s.available_width();
-        let card_inner_w = card_outer_w(avail, s.spacing().item_spacing.x) - 2.0 * (CARD_MARGIN + 1.0);
+        let is_x = s.spacing().item_spacing.x;
+        let group_w = avail.min(MAX_GROUP_W);
+        // Left inset that centres the pair on wide screens; the horizontal layout adds its item
+        // spacing after the spacer, hence the -is_x. Zero (no spacer) while the pair is flush.
+        let pad = ((avail - group_w) / 2.0 - is_x).max(0.0);
+        let card_inner_w = card_outer_w(group_w, is_x) - 2.0 * (CARD_MARGIN + 1.0);
         s.horizontal(|h| {
+            if pad > 0.0 { h.add_space(pad); }
             mk_frame().show(h, |fq| {
                 fq.set_width(card_inner_w);
                 fq.set_min_height(80.0);
@@ -2251,9 +2261,9 @@ mod tests {
 
     #[test]
     fn panels_fit_at_min_window_width() {
-        // At the 1160px minimum window width both grids must fit inside their half-width cards
+        // At the 1210px minimum window width both grids must fit inside their half-width cards
         // even at the minimum column gap: the dynamic gap formula only ever adds space.
-        let avail = 1160.0 - 16.0; // CentralPanel default margins
+        let avail = 1210.0 - 16.0; // CentralPanel default margins
         let inner = card_outer_w(avail, 8.0) - 2.0 * (CARD_MARGIN + 1.0); // borders + inner margins per side
         let col_gap = ((inner - QUALITY_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
         assert!(QUALITY_MIN_W + 2.0 * col_gap <= inner, "quality grid overflows: {} + 2*{col_gap} > {inner}", QUALITY_MIN_W);
@@ -3344,7 +3354,7 @@ fn main() -> eframe::Result {
     }
     let mut native_options = eframe::NativeOptions::default();
     native_options.viewport =
-        native_options.viewport.with_inner_size([1200.0, 600.0]).with_min_inner_size([1160.0, 540.0]);
+        native_options.viewport.with_inner_size([1240.0, 600.0]).with_min_inner_size([1210.0, 540.0]);
     if let Some(icon) = window_icon() {
         native_options.viewport = native_options.viewport.with_icon(icon);
     }

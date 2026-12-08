@@ -2,6 +2,11 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.86 (2026-12-08)
+
+### Changed
+- **Responsive width for the settings cards.** The combined `QUALITY` + `OUTPUT & PERFORMANCE` row is capped at 1360px: at or below that the cards stay flush with the Source/Output rows and the Queue card (widths still account for the egui item spacing, the gap, and both cards' borders plus inner margins), while wider windows centre the pair horizontally instead of stretching it. The minimum window width is now 1210x540 (default 1240x600), the true non-clipping width of both grids at the minimum column gap.
+
 ## v0.85 (2026-12-08)
 
 ### Fixed
