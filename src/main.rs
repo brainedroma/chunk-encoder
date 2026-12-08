@@ -304,7 +304,7 @@ fn load_settings() -> Option<SavedPrefs> {
             .unwrap_or(false),
         skip_existing: v.get("skip_existing").and_then(|x| x.as_bool()).unwrap_or(true),
         save_log: v.get("save_log").and_then(|x| x.as_bool()).unwrap_or(false),
-        hide_ffmpeg_cmds: v.get("hide_ffmpeg_cmds").and_then(|x| x.as_bool()).unwrap_or(false),
+        hide_ffmpeg_cmds: v.get("hide_ffmpeg_cmds").and_then(|x| x.as_bool()).unwrap_or(true),
         audio_codec_idx: v.get("audio_codec_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(AUDIO_CODEC_OPTIONS.len() - 1),
     })
 }
@@ -542,17 +542,21 @@ fn custom_visuals(dark: bool) -> egui::Visuals {
         egui::Visuals::light()
     };
     if dark {
-        v.panel_fill = Color32::from_rgb(38, 41, 46);
-        v.window_fill = Color32::from_rgb(38, 41, 46);
-        v.extreme_bg_color = Color32::from_rgb(24, 26, 30);
-        v.faint_bg_color = Color32::from_rgb(24, 26, 30);
+        // Dark theme: near-black body, slightly lighter panels, clearly-bordered widgets.
+        v.panel_fill = Color32::from_rgb(23, 25, 28);
+        v.window_fill = Color32::from_rgb(23, 25, 28);
+        v.extreme_bg_color = Color32::from_rgb(42, 47, 52);
+        v.faint_bg_color = Color32::from_rgb(34, 38, 42);
+        v.widgets.inactive.bg_fill = Color32::from_rgb(42, 47, 52);
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from_rgb(92, 100, 108));
     } else {
-        v.panel_fill = Color32::from_rgb(224, 227, 231);
-        v.window_fill = Color32::from_rgb(224, 227, 231);
-        v.extreme_bg_color = Color32::from_rgb(238, 240, 243);
-        v.faint_bg_color = Color32::from_rgb(238, 240, 243);
-        v.widgets.inactive.bg_fill = Color32::from_rgb(208, 212, 218);
-        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from_rgb(190, 195, 205));
+        // Light theme: neutral body, white input fields, medium-gray buttons with firm borders.
+        v.panel_fill = Color32::from_rgb(236, 236, 236);
+        v.window_fill = Color32::from_rgb(236, 236, 236);
+        v.extreme_bg_color = Color32::from_rgb(255, 255, 255);
+        v.faint_bg_color = Color32::from_rgb(242, 242, 242);
+        v.widgets.inactive.bg_fill = Color32::from_rgb(232, 232, 232);
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from_rgb(168, 168, 168));
     }
     // Selected text / active checkboxes: amber fill matching the Start Encode button, white text.
     v.selection.bg_fill = if dark {
@@ -635,6 +639,25 @@ pub struct Av1App {
     log_snapshot: std::collections::VecDeque<crate::ffmpeg::LogEntry>,
 }
 
+/// Shared layout parameters for the settings panels (also used by the UI regression tests).
+const QUALITY_LABEL_W: f32 = 60.0;
+const OUTPUT_LABEL_W: f32 = 54.0;
+const CELL_SPACING_X: f32 = 6.0;
+const SLIDER_W: f32 = 110.0;
+/// Fixed cell width shared by the Target label and the Min bitrate checkbox so both of their
+/// sliders start at the same x and line up pixel-for-pixel.
+const TARGET_CELL_W: f32 = 88.0;
+const PANEL_GAP: f32 = 8.0;
+/// Card inner margin (per side) for the two settings panels.
+const CARD_MARGIN: f32 = 12.0;
+/// Minimum content width of the grid columns (labels + controls), used to scale the column
+/// gap into the spare card width instead of leaving one wide empty gap.
+const QUALITY_MIN_W: f32 = 490.0;
+const OUTPUT_MIN_W: f32 = 470.0;
+/// Bounds for the dynamic grid column gap.
+const GRID_GAP_MIN: f32 = 14.0;
+const GRID_GAP_MAX: f32 = 48.0;
+
 impl Av1App {
     pub fn new(_ctx: &eframe::CreationContext<'_>) -> Self {
         let log: CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
@@ -675,7 +698,7 @@ impl Av1App {
                         add_av1_suffix: false,
                         skip_existing: true,
                         save_log: false,
-                        hide_ffmpeg_cmds: false,
+                        hide_ffmpeg_cmds: true,
                         audio_codec_idx: 0,
                     },
                 ),
@@ -696,6 +719,7 @@ impl Av1App {
             crate::ffmpeg::log_error(&log, format!("[ERROR] ffprobe.exe not found (looked in {} and PATH)", embed::bin_dir().display()));
         }
         Av1App {
+
             source_path: String::new(),
             output_path: String::new(),
             encoder_idx,
@@ -1243,47 +1267,45 @@ impl Av1App {
 
     fn draw_controls(&mut self, s: &mut Ui) {
         let encs = crate::config::encoders();
-        // Source / Output rows. Each row reserves fixed-width columns for the label and the
-        // (output-only) checkbox via add_sized so both rows share an identical frame width; the
-        // text input is given the remaining space minus a reserve for the Browse button, which
-        // keeps every right-side button visible. Labels stay flush-left, aligned with Format/Metric/Queue.
-        let avail = s.available_width();
-        let label_col_w = 110.0;
-        let cb_col_w = 110.0;
-        let cb_box_h = 28.0;
-        let input_w = (avail - label_col_w - cb_col_w - 90.0).max(120.0);
-        s.horizontal(|h| {
-            h.with_layout(egui::Layout::left_to_right(Align::TOP), |inner| {
-                inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Source video").halign(egui::Align::Min))
-                    .on_hover_text("Single-file mode: the source video to encode. Output is written to the path below (or auto-named next to the source when Auto-name is on).");
-                inner.add_sized(egui::Vec2::new(cb_col_w, cb_box_h), egui::Label::new(""));
-                inner.add(egui::TextEdit::singleline(&mut self.source_path)
-                    .desired_width(input_w));
-                let browse_resp = inner.button("Browse...").on_hover_text("Pick the source video in a file dialog.");
-                if browse_resp.clicked() { self.choose_source(inner.ctx()); }
+        // Source / Output rows. Labels sit flush-left in a fixed-width first column so both text
+        // inputs start at the same x; the Auto-name checkbox trails the Browse button on the
+        // Output row, keeping both Browse buttons and inputs vertically aligned.
+        s.vertical(|s| {
+            s.style_mut().spacing.item_spacing.y = 2.0;
+            let avail = s.available_width();
+            let label_col_w = 84.0;
+            let cb_col_w = 110.0;
+            let cb_box_h = 28.0;
+            let input_w = (avail - label_col_w - cb_col_w - 90.0).max(120.0);
+            s.horizontal(|h| {
+                h.with_layout(egui::Layout::left_to_right(Align::Center), |inner| {
+                    inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Source file").halign(Align::Min))
+                        .on_hover_text("Single-file mode: the source file to encode. Output is written to the path below (or auto-named next to the source when Auto-name is on).");
+                    inner.add(egui::TextEdit::singleline(&mut self.source_path)
+                        .desired_width(input_w));
+                    let browse_resp = inner.button("Browse...").on_hover_text("Pick the source file in a file dialog.");
+                    if browse_resp.clicked() { self.choose_source(inner.ctx()); }
+                });
             });
-        });
-        s.horizontal(|h| {
-            h.with_layout(egui::Layout::left_to_right(Align::TOP), |inner| {
-                inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Output file").halign(egui::Align::Min))
-                    .on_hover_text("Where to write the encoded output. Keep it auto-named to derive the path from the source filename and format.");
-                let auto_name_resp = inner.add_sized(egui::Vec2::new(cb_col_w, cb_box_h), egui::Checkbox::new(&mut self.output_is_auto, "Auto-name"))
-                    .on_hover_text("When on, the output path is derived automatically from the source filename and the selected format (e.g. video.av1.mkv). When off, edit the path manually.");
-                if auto_name_resp.clicked() {
-                    if self.output_is_auto {
+            s.horizontal(|h| {
+                h.with_layout(egui::Layout::left_to_right(Align::Center), |inner| {
+                    inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Output file").halign(Align::Min))
+                        .on_hover_text("Where to write the encoded output. Keep it auto-named to derive the path from the source filename and format.");
+                    inner.add(egui::TextEdit::singleline(&mut self.output_path)
+                        .desired_width(input_w));
+                    let browse_resp = inner.button("Browse...").on_hover_text("Pick the output path in a file dialog.");
+                    if browse_resp.clicked() { self.choose_output(inner.ctx()); }
+                    let auto_name_resp = inner.add_sized(egui::Vec2::new(cb_col_w, cb_box_h), egui::Checkbox::new(&mut self.output_is_auto, "Auto-name"))
+                        .on_hover_text("When on, the output path is derived automatically from the source filename and the selected format (e.g. video.av1.mkv). When off, edit the path manually.");
+                    if auto_name_resp.clicked() {
                         // Default to "Original" so each output keeps the source's own container,
                         // then regenerate every auto-named output.
                         self.format_idx = 0;
                         self.sync_outputs_to_format();
+                        inner.ctx().request_repaint();
                     }
-                    inner.ctx().request_repaint();
-                }
-                inner.add(egui::TextEdit::singleline(&mut self.output_path)
-                    .desired_width(input_w));
-                let browse_resp = inner.button("Browse...").on_hover_text("Pick the output path in a file dialog.");
-                if browse_resp.clicked() { self.choose_output(inner.ctx()); }
+                });
             });
-        });
         // MP4/M4V compatibility warning: source codecs that the MP4 container cannot store natively
         // (e.g. AC3, DTS, ASS subtitles) may be converted or dropped during remux.
         if let Some(info) = &self.source_info {
@@ -1300,78 +1322,171 @@ impl Av1App {
                 }
             }
         }
-        // Row 1: codec & performance.
-        s.horizontal_wrapped(|h| {
-            h.label("Format").on_hover_text("Output container. 'Original' preserves the source extension; 'mkv' is recommended when the source has AC3/DTS/ASS/PGS streams that MP4 cannot store natively.");
-            let old_fmt = self.format_idx;
-            egui::ComboBox::from_id_salt("Format").show_index(h, &mut self.format_idx, CONTAINERS.len(), |i| RichText::new(CONTAINERS[i]))
-                .on_hover_text("Output container. 'Original' preserves the source extension; 'mkv' is recommended when the source has AC3/DTS/ASS/PGS streams that MP4 cannot store natively.");
-            if self.format_idx != old_fmt && self.output_is_auto {
-                self.sync_outputs_to_format();
-            }
-            h.label("Encoder").on_hover_text("Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient.");
-            egui::ComboBox::from_id_salt("Encoder").show_index(h, &mut self.encoder_idx, encs.len(), |i| RichText::new(encs[i].label))
-                .on_hover_text("Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient.");
-            h.label("Audio").on_hover_text("How the non-video stream is handled in the output: keep it as-is or re-encode to Opus at a fixed bitrate.");
-            egui::ComboBox::from_id_salt("Audio").show_index(h, &mut self.audio_codec_idx, AUDIO_CODEC_OPTIONS.len(), |i| RichText::new(AUDIO_CODEC_OPTIONS[i]))
-                .on_hover_text("How the non-video stream is handled in the output: keep it as-is or re-encode to Opus at a fixed bitrate.");
-            let preset_labels = crate::config::PRESET_LABELS;
-            h.label("Preset").on_hover_text("Encoding speed vs compression efficiency: 'Slow' gives the best compression and motion detail; 'Ultra Fast' encodes quickest with larger files.");
-            egui::ComboBox::from_id_salt("Preset").show_index(h, &mut self.preset_idx, preset_labels.len(), |i| RichText::new(preset_labels[i]))
-                .on_hover_text("Encoding speed vs compression efficiency: 'Slow' gives the best compression and motion detail; 'Ultra Fast' encodes quickest with larger files.");
-            h.label("Workers").on_hover_text("Parallel chunk workers. 'Auto' picks the optimal count based on CPU threads and video resolution (1080p vs 4K).");
-            let worker_labels = ["Auto", "1", "2", "3", "4", "6", "8"];
-            let mut worker_idx = WORKER_OPTIONS.iter().position(|&w| w == self.workers).unwrap_or(0);
-            let old_worker_idx = worker_idx;
-            egui::ComboBox::from_id_salt("Workers").show_index(h, &mut worker_idx, WORKER_OPTIONS.len(), |i| RichText::new(worker_labels[i]))
-                .on_hover_text("Parallel chunk workers. 'Auto' picks the optimal count based on CPU threads and video resolution (1080p vs 4K).");
-            if worker_idx != old_worker_idx {
-                self.workers = WORKER_OPTIONS[worker_idx];
-            }
-            h.label("Grain").on_hover_text("AV1 film grain synthesis. 'Off' is recommended for clean animation; 'Auto' estimates per-scene noise for live-action film; 'Fixed' uses a constant level.");
-            let mut film_grain_idx = match &self.film_grain_mode {
-                FilmGrainMode::Off => 0,
-                FilmGrainMode::Auto => 1,
-                FilmGrainMode::Fixed(_) => 2,
-            };
-            let grain_labels = ["Off", "Auto (ISO)", "Fixed"];
-            egui::ComboBox::from_id_salt("FilmGrain")
-                .show_index(h, &mut film_grain_idx, grain_labels.len(), |i| RichText::new(grain_labels[i]))
-                .on_hover_text("AV1 film grain synthesis. 'Off' is recommended for clean animation; 'Auto' estimates per-scene noise for live-action film; 'Fixed' uses a constant level.");
-            match film_grain_idx {
-                0 => self.film_grain_mode = FilmGrainMode::Off,
-                1 => self.film_grain_mode = FilmGrainMode::Auto,
-                2 => self.film_grain_mode = FilmGrainMode::Fixed(self.film_grain_level as u32),
-                _ => {}
-            }
-            if matches!(self.film_grain_mode, FilmGrainMode::Fixed(_)) {
-                h.label("Level").on_hover_text("Constant film-grain level (1-35) used in Fixed mode.");
-                h.add(egui::DragValue::new(&mut self.film_grain_level).range(1..=35))
-                    .on_hover_text("Constant film-grain level (1-35) used in Fixed mode.");
-                self.film_grain_mode = FilmGrainMode::Fixed(self.film_grain_level as u32);
-            }
-            h.checkbox(&mut self.ten_bit, "10-bit")
-                .on_hover_text("Encode in 10-bit color depth. Strongly recommended to prevent color banding in gradients and animation.");
+        // Two equal-height panels side by side, each with two compact rows of controls, sharing
+        // the same outer left/right edges as the rows above and below.
+        let panel_fill = if self.theme_dark {
+            Color32::from_rgb(34, 38, 42)
+        } else {
+            Color32::from_rgb(247, 248, 249)
+        };
+        let panel_stroke = if self.theme_dark {
+            Color32::from_rgb(58, 64, 70)
+        } else {
+            Color32::from_rgb(190, 195, 205)
+        };
+        let accent = if self.theme_dark {
+            Color32::from_rgb(249, 115, 22)
+        } else {
+            Color32::from_rgb(194, 65, 12)
+        };
+        let row_h = 26.0;
+        let label_cell = |ui: &mut Ui, w: f32, t: &str| {
+            ui.add_sized(Vec2::new(w, row_h), egui::Label::new(RichText::new(t)).halign(Align::RIGHT))
+        };
+        let mk_frame = || {
+            egui::Frame::default()
+                .fill(panel_fill)
+                .stroke(egui::Stroke::new(1.0, panel_stroke))
+                .inner_margin(egui::Margin::same(CARD_MARGIN as i8))
+        };
+        // The two cards span the exact full content width — the same outer left/right edges as
+        // the Source/Output rows above and the Queue card below — split evenly with PANEL_GAP.
+        let avail = s.available_width();
+        let half = ((avail - PANEL_GAP) / 2.0).max(300.0);
+        s.horizontal(|h| {
+            mk_frame().show(h, |fq| {
+                fq.set_width(half - 2.0 * CARD_MARGIN);
+                fq.set_min_height(80.0);
+                fq.spacing_mut().slider_width = SLIDER_W;
+                fq.vertical(|fq| {
+                    fq.horizontal(|t| { t.label(RichText::new("QUALITY").strong().color(accent)); });
+                    fq.add_space(2.0);
+                    // Align the grid from the left and spread its columns into the spare card
+                    // width (clamped) instead of leaving one wide empty gap in the middle.
+                    let card_inner_w = half - 2.0 * CARD_MARGIN;
+                    let col_gap = ((card_inner_w - QUALITY_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
+                    egui::Grid::new("quality_grid").num_columns(3).spacing(egui::vec2(col_gap, 6.0)).min_row_height(26.0).show(fq, |g| {
+                        g.horizontal(|r| {
+                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                            label_cell(r, QUALITY_LABEL_W, "Metric");
+                            egui::ComboBox::from_id_salt("Metric")
+                                .show_index(r, &mut self.metric_idx, METRIC_LABELS.len(), |i| RichText::new(METRIC_LABELS[i]))
+                                .on_hover_text("Perceptual quality metric enforced per scene chunk (mean and p5 worst-frame floor). VMAF is the recommended default.");
+                        });
+                        g.horizontal(|r| {
+                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                            label_cell(r, TARGET_CELL_W, "Target");
+                            r.add(egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1))
+                                .on_hover_text("Quality score target to enforce per scene chunk; the encoder raises CRF until both mean and p5 worst-frame scores reach it.");
+                            r.label(RichText::new(tier_label(self.target_quality)).weak());
+                        });
+                        g.horizontal(|r| {
+                            r.add(egui::Checkbox::new(&mut self.ten_bit, "10-bit"))
+                                .on_hover_text("Encode in 10-bit color depth. Strongly recommended to prevent color banding in gradients and animation.");
+                        });
+                        g.end_row();
+                        g.horizontal(|r| {
+                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                            label_cell(r, QUALITY_LABEL_W, "Film grain");
+                            let mut film_grain_idx = match &self.film_grain_mode {
+                                FilmGrainMode::Off => 0,
+                                FilmGrainMode::Auto => 1,
+                                FilmGrainMode::Fixed(_) => 2,
+                            };
+                            let grain_labels = ["Off", "Auto (ISO)", "Fixed"];
+                            egui::ComboBox::from_id_salt("FilmGrain")
+                                .show_index(r, &mut film_grain_idx, grain_labels.len(), |i| RichText::new(grain_labels[i]))
+                                .on_hover_text("AV1 film grain synthesis. 'Off' is recommended for clean animation; 'Auto' estimates per-scene noise for live-action film; 'Fixed' uses a constant level.");
+                            match film_grain_idx {
+                                0 => self.film_grain_mode = FilmGrainMode::Off,
+                                1 => self.film_grain_mode = FilmGrainMode::Auto,
+                                _ => self.film_grain_mode = FilmGrainMode::Fixed(self.film_grain_level as u32),
+                            }
+                            if matches!(self.film_grain_mode, FilmGrainMode::Fixed(_)) {
+                                r.add(egui::DragValue::new(&mut self.film_grain_level).range(1..=35))
+                                    .on_hover_text("Constant film-grain level (1-35) used in Fixed mode.");
+                            }
+                        });
+                        g.horizontal(|r| {
+                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                            r.add_sized(egui::Vec2::new(TARGET_CELL_W, 26.0), egui::Checkbox::new(&mut self.floor_enabled, "Min bitrate"))
+                                .on_hover_text("Enforce a minimum bitrate as a percentage of the source video's bitrate. Helpful for dark or low-motion scenes.");
+                            r.add_enabled(self.floor_enabled, egui::Slider::new(&mut self.floor_pct, 10.0..=100.0)
+                                .format(egui::ValueFormat::default().suffix("%").max_decimals(0)))
+                                .on_hover_text("Minimum bitrate as a percentage of the source video's bitrate (10-100%).");
+                        });
+                        g.end_row();
+                    });
+                });
+            });
+            h.add_space(PANEL_GAP);
+            mk_frame().show(h, |fo| {
+                fo.set_width(half - 2.0 * CARD_MARGIN);
+                fo.set_min_height(80.0);
+                fo.vertical(|fo| {
+                    fo.horizontal(|t| { t.label(RichText::new("OUTPUT & PERFORMANCE").strong().color(accent)); });
+                    fo.add_space(2.0);
+                    // Align the grid from the left and spread its columns into the spare card
+                    // width (clamped) instead of leaving one wide empty gap in the middle.
+                    let card_inner_w = half - 2.0 * CARD_MARGIN;
+                    let col_gap = ((card_inner_w - OUTPUT_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
+                    egui::Grid::new("out_grid").num_columns(3).spacing(egui::vec2(col_gap, 6.0)).min_row_height(26.0).show(fo, |g| {
+                        g.horizontal(|r| {
+                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                            label_cell(r, OUTPUT_LABEL_W, "Format");
+                            let old_fmt = self.format_idx;
+                            egui::ComboBox::from_id_salt("Format")
+                                .show_index(r, &mut self.format_idx, CONTAINERS.len(), |i| RichText::new(CONTAINERS[i]))
+                                .on_hover_text("Output container. 'Original' preserves the source extension; 'mkv' is recommended when the source has AC3/DTS/ASS/PGS streams that MP4 cannot store natively.");
+                            if self.format_idx != old_fmt && self.output_is_auto {
+                                self.sync_outputs_to_format();
+                            }
+                        });
+                        g.horizontal(|r| {
+                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                            label_cell(r, OUTPUT_LABEL_W, "Encoder");
+                            egui::ComboBox::from_id_salt("Encoder")
+                                .show_index(r, &mut self.encoder_idx, encs.len(), |i| RichText::new(encs[i].label))
+                                .on_hover_text("Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient.");
+                        });
+                        g.horizontal(|r| {
+                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                            label_cell(r, OUTPUT_LABEL_W, "Audio");
+                            egui::ComboBox::from_id_salt("Audio")
+                                .show_index(r, &mut self.audio_codec_idx, AUDIO_CODEC_OPTIONS.len(), |i| RichText::new(AUDIO_CODEC_OPTIONS[i]))
+                                .on_hover_text("How the non-video stream is handled in the output: keep it as-is or re-encode to Opus at a fixed bitrate.");
+                        });
+                        g.end_row();
+                        g.horizontal(|r| {
+                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                            label_cell(r, OUTPUT_LABEL_W, "");
+                        });
+                        g.horizontal(|r| {
+                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                            label_cell(r, OUTPUT_LABEL_W, "Preset");
+                            let preset_labels = crate::config::PRESET_LABELS;
+                            egui::ComboBox::from_id_salt("Preset")
+                                .show_index(r, &mut self.preset_idx, preset_labels.len(), |i| RichText::new(preset_labels[i]))
+                                .on_hover_text("Encoding speed vs compression efficiency: 'Slow' gives the best compression and motion detail; 'Ultra Fast' encodes quickest with larger files.");
+                        });
+                        g.horizontal(|r| {
+                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                            label_cell(r, OUTPUT_LABEL_W, "Workers");
+                            let worker_labels = ["Auto", "1", "2", "3", "4", "6", "8"];
+                            let mut worker_idx = WORKER_OPTIONS.iter().position(|&w| w == self.workers).unwrap_or(0);
+                            let old_worker_idx = worker_idx;
+                            egui::ComboBox::from_id_salt("Workers")
+                                .show_index(r, &mut worker_idx, WORKER_OPTIONS.len(), |i| RichText::new(worker_labels[i]))
+                                .on_hover_text("Parallel chunk workers. 'Auto' picks the optimal count based on CPU threads and video resolution (1080p vs 4K).");
+                            if worker_idx != old_worker_idx {
+                                self.workers = WORKER_OPTIONS[worker_idx];
+                            }
+                        });
+                        g.end_row();
+                    });
+                });
+            });
         });
-        // Row 2: quality target. Each slider renders its own (editable) value, so no separate
-        // numeric box is needed — this keeps Metric / Target / Min bitrate / Save log on one row.
-        s.horizontal_wrapped(|h| {
-            h.label("Metric").on_hover_text("Perceptual quality metric enforced per scene chunk (mean and p5 worst-frame floor).");
-            egui::ComboBox::from_id_salt("Metric").show_index(h, &mut self.metric_idx, METRIC_LABELS.len(), |i| RichText::new(METRIC_LABELS[i]))
-                .on_hover_text("Perceptual quality metric enforced per scene chunk (mean and p5 worst-frame floor). VMAF is the recommended default.");
-            h.label(format!("Target {}", tier_label(self.target_quality)))
-                .on_hover_text("Quality score target to enforce per scene chunk; the encoder raises CRF until both mean and p5 worst-frame scores reach it.");
-            h.add(egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1))
-                .on_hover_text("Quality score target to enforce per scene chunk (70-99). Higher values use more bits and take longer to encode.");
-            h.checkbox(&mut self.floor_enabled, "Min bitrate")
-                .on_hover_text("Enforce a minimum bitrate as a percentage of the source video's bitrate. Helpful for dark or low-motion scenes.");
-            h.add_enabled(self.floor_enabled, egui::Slider::new(&mut self.floor_pct, 10.0..=100.0)
-                .format(egui::ValueFormat::default().suffix("%").max_decimals(0)))
-                .on_hover_text("Minimum bitrate as a percentage of the source video's bitrate (10-100%).");
-            h.checkbox(&mut self.save_log, "Save log")
-                .on_hover_text("Stream the full job log to <output>.log next to the output file.");
-            h.checkbox(&mut self.hide_ffmpeg_cmds, "Hide FFmpeg cmds")
-                .on_hover_text("Filter raw ffmpeg/ffprobe command lines off the console view.");
         });
     }
 
@@ -1577,7 +1692,7 @@ impl Av1App {
         } else if busy {
             if !phase.is_empty() { phase.clone() } else { "Analyzing scenes...".to_string() }
         } else {
-            "0% (0/0 chunks)".to_string()
+            "Ready".to_string()
         };
         s.horizontal(|h| {
             // The default fill (selection bg_fill) has weak contrast on the light background, so
@@ -1646,9 +1761,9 @@ impl Av1App {
                     let start_label = if queue_pending > 0 { "Start Queue" } else { "Start Encode" };
                     // Single-file encode needs a source video that exists; the queue path only needs pending items.
                     let start_enabled = queue_pending > 0 || self.source_valid();
-                    let response = h.add_enabled(start_enabled, egui::Button::new(RichText::new(start_label).color(Color32::WHITE))
+                    let response = h.add_enabled(start_enabled, egui::Button::new(RichText::new(start_label).color(Color32::from_rgb(23, 25, 28)).strong())
                         .fill(if self.theme_dark {
-                            Color32::from_rgb(230, 126, 34)
+                            Color32::from_rgb(245, 166, 35)
                         } else {
                             Color32::from_rgb(217, 119, 6)
                         })
@@ -1796,18 +1911,22 @@ impl Av1App {
             .map(|e| e.msg.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        egui::Grid::new("console_toolbar").num_columns(2).show(s, |g| {
-            g.horizontal(|h| {
-                if h.button("Copy").clicked() { h.ctx().copy_text(copy_text.clone()); }
-                if h.button("Clear").clicked() { crate::ffmpeg::clear_log(&self.shared_log); h.ctx().request_repaint(); }
-            });
-            g.with_layout(Layout::right_to_left(Align::TOP), |h| {
-                let mode_label = match self.theme_mode {
-                    ThemeMode::Auto => if self.theme_dark { "Auto (Dark)" } else { "Auto (Light)" },
-                    ThemeMode::Dark => "Dark",
-                    ThemeMode::Light => "Light",
-                };
-                if h.button(mode_label)
+        s.horizontal(|h| {
+            if h.button("Copy").clicked() { h.ctx().copy_text(copy_text.clone()); }
+            if h.button("Clear").clicked() { crate::ffmpeg::clear_log(&self.shared_log); h.ctx().request_repaint(); }
+            h.checkbox(&mut self.save_log, "Save log")
+                .on_hover_text("Stream the full job log to <output>.log next to the output file.");
+            h.checkbox(&mut self.hide_ffmpeg_cmds, "Hide FFmpeg cmds")
+                .on_hover_text("Filter raw ffmpeg/ffprobe command lines off the console view.");
+            let mode_label = match self.theme_mode {
+                ThemeMode::Auto => if self.theme_dark { "Auto (Dark)" } else { "Auto (Light)" },
+                ThemeMode::Dark => "Dark",
+                ThemeMode::Light => "Light",
+            };
+            // Right-anchor the theme toggle: with_layout fills the remaining width, so the
+            // button stays flush with the right margin for any label width.
+            h.with_layout(egui::Layout::right_to_left(egui::Align::Center), |tr| {
+                if tr.button(mode_label)
                     .on_hover_text("Cycles the theme: Auto (follows OS) -> Dark -> Light -> Auto.")
                     .clicked()
                 {
@@ -1816,10 +1935,9 @@ impl Av1App {
                         ThemeMode::Dark => ThemeMode::Light,
                         ThemeMode::Light => ThemeMode::Auto,
                     };
-                    h.ctx().request_repaint();
+                    tr.ctx().request_repaint();
                 }
             });
-            g.end_row();
         });
         // Wrap the console in a subtle card so it reads as a distinct panel. In Light theme this
         // is a lighter surface + 1px border; in Dark theme a darker charcoal fill + subtle border.
@@ -2049,6 +2167,99 @@ fn quality_summary(metric_label: &str, mean: f64, p5: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn quality_grid_sliders_aligned_and_10bit_right_of_target() {
+        // The Target slider and the Min bitrate slider live in column 2 behind fixed-width cells
+        // (TARGET_CELL_W), so they must start at the same x; 10-bit sits in column 3, right of
+        // the Target cell, without overflowing the panel.
+        let mut target = 94.0f32;
+        let mut floor = 60.0f32;
+        let mut ten = false;
+        let mut minb = false;
+        let mut x_target = f32::NAN;
+        let mut x_floor = f32::NAN;
+        let mut x_10bit = f32::NAN;
+        let mut right_target = f32::NAN;
+        // The first grid frame is a hidden sizing pass, so run two frames and assert on the
+        // second one's settled layout.
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 200.0))),
+                );
+                child.spacing_mut().slider_width = SLIDER_W;
+                egui::Grid::new("test_quality_grid").num_columns(3).spacing(egui::vec2(GRID_GAP_MIN, 6.0)).min_row_height(26.0).show(&mut child, |g| {
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(QUALITY_LABEL_W, 26.0), egui::Label::new("Metric"));
+                    });
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(TARGET_CELL_W, 26.0), egui::Label::new("Target"));
+                        let s = r.add(egui::Slider::new(&mut target, 70.0..=99.0).fixed_decimals(1));
+                        x_target = s.rect.min.x;
+                        right_target = s.rect.max.x;
+                        r.label(egui::RichText::new("High"));
+                    });
+                    g.horizontal(|r| {
+                        let resp = r.add(egui::Checkbox::new(&mut ten, "10-bit"));
+                        x_10bit = resp.rect.min.x;
+                    });
+                    g.end_row();
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(QUALITY_LABEL_W, 26.0), egui::Label::new("Film grain"));
+                    });
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(TARGET_CELL_W, 26.0), egui::Checkbox::new(&mut minb, "Min bitrate"));
+                        let s = r.add(egui::Slider::new(&mut floor, 10.0..=100.0));
+                        x_floor = s.rect.min.x;
+                    });
+                    g.end_row();
+                });
+            });
+        }
+        assert!((x_target - x_floor).abs() <= 1.0, "Target slider x={x_target} vs Min bitrate slider x={x_floor}");
+        assert!(x_10bit > right_target, "10-bit (x={x_10bit}) must sit right of the Target slider (ends {right_target})");
+    }
+
+    #[test]
+    fn panels_fit_at_min_window_width() {
+        // At the 1140px minimum window width both grids must fit inside their half-width cards
+        // even at the minimum column gap: the dynamic gap formula only ever adds space.
+        let avail = 1140.0 - 16.0; // CentralPanel default margins
+        let half = ((avail - PANEL_GAP) / 2.0).max(300.0);
+        let inner = half - 2.0 * CARD_MARGIN; // Card inner margins (12px per side)
+        let col_gap = ((inner - QUALITY_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
+        assert!(QUALITY_MIN_W + 2.0 * col_gap <= inner, "quality grid overflows: {} + 2*{col_gap} > {inner}", QUALITY_MIN_W);
+        let col_gap_o = ((inner - OUTPUT_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
+        assert!(OUTPUT_MIN_W + 2.0 * col_gap_o <= inner, "output grid overflows: {} + 2*{col_gap_o} > {inner}", OUTPUT_MIN_W);
+    }
+
+    #[test]
+    fn quality_card_left_edge_matches_full_width_row() {
+        // The QUALITY card must start at the very left of the content row (no leading pad), so
+        // it shares the same outer edge as the Source/Output rows and the Queue card.
+        let mut x_row = f32::NAN;
+        let mut x_card = f32::NAN;
+        egui::__run_test_ui(|ui| {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1104.0, 120.0))),
+            );
+            let avail = child.available_width();
+            let half = ((avail - PANEL_GAP) / 2.0).max(300.0);
+            child.horizontal(|h| {
+                x_row = h.cursor().min.x;
+                let r1 = egui::Frame::default().show(h, |fq| { fq.set_width(half - 2.0 * CARD_MARGIN); });
+                x_card = r1.response.rect.min.x;
+            });
+        });
+        assert!((x_card - x_row).abs() <= 1.0, "card left edge {x_card} vs row left edge {x_row}");
+    }
+
     use super::*;
 
     fn fixture_input() -> String {
@@ -3111,7 +3322,7 @@ fn main() -> eframe::Result {
     }
     let mut native_options = eframe::NativeOptions::default();
     native_options.viewport =
-        native_options.viewport.with_inner_size([1160.0, 580.0]).with_min_inner_size([1120.0, 520.0]);
+        native_options.viewport.with_inner_size([1200.0, 600.0]).with_min_inner_size([1140.0, 540.0]);
     if let Some(icon) = window_icon() {
         native_options.viewport = native_options.viewport.with_icon(icon);
     }

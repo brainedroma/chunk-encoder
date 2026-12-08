@@ -2,6 +2,12 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.84 (2026-12-08)
+
+### Changed
+- **Settings panels restyled to line up with the rest of the UI.** The QUALITY and OUTPUT & PERFORMANCE cards now share the exact same outer left/right edges as the Source/Output rows above and the Queue card below (full-width split with an 8px gap and 12px inner margins). The grids are left-aligned and their column gap scales with the spare card width (clamped to 14–48px), so no wide empty gap remains in the middle of either card. Minimum window size is now 1140x540 (default 1200x600); a layout test asserts both grids fit at the minimum width.
+- **Cleaner control rows.** Source file / Output file labels are left-aligned in a fixed 84px column so both text inputs start at the same x, and the Auto-name checkbox sits to the right of the Browse button on the Output row. In QUALITY, the Target slider and the Min bitrate slider share a fixed 88px cell so they align vertically, and the 10-bit checkbox moves to the third column. The console toolbar's theme toggle is right-anchored for any label width.
+
 ## v0.83 (2026-12-07)
 
 ### Fixed
