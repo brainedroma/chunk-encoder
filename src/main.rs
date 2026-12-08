@@ -3354,7 +3354,7 @@ fn main() -> eframe::Result {
     }
     let mut native_options = eframe::NativeOptions::default();
     native_options.viewport =
-        native_options.viewport.with_inner_size([1280.0, 620.0]).with_min_inner_size([1260.0, 560.0]);
+        native_options.viewport.with_inner_size([1330.0, 620.0]).with_min_inner_size([1310.0, 560.0]);
     if let Some(icon) = window_icon() {
         native_options.viewport = native_options.viewport.with_icon(icon);
     }

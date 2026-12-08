@@ -5,7 +5,7 @@ All entries below are reconstructed from git history (one release per commit, ta
 ## v0.87 (2026-12-08)
 
 ### Changed
-- **The settings cards are laid out with `egui::columns` instead of manual width math.** `QUALITY` and `OUTPUT & PERFORMANCE` now share two equal columns whose outer edges match the Source/Output rows, the Queue card and the console card exactly; on windows wider than 1380px the pair is centred inside that cap via a fixed-width, vertically centred scope. Minimum window width raised to 1260x560 (default 1280x620) so nothing clips at the right edge.
+- **The settings cards are laid out with `egui::columns` instead of manual width math.** `QUALITY` and `OUTPUT & PERFORMANCE` now share two equal columns whose outer edges match the Source/Output rows, the Queue card and the console card exactly; on windows wider than 1380px the pair is centred inside that cap via a fixed-width, vertically centred scope. Minimum window width raised to 1310x560 (default 1330x620) so nothing clips at the right edge.
 
 ## v0.86 (2026-12-08)
 
