@@ -659,14 +659,7 @@ const GRID_GAP_MIN: f32 = 14.0;
 const GRID_GAP_MAX: f32 = 48.0;
 /// Upper cap for the combined width of the two settings cards; wider windows centre the pair
 /// instead of stretching it to the full content width.
-const MAX_GROUP_W: f32 = 1360.0;
-
-/// Outer width of each settings card so the pair fits exactly inside `avail`: accounts for the
-/// horizontal item spacing between the two frames, PANEL_GAP, and both cards' borders plus inner
-/// margins (2 * (CARD_MARGIN + 1) per card), so nothing overflows past the right window edge.
-fn card_outer_w(avail: f32, item_spacing_x: f32) -> f32 {
-    ((avail - item_spacing_x - PANEL_GAP) / 2.0).max(300.0)
-}
+const MAX_GROUP_W: f32 = 1380.0;
 
 impl Av1App {
     pub fn new(_ctx: &eframe::CreationContext<'_>) -> Self {
@@ -1359,21 +1352,19 @@ impl Av1App {
                 .stroke(egui::Stroke::new(1.0, panel_stroke))
                 .inner_margin(egui::Margin::same(CARD_MARGIN as i8))
         };
-        // The two cards span the full content width up to MAX_GROUP_W, keeping the same outer
-        // left/right edges as the Source/Output rows above and the Queue card below; on wider
-        // windows the pair is centred instead of stretched. Card widths subtract the horizontal
-        // item spacing, the gap, and both cards' borders + inner margins.
+        // The two cards are placed with egui columns so both get identical widths and exact
+        // outer edges matching the Source/Output rows, the Queue card and the console card. On
+        // wide screens the pair is centred inside MAX_GROUP_W via a fixed-width, vertically
+        // centred scope; at or below it the columns span the full content width.
         let avail = s.available_width();
-        let is_x = s.spacing().item_spacing.x;
-        let group_w = avail.min(MAX_GROUP_W);
-        // Left inset that centres the pair on wide screens; the horizontal layout adds its item
-        // spacing after the spacer, hence the -is_x. Zero (no spacer) while the pair is flush.
-        let pad = ((avail - group_w) / 2.0 - is_x).max(0.0);
-        let card_inner_w = card_outer_w(group_w, is_x) - 2.0 * (CARD_MARGIN + 1.0);
-        s.horizontal(|h| {
-            if pad > 0.0 { h.add_space(pad); }
-            mk_frame().show(h, |fq| {
-                fq.set_width(card_inner_w);
+        // Inner content width of one column, used only to scale the grids' column gap.
+        let card_inner_w = ((avail.min(MAX_GROUP_W) - PANEL_GAP) / 2.0) - 2.0 * (CARD_MARGIN + 1.0);
+        let mut draw_cards = |s: &mut Ui| {
+            // Columns space themselves with the scope's item spacing; pin it to PANEL_GAP.
+            s.vertical(|v| {
+                v.style_mut().spacing.item_spacing.x = PANEL_GAP;
+                v.columns(2, |cols| {
+                    mk_frame().show(&mut cols[0], |fq| {
                 fq.set_min_height(80.0);
                 fq.spacing_mut().slider_width = SLIDER_W;
                 fq.vertical(|fq| {
@@ -1440,10 +1431,8 @@ impl Av1App {
                         g.end_row();
                     });
                 });
-            });
-            h.add_space(PANEL_GAP);
-            mk_frame().show(h, |fo| {
-                fo.set_width(card_inner_w);
+                    });
+                    mk_frame().show(&mut cols[1], |fo| {
                 fo.set_min_height(80.0);
                 fo.vertical(|fo| {
                     fo.horizontal(|t| { t.label(RichText::new("OUTPUT & PERFORMANCE").strong().color(accent)); });
@@ -1506,8 +1495,19 @@ impl Av1App {
                         g.end_row();
                     });
                 });
+                    });
+                });
             });
-        });
+        };
+        // Centre the pair on wide screens; flush with the content width otherwise.
+        if avail > MAX_GROUP_W {
+            s.vertical_centered(|ui| {
+                ui.set_width(MAX_GROUP_W);
+                draw_cards(ui);
+            });
+        } else {
+            draw_cards(s);
+        }
         });
     }
 
@@ -2261,10 +2261,10 @@ mod tests {
 
     #[test]
     fn panels_fit_at_min_window_width() {
-        // At the 1210px minimum window width both grids must fit inside their half-width cards
+        // At the 1260px minimum window width both grids must fit inside their half-width cards
         // even at the minimum column gap: the dynamic gap formula only ever adds space.
-        let avail = 1210.0 - 16.0; // CentralPanel default margins
-        let inner = card_outer_w(avail, 8.0) - 2.0 * (CARD_MARGIN + 1.0); // borders + inner margins per side
+        let avail = 1260.0 - 16.0; // CentralPanel default margins
+        let inner = ((avail - 8.0 - PANEL_GAP) / 2.0) - 2.0 * (CARD_MARGIN + 1.0); // borders + inner margins per side
         let col_gap = ((inner - QUALITY_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
         assert!(QUALITY_MIN_W + 2.0 * col_gap <= inner, "quality grid overflows: {} + 2*{col_gap} > {inner}", QUALITY_MIN_W);
         let col_gap_o = ((inner - OUTPUT_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
@@ -2282,7 +2282,7 @@ mod tests {
                 egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1104.0, 120.0))),
             );
             let avail = child.available_width();
-            let card_w = card_outer_w(avail, 8.0);
+            let card_w = (avail - 8.0 - PANEL_GAP) / 2.0;
             child.horizontal(|h| {
                 x_row = h.cursor().min.x;
                 let r1 = egui::Frame::default().show(h, |fq| { fq.set_width(card_w - 2.0 * (CARD_MARGIN + 1.0)); });
@@ -3354,7 +3354,7 @@ fn main() -> eframe::Result {
     }
     let mut native_options = eframe::NativeOptions::default();
     native_options.viewport =
-        native_options.viewport.with_inner_size([1240.0, 600.0]).with_min_inner_size([1210.0, 540.0]);
+        native_options.viewport.with_inner_size([1280.0, 620.0]).with_min_inner_size([1260.0, 560.0]);
     if let Some(icon) = window_icon() {
         native_options.viewport = native_options.viewport.with_icon(icon);
     }
