@@ -658,6 +658,13 @@ const OUTPUT_MIN_W: f32 = 470.0;
 const GRID_GAP_MIN: f32 = 14.0;
 const GRID_GAP_MAX: f32 = 48.0;
 
+/// Outer width of each settings card so the pair fits exactly inside `avail`: accounts for the
+/// horizontal item spacing between the two frames, PANEL_GAP, and both cards' borders plus inner
+/// margins (2 * (CARD_MARGIN + 1) per card), so nothing overflows past the right window edge.
+fn card_outer_w(avail: f32, item_spacing_x: f32) -> f32 {
+    ((avail - item_spacing_x - PANEL_GAP) / 2.0).max(300.0)
+}
+
 impl Av1App {
     pub fn new(_ctx: &eframe::CreationContext<'_>) -> Self {
         let log: CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
@@ -1350,12 +1357,13 @@ impl Av1App {
                 .inner_margin(egui::Margin::same(CARD_MARGIN as i8))
         };
         // The two cards span the exact full content width — the same outer left/right edges as
-        // the Source/Output rows above and the Queue card below — split evenly with PANEL_GAP.
+        // the Source/Output rows above and the Queue card below — split evenly, accounting for
+        // the horizontal item spacing, the gap, and both cards' borders + inner margins.
         let avail = s.available_width();
-        let half = ((avail - PANEL_GAP) / 2.0).max(300.0);
+        let card_inner_w = card_outer_w(avail, s.spacing().item_spacing.x) - 2.0 * (CARD_MARGIN + 1.0);
         s.horizontal(|h| {
             mk_frame().show(h, |fq| {
-                fq.set_width(half - 2.0 * CARD_MARGIN);
+                fq.set_width(card_inner_w);
                 fq.set_min_height(80.0);
                 fq.spacing_mut().slider_width = SLIDER_W;
                 fq.vertical(|fq| {
@@ -1363,7 +1371,6 @@ impl Av1App {
                     fq.add_space(2.0);
                     // Align the grid from the left and spread its columns into the spare card
                     // width (clamped) instead of leaving one wide empty gap in the middle.
-                    let card_inner_w = half - 2.0 * CARD_MARGIN;
                     let col_gap = ((card_inner_w - QUALITY_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
                     egui::Grid::new("quality_grid").num_columns(3).spacing(egui::vec2(col_gap, 6.0)).min_row_height(26.0).show(fq, |g| {
                         g.horizontal(|r| {
@@ -1381,8 +1388,13 @@ impl Av1App {
                             r.label(RichText::new(tier_label(self.target_quality)).weak());
                         });
                         g.horizontal(|r| {
-                            r.add(egui::Checkbox::new(&mut self.ten_bit, "10-bit"))
-                                .on_hover_text("Encode in 10-bit color depth. Strongly recommended to prevent color banding in gradients and animation.");
+                            // Centre the checkbox on the row midline so 10-bit shares the same
+                            // vertical centre as the Metric / Target cells on row 1.
+                            r.with_layout(egui::Layout::left_to_right(Align::Center), |w| {
+                                w.set_min_height(26.0);
+                                w.add(egui::Checkbox::new(&mut self.ten_bit, "10-bit"))
+                                    .on_hover_text("Encode in 10-bit color depth. Strongly recommended to prevent color banding in gradients and animation.");
+                            });
                         });
                         g.end_row();
                         g.horizontal(|r| {
@@ -1421,14 +1433,13 @@ impl Av1App {
             });
             h.add_space(PANEL_GAP);
             mk_frame().show(h, |fo| {
-                fo.set_width(half - 2.0 * CARD_MARGIN);
+                fo.set_width(card_inner_w);
                 fo.set_min_height(80.0);
                 fo.vertical(|fo| {
                     fo.horizontal(|t| { t.label(RichText::new("OUTPUT & PERFORMANCE").strong().color(accent)); });
                     fo.add_space(2.0);
                     // Align the grid from the left and spread its columns into the spare card
                     // width (clamped) instead of leaving one wide empty gap in the middle.
-                    let card_inner_w = half - 2.0 * CARD_MARGIN;
                     let col_gap = ((card_inner_w - OUTPUT_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
                     egui::Grid::new("out_grid").num_columns(3).spacing(egui::vec2(col_gap, 6.0)).min_row_height(26.0).show(fo, |g| {
                         g.horizontal(|r| {
@@ -1926,6 +1937,7 @@ impl Av1App {
             // Right-anchor the theme toggle: with_layout fills the remaining width, so the
             // button stays flush with the right margin for any label width.
             h.with_layout(egui::Layout::right_to_left(egui::Align::Center), |tr| {
+                tr.add_space(4.0);
                 if tr.button(mode_label)
                     .on_hover_text("Cycles the theme: Auto (follows OS) -> Dark -> Light -> Auto.")
                     .clicked()
@@ -2177,10 +2189,13 @@ mod tests {
         let mut floor = 60.0f32;
         let mut ten = false;
         let mut minb = false;
+        let mut metric_idx = 0usize;
         let mut x_target = f32::NAN;
         let mut x_floor = f32::NAN;
         let mut x_10bit = f32::NAN;
         let mut right_target = f32::NAN;
+        let mut y_metric = f32::NAN;
+        let mut y_10bit = f32::NAN;
         // The first grid frame is a hidden sizing pass, so run two frames and assert on the
         // second one's settled layout.
         let ctx = egui::Context::default();
@@ -2194,6 +2209,9 @@ mod tests {
                     g.horizontal(|r| {
                         r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
                         r.add_sized(egui::Vec2::new(QUALITY_LABEL_W, 26.0), egui::Label::new("Metric"));
+                        let resp = egui::ComboBox::from_id_salt("test_metric")
+                            .show_index(r, &mut metric_idx, METRIC_LABELS.len(), |i| egui::RichText::new(METRIC_LABELS[i]));
+                        y_metric = resp.rect.center().y;
                     });
                     g.horizontal(|r| {
                         r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
@@ -2204,8 +2222,12 @@ mod tests {
                         r.label(egui::RichText::new("High"));
                     });
                     g.horizontal(|r| {
-                        let resp = r.add(egui::Checkbox::new(&mut ten, "10-bit"));
-                        x_10bit = resp.rect.min.x;
+                        r.with_layout(egui::Layout::left_to_right(egui::Align::Center), |w| {
+                            w.set_min_height(26.0);
+                            let resp = w.add(egui::Checkbox::new(&mut ten, "10-bit"));
+                            x_10bit = resp.rect.min.x;
+                            y_10bit = resp.rect.center().y;
+                        });
                     });
                     g.end_row();
                     g.horizontal(|r| {
@@ -2224,15 +2246,15 @@ mod tests {
         }
         assert!((x_target - x_floor).abs() <= 1.0, "Target slider x={x_target} vs Min bitrate slider x={x_floor}");
         assert!(x_10bit > right_target, "10-bit (x={x_10bit}) must sit right of the Target slider (ends {right_target})");
+        assert!((y_metric - y_10bit).abs() <= 1.0, "10-bit centre y={y_10bit} vs Metric cell centre y={y_metric}");
     }
 
     #[test]
     fn panels_fit_at_min_window_width() {
-        // At the 1140px minimum window width both grids must fit inside their half-width cards
+        // At the 1160px minimum window width both grids must fit inside their half-width cards
         // even at the minimum column gap: the dynamic gap formula only ever adds space.
-        let avail = 1140.0 - 16.0; // CentralPanel default margins
-        let half = ((avail - PANEL_GAP) / 2.0).max(300.0);
-        let inner = half - 2.0 * CARD_MARGIN; // Card inner margins (12px per side)
+        let avail = 1160.0 - 16.0; // CentralPanel default margins
+        let inner = card_outer_w(avail, 8.0) - 2.0 * (CARD_MARGIN + 1.0); // borders + inner margins per side
         let col_gap = ((inner - QUALITY_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
         assert!(QUALITY_MIN_W + 2.0 * col_gap <= inner, "quality grid overflows: {} + 2*{col_gap} > {inner}", QUALITY_MIN_W);
         let col_gap_o = ((inner - OUTPUT_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
@@ -2250,10 +2272,10 @@ mod tests {
                 egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1104.0, 120.0))),
             );
             let avail = child.available_width();
-            let half = ((avail - PANEL_GAP) / 2.0).max(300.0);
+            let card_w = card_outer_w(avail, 8.0);
             child.horizontal(|h| {
                 x_row = h.cursor().min.x;
-                let r1 = egui::Frame::default().show(h, |fq| { fq.set_width(half - 2.0 * CARD_MARGIN); });
+                let r1 = egui::Frame::default().show(h, |fq| { fq.set_width(card_w - 2.0 * (CARD_MARGIN + 1.0)); });
                 x_card = r1.response.rect.min.x;
             });
         });
@@ -3322,7 +3344,7 @@ fn main() -> eframe::Result {
     }
     let mut native_options = eframe::NativeOptions::default();
     native_options.viewport =
-        native_options.viewport.with_inner_size([1200.0, 600.0]).with_min_inner_size([1140.0, 540.0]);
+        native_options.viewport.with_inner_size([1200.0, 600.0]).with_min_inner_size([1160.0, 540.0]);
     if let Some(icon) = window_icon() {
         native_options.viewport = native_options.viewport.with_icon(icon);
     }

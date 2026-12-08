@@ -2,6 +2,12 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.85 (2026-12-08)
+
+### Fixed
+- **The settings cards no longer push past the right window edge at minimum width.** The horizontal row that places `QUALITY` and `OUTPUT & PERFORMANCE` side by side now subtracts the egui item spacing between the two frames, the 8px gap, and both cards' borders plus inner margins from the available width before splitting it, so the right border of `OUTPUT & PERFORMANCE` — and with it the Queue card and console card — shares the exact symmetric right margin as the left one. The minimum window width is raised to 1160x540 so both grids still fit with the minimum column gap.
+- **The 10-bit checkbox is vertically centred with its row.** Column 3 of the quality grid wraps the checkbox in a left-to-right, centre-aligned layout with a 26px minimum height, so `10-bit` shares the same vertical centre as the Metric and Target cells instead of sitting a few pixels high. The console toolbar's theme button also gets a 4px inset from the right border.
+
 ## v0.84 (2026-12-08)
 
 ### Changed
