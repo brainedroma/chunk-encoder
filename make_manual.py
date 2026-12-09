@@ -493,7 +493,8 @@ def main(lang, out_path):
             except OSError:
                 img_h = 120.0
             cap_h = (est_lines(cap, content_w) * 8.5 * 1.35 + 6.0) if cap else 0.0
-            return img_h + cap_h + 8.0
+            # image height + 4pt gap + caption + 6pt trailing gap
+            return img_h + cap_h + 10.0
         if kind_ == "code":
             return (est_lines(text_, content_w - 12.0) + 1.0) * 8.5 * 1.45 + 8.0
         if kind_ == "opt":
@@ -566,15 +567,20 @@ def main(lang, out_path):
                 img_h = img_w * ih / iw
                 cap_h = (est_lines(caption, content_w) * 8.5 * 1.35 + 6.0) if caption else 0.0
                 ensure(img_h + cap_h + 8.0)
-                pdf.set_y(state["y"])
-                pdf.image(img_path, x=MARGIN, y=pdf.get_y(), w=img_w)
-                state["y"] = pdf.get_y() + img_h + 2.0
+                y0 = state["y"]
+                pdf.set_y(y0)
+                pdf.image(img_path, x=MARGIN, y=y0, w=img_w)
+                # fpdf2's image() with an explicit y does NOT advance the cursor, so
+                # track the position from y0 ourselves; otherwise the caption would
+                # be drawn on top of the image.
+                state["y"] = y0 + img_h + 4.0
                 if caption:
+                    pdf.set_y(state["y"])
                     pdf.set_font(F_REG, "", 8.5)
                     pdf.set_text_color(*DIM)
                     pdf.multi_cell(content_w, 8.5 * 1.35, caption)
+                    state["y"] = pdf.get_y() + 6.0
                     pdf.set_text_color(0, 0, 0)
-                state["y"] += 6.0
             continue
 
         if kind == "code":
