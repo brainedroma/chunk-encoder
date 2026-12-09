@@ -41,67 +41,71 @@ pub fn encoders() -> &'static [Encoder] {
     ENCODERS
 }
 
-/// Human-readable labels for the 7 speed tiers (index = tier). 0 = Slow/Best, 6 = Ultra Fast.
-pub const PRESET_LABELS: [&str; 7] = ["Slow", "Quality", "Balanced", "Medium", "Fast", "Very Fast", "Ultra Fast"];
+/// Human-readable labels for the 8 speed tiers (index = tier). 0 = Slow/Best, 7 = Ultra Fast.
+/// Tier 3 (`Balanced+`) is the default.
+pub const PRESET_LABELS: [&str; 8] = ["Slow", "Quality", "Balanced", "Balanced+", "Medium", "Fast", "Very Fast", "Ultra Fast"];
+
+/// Default speed tier applied when no setting overrides it: `Balanced+` (tier 3).
+pub const DEFAULT_PRESET_IDX: usize = 3;
 
 /// Label for a speed tier (clamped to the last entry when out of range).
 pub fn preset_label(tier: usize) -> &'static str {
-    PRESET_LABELS[tier.min(6)]
+    PRESET_LABELS[tier.min(7)]
 }
 
 /// CLI flags implementing one speed tier for the given encoder id.
-/// Tier 0 = Slow/Best, tier 6 = Ultra Fast. For encoders without a known preset scale nothing is returned, leaving behaviour unchanged.
+/// Tier 0 = Slow/Best, tier 7 = Ultra Fast. For encoders without a known preset scale nothing is returned, leaving behaviour unchanged.
 pub fn preset_args(encoder: &str, tier: usize) -> Vec<String> {
-    let t = tier.min(6);
+    let t = tier.min(7);
     match encoder {
         "libsvtav1" => {
             // -preset: higher = faster (0 = slowest, 13 = fastest)
-            let v = ["0", "2", "4", "6", "8", "10", "12"][t];
+            let v = ["0", "2", "4", "5", "6", "8", "10", "12"][t];
             vec!["-preset".into(), v.into()]
         }
         "librav1e" => {
             // -speed: higher = faster (0 = slowest, 10 = fastest)
-            let v = ["0", "1", "2", "4", "6", "8", "10"][t];
+            let v = ["0", "1", "2", "3", "4", "6", "8", "10"][t];
             vec!["-speed".into(), v.into()]
         }
         "libaom-av1" => {
             // -cpu-used: lower = faster (0 = fastest, 8 = slowest/best)
-            let v = ["8", "6", "5", "4", "3", "2", "0"][t];
+            let v = ["8", "6", "5", "4", "4", "3", "2", "0"][t];
             vec!["-cpu-used".into(), v.into()]
         }
         "av1_nvenc" => {
             // -preset: p1 = fastest, p7 = slowest/best
-            let v = ["p7", "p6", "p5", "p4", "p3", "p2", "p1"][t];
+            let v = ["p7", "p6", "p5", "p4", "p4", "p3", "p2", "p1"][t];
             vec!["-preset".into(), v.into()]
         }
         "av1_qsv" => {
             // -preset: p1 = slowest/best, p7 = fastest
-            let v = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"][t];
+            let v = ["p1", "p2", "p3", "p4", "p4", "p5", "p6", "p7"][t];
             vec!["-preset".into(), v.into()]
         }
         "av1_amf" => {
             // -preset: higher = faster (-1..100)
-            let v = ["0", "17", "33", "50", "67", "83", "100"][t];
+            let v = ["0", "17", "33", "42", "50", "67", "83", "100"][t];
             vec!["-preset".into(), v.into()]
         }
         "av1_d3d12va" => {
             // -me_precision: 0 = slowest, 4 = fastest (clamped range)
-            let v = ["0", "0", "1", "2", "3", "4", "4"][t];
+            let v = ["0", "0", "1", "1", "2", "3", "4", "4"][t];
             vec!["-me_precision".into(), v.into()]
         }
         "av1_mf" => {
             // -quality: higher = slower (0 = fastest, 100 = slowest)
-            let v = ["100", "80", "60", "40", "20", "10", "0"][t];
+            let v = ["100", "80", "60", "50", "40", "20", "10", "0"][t];
             vec!["-quality".into(), v.into()]
         }
         "av1_vaapi" => {
-            // -rc_mode (best-effort mapping across the 7 tiers)
-            let v = ["1", "1", "1", "4", "3", "5", "6"][t];
+            // -rc_mode (best-effort mapping across the 8 tiers)
+            let v = ["1", "1", "1", "2", "4", "3", "5", "6"][t];
             vec!["-rc_mode".into(), v.into()]
         }
         "av1_vulkan" => {
             // -quality: higher = slower (0 = fastest)
-            let v = ["6", "5", "4", "3", "2", "1", "0"][t];
+            let v = ["6", "5", "4", "3", "3", "2", "1", "0"][t];
             vec!["-quality".into(), v.into()]
         }
         _ => Vec::new(),
@@ -167,21 +171,21 @@ mod tests {
 
     #[test]
     fn preset_args_returns_expected_flags_for_all_encoders_and_tiers() {
-        // (encoder, expected flag, expected value per tier 0..=6)
+        // (encoder, expected flag, expected value per tier 0..=7)
         let cases: &[(&str, &str, &[&str])] = &[
-            ("libsvtav1", "-preset", &["0", "2", "4", "6", "8", "10", "12"]),
-            ("librav1e", "-speed", &["0", "1", "2", "4", "6", "8", "10"]),
-            ("libaom-av1", "-cpu-used", &["8", "6", "5", "4", "3", "2", "0"]),
-            ("av1_nvenc", "-preset", &["p7", "p6", "p5", "p4", "p3", "p2", "p1"]),
-            ("av1_qsv", "-preset", &["p1", "p2", "p3", "p4", "p5", "p6", "p7"]),
-            ("av1_amf", "-preset", &["0", "17", "33", "50", "67", "83", "100"]),
-            ("av1_d3d12va", "-me_precision", &["0", "0", "1", "2", "3", "4", "4"]),
-            ("av1_mf", "-quality", &["100", "80", "60", "40", "20", "10", "0"]),
-            ("av1_vaapi", "-rc_mode", &["1", "1", "1", "4", "3", "5", "6"]),
-            ("av1_vulkan", "-quality", &["6", "5", "4", "3", "2", "1", "0"]),
+            ("libsvtav1", "-preset", &["0", "2", "4", "5", "6", "8", "10", "12"]),
+            ("librav1e", "-speed", &["0", "1", "2", "3", "4", "6", "8", "10"]),
+            ("libaom-av1", "-cpu-used", &["8", "6", "5", "4", "4", "3", "2", "0"]),
+            ("av1_nvenc", "-preset", &["p7", "p6", "p5", "p4", "p4", "p3", "p2", "p1"]),
+            ("av1_qsv", "-preset", &["p1", "p2", "p3", "p4", "p4", "p5", "p6", "p7"]),
+            ("av1_amf", "-preset", &["0", "17", "33", "42", "50", "67", "83", "100"]),
+            ("av1_d3d12va", "-me_precision", &["0", "0", "1", "1", "2", "3", "4", "4"]),
+            ("av1_mf", "-quality", &["100", "80", "60", "50", "40", "20", "10", "0"]),
+            ("av1_vaapi", "-rc_mode", &["1", "1", "1", "2", "4", "3", "5", "6"]),
+            ("av1_vulkan", "-quality", &["6", "5", "4", "3", "3", "2", "1", "0"]),
         ];
         for &(encoder, flag, expected) in cases {
-            for tier in 0..=6usize {
+            for tier in 0..=7usize {
                 let args = preset_args(encoder, tier);
                 assert_eq!(args.len(), 2, "{} tier {}: expected 2 args, got {:?}", encoder, tier, args);
                 assert_eq!(args[0].as_str(), flag, "{} tier {}: flag mismatch", encoder, tier);
@@ -204,12 +208,26 @@ mod tests {
     }
 
     #[test]
-    fn preset_labels_have_seven_tiers_and_default_is_balanced() {
-        assert_eq!(PRESET_LABELS.len(), 7);
+    fn preset_labels_have_eight_tiers_and_default_is_balanced_plus() {
+        assert_eq!(PRESET_LABELS.len(), 8);
         assert_eq!(preset_label(0), "Slow");
         assert_eq!(preset_label(1), "Quality");
         assert_eq!(preset_label(2), "Balanced");
-        assert_eq!(preset_label(6), "Ultra Fast");
+        assert_eq!(preset_label(3), "Balanced+");
+        assert_eq!(preset_label(4), "Medium");
+        assert_eq!(preset_label(7), "Ultra Fast");
         assert_eq!(preset_label(99), "Ultra Fast");
+        // The new default tier is Balanced+ (3) for every encoder.
+        assert_eq!(DEFAULT_PRESET_IDX, 3);
+        assert_eq!(preset_args("libsvtav1", DEFAULT_PRESET_IDX), vec!["-preset".to_string(), "5".to_string()]);
+        assert_eq!(preset_args("librav1e", DEFAULT_PRESET_IDX), vec!["-speed".to_string(), "3".to_string()]);
+        assert_eq!(preset_args("libaom-av1", DEFAULT_PRESET_IDX), vec!["-cpu-used".to_string(), "4".to_string()]);
+        assert_eq!(preset_args("av1_nvenc", DEFAULT_PRESET_IDX), vec!["-preset".to_string(), "p4".to_string()]);
+        assert_eq!(preset_args("av1_qsv", DEFAULT_PRESET_IDX), vec!["-preset".to_string(), "p4".to_string()]);
+        assert_eq!(preset_args("av1_amf", DEFAULT_PRESET_IDX), vec!["-preset".to_string(), "42".to_string()]);
+        assert_eq!(preset_args("av1_d3d12va", DEFAULT_PRESET_IDX), vec!["-me_precision".to_string(), "1".to_string()]);
+        assert_eq!(preset_args("av1_mf", DEFAULT_PRESET_IDX), vec!["-quality".to_string(), "50".to_string()]);
+        assert_eq!(preset_args("av1_vaapi", DEFAULT_PRESET_IDX), vec!["-rc_mode".to_string(), "2".to_string()]);
+        assert_eq!(preset_args("av1_vulkan", DEFAULT_PRESET_IDX), vec!["-quality".to_string(), "3".to_string()]);
     }
 }

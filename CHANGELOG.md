@@ -2,6 +2,19 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.90 (2026-12-09)
+
+### Added
+- **New `Balanced+` speed tier (index 3), now the default across all encoders.** The preset scale grows from 7 to 8 tiers (`0..=7`): `Balanced+` is inserted between `Balanced` and `Medium` with per-encoder native flags — SVT-AV1 `-preset 5`, RaV1e `-speed 3`, AOM `-cpu-used 4`, NVENC `p4`, QSV `p4`, AMF `42` (plus proportional mid-tier values for D3D12VA, MediaFoundation, VAAPI and Vulkan). `Settings` defaults (`preset_idx`) move from `Balanced` (2) to `Balanced+` (3) for fresh installs, for `settings.json` files missing the key, and for the app's built-in defaults; out-of-range values clamp to `0..=7`.
+- **CLI `--preset` accepts the new tier and an alias.** `--preset` now takes `0..7` plus any tier label case-insensitively (including `Balanced+`) and the `balanced_plus` alias; parsing moved into a tested `parse_preset_arg` helper and the error message/help text were updated to the 8-tier scale.
+
+### Changed
+- **Preset benchmark chart re-measured for 8 tiers.** The manual's `Speed vs compression by preset tier` chart re-runs the equal-quality method (VMAF 94 reached per tier by VMAF-CRF interpolation on the 28 s 1080p sample) across all 8 SVT-AV1 presets including `Balanced+` at preset 5, with alternating label placement so the denser cluster stays readable.
+- **User manuals (IT/EN) updated for the 8-tier scale:** the Preset description marks `Balanced+` as default, the native-flag mapping table gains the `Balanced+` row, the CLI `--preset` docs list `0..7` and the alias, the `settings.json` example shows `"preset_idx": 3`, and the `preset_idx` settings doc lists the full 0–7 mapping with the new default.
+
+### Tests
+- Updated the preset mapping tests to the 8-tier scale for all ten encoders; new tests cover `DEFAULT_PRESET_IDX == 3`, the `Balanced+` flags for every encoder, and `parse_preset_arg` (labels in any case, numeric clamping, `balanced_plus` alias, rejection of unknown values).
+
 ## v0.89 (2026-12-09)
 
 ### Added

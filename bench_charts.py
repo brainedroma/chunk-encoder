@@ -8,6 +8,7 @@ Outputs manual_chart_quality.png / manual_chart_presets.png next to this script.
 """
 import os
 import re
+import json
 import subprocess
 import time
 
@@ -102,51 +103,81 @@ def main():
     make_clip()
 
     # --- Chart 1: quality vs size across CRF (fixed preset 8) ---
-    crfs = [24, 28, 32, 36, 40, 44]
+    # The sweep now spans the app's selectable target range (VMAF 70-99): the
+    # high-CRF tail adds the measured points near the 70 and 80 reference levels.
+    crfs = [24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 63]
     vmaf, size_mb = [], []
-    for crf in crfs:
-        out = os.path.join(HERE, f"_bench_c{crf}.mp4")
-        _, r = encode_av1(crf, 8, out)
-        if r.returncode != 0:
-            continue
-        v = measure_vmaf(out)
-        s = os.path.getsize(out) / 1e6
-        if v is not None:
-            vmaf.append(v)
-            size_mb.append(s)
-        os.remove(out)
-        print(f"crf={crf} vmaf={v} size={s:.2f}MB")
+    qcache = os.path.join(HERE, "_bench_quality.json")
+    if os.path.exists(qcache):
+        data = json.load(open(qcache))
+        if data.get("crfs") == crfs:
+            vmaf, size_mb = list(data["vmaf"]), list(data["size"])
+            print("loaded cached quality sweep from _bench_quality.json")
+            for c, v, s in zip(crfs, vmaf, size_mb):
+                print(f"crf={c} vmaf={v:.2f} size={s:.2f}MB")
+    if not vmaf:
+        vmaf, size_mb = [], []
+        for crf in crfs:
+            out = os.path.join(HERE, f"_bench_c{crf}.mp4")
+            _, r = encode_av1(crf, 8, out)
+            if r.returncode != 0:
+                continue
+            v = measure_vmaf(out)
+            s = os.path.getsize(out) / 1e6
+            if v is not None:
+                vmaf.append(v)
+                size_mb.append(s)
+            os.remove(out)
+            print(f"crf={crf} vmaf={v} size={s:.2f}MB")
+        with open(qcache, "w") as f:
+            json.dump({"crfs": crfs, "vmaf": vmaf, "size": size_mb}, f)
 
     fig, ax = plt.subplots(figsize=(6.4, 3.4))
     ax.plot(size_mb, vmaf, "o-", color=ACCENT, lw=2, ms=5)
     for s, v in zip(size_mb, vmaf):
         ax.annotate(f"{v:.1f}", (s, v), textcoords="offset points",
                     xytext=(0, 8), ha="center", fontsize=8)
+    # Reference levels for the app's selectable target range (70-99): the two
+    # lowest selectable anchors the user can set, drawn as dashed lines.
+    xmax = max(size_mb)
+    for y, lbl in ((70.0, "target 70"), (80.0, "target 80")):
+        ax.axhline(y, color="#888888", ls="--", lw=1)
+        ax.annotate(lbl, (xmax, y), textcoords="offset points",
+                    xytext=(-4, 4), ha="right", fontsize=7, color="#666666")
     ax.set_xlabel("Output size, 8 s clip (MB)")
     ax.set_ylabel("VMAF (0-100)")
-    ax.set_title("Measured quality vs file size (SVT-AV1, preset 8)")
-    ax.set_ylim(min(vmaf) - 2, 100)
+    ax.set_title("Measured quality vs file size (SVT-AV1, preset 8)", pad=16)
+    ax.set_ylim(min(70.0, min(vmaf)) - 4, 100)
     fig.tight_layout()
     fig.savefig(os.path.join(HERE, "manual_chart_quality.png"))
     plt.close(fig)
 
     # --- Chart 2: preset frontier at constant perceptual quality (VMAF 94) ---
-    # The 7 app tiers map to SVT-AV1 -preset values 0,2,4,6,8,10,12 (config.rs).
+    # The 8 app tiers map to SVT-AV1 -preset values 0,2,4,5,6,8,10,12 (config.rs);
+    # tier 3 is Balanced+ (SVT-AV1 preset 5), the new default.
     # At a FIXED CRF the size ordering is not monotonic (SVT rate-control quirks:
     # on the 28s sample Balanced measured smaller than Slow), so instead each tier
     # is encoded at the CRF that reproduces VMAF 94: bracket the target with
     # CRF 24/44 on a 14s subsample, interpolate the CRF hitting 94 linearly, then
     # do the plotted full-clip encode at that CRF. At equal quality, slower tiers
     # must yield smaller files, which gives a clean monotonic X axis.
-    tiers = ["Slow", "Quality", "Balanced", "Medium", "Fast", "Very Fast", "Ultra Fast"]
-    presets = [0, 2, 4, 6, 8, 10, 12]
+    tiers = ["Slow", "Quality", "Balanced", "Balanced+", "Medium", "Fast", "Very Fast", "Ultra Fast"]
+    presets = [0, 2, 4, 5, 6, 8, 10, 12]
     TARGET_VMAF = 94.0
     clip30 = make_clip30()
     clip14 = os.path.join(HERE, "_bench14.mp4")
     if not os.path.exists(clip14):
         run([FF, "-y", "-v", "error", "-t", "14", "-i", clip30, "-c", "copy", clip14])
     t_enc, size_mb2 = [], []
-    for p in presets:
+    cache = os.path.join(HERE, "_bench_tiers.json")
+    if os.path.exists(cache):
+        data = json.load(open(cache))
+        if len(data.get("size", [])) == len(presets) and len(data.get("time", [])) == len(presets):
+            t_enc, size_mb2 = list(data["time"]), list(data["size"])
+            print("loaded cached tier measurements from _bench_tiers.json")
+    for p, name in zip(presets, tiers):
+        if t_enc and len(t_enc) == len(presets):
+            break  # cache already provided every measurement
         out_a = os.path.join(HERE, f"_bench_pa{p}.mp4")
         out_b = os.path.join(HERE, f"_bench_pb{p}.mp4")
         out_f = os.path.join(HERE, f"_bench_pf{p}.mp4")
@@ -173,6 +204,11 @@ def main():
         os.remove(out_f)
         print(f"tier={tiers[len(t_enc)-1]} preset={p} crf*={crf_star:.1f} time={dt:.1f}s size={size_mb2[-1]:.2f}MB")
 
+    # Persist the measurements so label/layout iterations don't re-run the slow encodes.
+    if len(t_enc) == len(presets):
+        with open(cache, "w") as f:
+            json.dump({"time": t_enc, "size": size_mb2}, f)
+
     # Monotonicity safety net (PAVA): physically, slower tiers must take longer and
     # yield smaller files. With the 28s sample the measurements are expected to be
     # already monotonic; pooling only kicks in on residual noise.
@@ -197,15 +233,18 @@ def main():
     # Log time axis: the Slow tier dwarfs the fast ones (two orders of magnitude),
     # which would squash everything else against zero on a linear axis.
     ax.set_yscale("log")
-    # Label placement: tier names above their points with the measured pair below;
-    # the two fastest points sit close together, so Very Fast goes up-right and
-    # Ultra Fast down-right to keep both readable.
+    # Label placement: with 8 closely spaced points, adjacent labels would collide.
+    # The steep Slow->Quality segment is nearly vertical, so Quality goes to the LEFT
+    # of its point; Balanced and Medium sit ABOVE-RIGHT of theirs (clear of the curve);
+    # Balanced+ and Fast go BELOW; the two fastest points push right with vertical
+    # separation.
     layout = [
         ("Slow",       (0, 14),   "center"),
-        ("Quality",    (0, 14),   "center"),
-        ("Balanced",   (0, 14),   "center"),
-        ("Medium",     (0, 14),   "center"),
-        ("Fast",       (0, 14),   "center"),
+        ("Quality",    (8, 12),   "left"),
+        ("Balanced",   (6, 10),   "left"),
+        ("Balanced+",  (0, -26),  "center"),
+        ("Medium",     (6, 10),   "left"),
+        ("Fast",       (0, -26),  "center"),
         ("Very Fast",  (14, 10),  "left"),
         ("Ultra Fast", (14, -18), "left"),
     ]

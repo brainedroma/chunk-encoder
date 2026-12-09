@@ -269,7 +269,7 @@ fn load_settings() -> Option<SavedPrefs> {
     Some(SavedPrefs {
         format_idx: v.get("format_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(CONTAINERS.len() - 1),
         encoder_idx: v.get("encoder_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(crate::config::encoders().len() - 1),
-        preset_idx: v.get("preset_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(6),
+        preset_idx: v.get("preset_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(crate::config::DEFAULT_PRESET_IDX).min(7),
         workers: v.get("workers").and_then(|x| x.as_u64()).map(|n| normalize_workers(n as usize)).unwrap_or(0),
         metric_idx: v.get("metric_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(METRIC_LABELS.len() - 1),
         target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(94.0).clamp(70.0, 99.0),
@@ -689,11 +689,11 @@ impl Av1App {
                     )
                 }
                 None => (
-                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, 2, 0, None, false, true, false, false, 0,
+                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, 0,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
-                        preset_idx: 2,
+                        preset_idx: crate::config::DEFAULT_PRESET_IDX,
                         workers: 0,
                         metric_idx,
                         target_quality: 94.0,
@@ -2358,6 +2358,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_preset_arg_accepts_labels_numbers_and_balanced_plus_aliases() {
+        // The new default tier is reachable by label (any case) and by both aliases.
+        assert_eq!(parse_preset_arg("balanced+"), Some(3));
+        assert_eq!(parse_preset_arg("Balanced+"), Some(3));
+        assert_eq!(parse_preset_arg("BALANCED+"), Some(3));
+        assert_eq!(parse_preset_arg("balanced_plus"), Some(3));
+        assert_eq!(parse_preset_arg("Balanced_Plus"), Some(3));
+        // Numeric tiers, clamped to 0..=7.
+        assert_eq!(parse_preset_arg("3"), Some(3));
+        assert_eq!(parse_preset_arg("0"), Some(0));
+        assert_eq!(parse_preset_arg("7"), Some(7));
+        assert_eq!(parse_preset_arg("99"), Some(7));
+        // Labels are case-insensitive.
+        assert_eq!(parse_preset_arg("slow"), Some(0));
+        assert_eq!(parse_preset_arg("very fast"), Some(6));
+        assert_eq!(parse_preset_arg("ULTRA FAST"), Some(7));
+        // Unknown values are rejected.
+        assert_eq!(parse_preset_arg("bogus"), None);
+        assert_eq!(parse_preset_arg("-1"), None);
+    }
+
+    #[test]
     fn settings_round_trip_preserves_values() {
         // Round-trip: save, then read back exactly what was written.
         let p = SavedPrefs {
@@ -3034,6 +3056,20 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
     Ok(opts)
 }
 
+/// Parse a `--preset` argument into a tier index. Accepts numeric 0..=7 (clamped),
+/// tier labels case-insensitively (e.g. "Very Fast"), plus the "balanced_plus" alias
+/// for the "Balanced+" tier. Returns None for unknown values.
+fn parse_preset_arg(p: &str) -> Option<usize> {
+    let lower = p.to_ascii_lowercase();
+    if lower == "balanced_plus" {
+        return Some(3);
+    }
+    if let Some(idx) = crate::config::PRESET_LABELS.iter().position(|&l| l.to_ascii_lowercase() == lower.as_str()) {
+        return Some(idx);
+    }
+    p.parse::<usize>().ok().map(|n| n.min(7))
+}
+
 fn print_usage() {
     println!(r#"ChunkEncoder — headless CLI mode (no GUI)
 
@@ -3048,7 +3084,7 @@ Options:
   --resume                 Continue the persisted queue (queue_state.json next to the executable)
   --format <original|mp4|mkv|webm|m4v>  Output container (default: original = keep source extension)
   --encoder <libsvtav1|libaom-av1|av1_nvenc|av1_qsv>   Encoder (default: from settings.json)
-   --preset <0..6|Slow|Quality|Balanced|Medium|Fast|Very Fast|Ultra Fast>  Encoder speed tier (default: from settings.json)
+   --preset <0..7|Slow|Quality|Balanced|Balanced+|Medium|Fast|Very Fast|Ultra Fast>  Encoder speed tier (default: Balanced+ = 3)
   --target <FLOAT>         Target quality, 70.0-99.0 (default: from settings.json)
   --metric <vmaf|xpsnr|ssim>  Quality metric (default: from settings.json)
    --floor <PCT>            Minimum bitrate floor percent (enables floor; default: from settings.json)
@@ -3170,14 +3206,12 @@ fn run_cli(args: &[String]) -> i32 {
         }
     }
     if let Some(p) = &opts.preset {
-        let lower = p.to_ascii_lowercase();
-        if let Some(idx) = crate::config::PRESET_LABELS.iter().position(|&l| l.to_ascii_lowercase() == lower.as_str()) {
-            app.preset_idx = idx;
-        } else if let Ok(n) = p.parse::<usize>() {
-            app.preset_idx = n.min(6);
-        } else {
-            eprintln!("[ERROR] invalid preset '{}': expected 0-6 or one of {}", p, crate::config::PRESET_LABELS.join(" / "));
-            return 1;
+        match parse_preset_arg(p) {
+            Some(idx) => app.preset_idx = idx,
+            None => {
+                eprintln!("[ERROR] invalid preset '{}': expected 0-7 or one of {}", p, crate::config::PRESET_LABELS.join(" / "));
+                return 1;
+            }
         }
     }
     if let Some(t) = opts.target {
