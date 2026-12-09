@@ -554,7 +554,9 @@ def main(lang, out_path):
             # independent, so it is always taken from the Italian cell; the caption
             # comes from the selected language. Path resolves relative to this script.
             rel_it = CELLS[ci][1].partition("\n")[0]
-            _, _, caption = text.partition("\n")
+            # IT cells carry "<path>\n<caption>"; EN cells carry the caption only
+            # (the path is language-independent), so fall back to the whole text.
+            caption = text.partition("\n")[2] or text
             img_path = rel_it if os.path.isabs(rel_it) else os.path.join(HERE, rel_it)
             if os.path.exists(img_path):
                 from PIL import Image
