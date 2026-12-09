@@ -2,6 +2,15 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.88 (2026-12-09)
+
+### Changed
+- **Long durations now render in days instead of cumulative hours.** `fmt_duration` switched from an unbounded `HH:MM:SS` field to a days-based format past 24 hours, so multi-day queue ETAs stay scannable (`47d 23:43:39` instead of `1143:43:39`). Elapsed time, file ETA and queue ETA all benefit; a unit test covers the boundary at 23:59:59 and the day rollover.
+- **The progress-bar status chip no longer spills outside the bar.** The dark contrast chip carrying the status text had 8px vertical padding that pushed it above and below the bar, making the composition read as two elements. Padding is reduced to 4px and the chip height is clamped to the bar height (never below the text height, so glyphs are never clipped), leaving the bar reading as a single element.
+
+### Fixed
+- **Removed a residual `unused_must_use` warning** in the quality-grid layout test (`ctx.run_ui` result is now explicitly ignored), so the test build compiles warning-free.
+
 ## v0.87 (2026-12-08)
 
 ### Changed

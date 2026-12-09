@@ -474,11 +474,16 @@ fn load_queue_state() -> Vec<QueueItem> {
 
 /// Format a duration in seconds as `MM:SS` (or `HH:MM:SS` when one hour or more).
 fn fmt_duration(secs: f64) -> String {
-    let total = secs.max(0.0) as u32;
-    let h = total / 3600;
+    let total = secs.max(0.0) as u64;
+    let d = total / 86400;
+    let h = (total % 86400) / 3600;
     let m = (total % 3600) / 60;
     let s = total % 60;
-    if h > 0 {
+    if d > 0 {
+        // Past 24 hours the cumulative-hours field stops being scannable; switch to a
+        // days-based format so long queue ETAs stay readable (e.g. "47d 23:43:39").
+        format!("{d}d {h:02}:{m:02}:{s:02}")
+    } else if h > 0 {
         format!("{h:02}:{m:02}:{s:02}")
     } else {
         format!("{m:02}:{s:02}")
@@ -1739,9 +1744,11 @@ impl Av1App {
                 .into_galley(h, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::default());
                 let text_size = galley.size();
                 let pad_x = 14.0;
-                let pad_y = 8.0;
+                let pad_y = 4.0;
                 let badge_w = (text_size.x + pad_x * 2.0).min(rect.width());
-                let badge_h = text_size.y + pad_y * 2.0;
+                // Keep the chip inside the bar's height so it reads as one element instead of
+                // spilling above/below it; never shrink below the text so glyphs are not clipped.
+                let badge_h = (text_size.y + pad_y * 2.0).min(rect.height()).max(text_size.y);
                 let center_x = rect.min.x + rect.width() / 2.0;
                 let center_y = rect.min.y + rect.height() / 2.0;
                 let badge = egui::Rect::from_min_size(
@@ -2191,6 +2198,16 @@ fn quality_summary(metric_label: &str, mean: f64, p5: f64) -> String {
 mod tests {
 
     #[test]
+    fn fmt_duration_switches_to_days_beyond_24h() {
+        assert_eq!(super::fmt_duration(0.0), "00:00");
+        assert_eq!(super::fmt_duration(65.0), "01:05");
+        assert_eq!(super::fmt_duration(3600.0), "01:00:00");
+        assert_eq!(super::fmt_duration(86399.0), "23:59:59");
+        // 1143h43m39s -> 47 days + remainder, not an unreadable 6-digit hour field.
+        assert_eq!(super::fmt_duration(47.0 * 86400.0 + 23.0 * 3600.0 + 43.0 * 60.0 + 39.0), "47d 23:43:39");
+    }
+
+    #[test]
     fn quality_grid_sliders_aligned_and_10bit_right_of_target() {
         // The Target slider and the Min bitrate slider live in column 2 behind fixed-width cells
         // (TARGET_CELL_W), so they must start at the same x; 10-bit sits in column 3, right of
@@ -2210,7 +2227,7 @@ mod tests {
         // second one's settled layout.
         let ctx = egui::Context::default();
         for _ in 0..2 {
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let mut child = ui.new_child(
                     egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 200.0))),
                 );
