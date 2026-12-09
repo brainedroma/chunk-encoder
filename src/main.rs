@@ -19,6 +19,7 @@ mod chunk_encode;
 mod ffmpeg;
 mod config;
 mod report;
+mod subtitles;
 mod embed;
 #[cfg(test)]
 mod test_utils;

@@ -20,6 +20,16 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
         s.push_str("  (source info unavailable)\n");
     }
 
+    // External .srt subtitles auto-discovered next to the source and muxed into the output.
+    s.push_str("--- External Subtitles ---\n");
+    if result.external_subtitles.is_empty() {
+        s.push_str("  (none discovered)\n");
+    } else {
+        for sub in &result.external_subtitles {
+            s.push_str(&format!("  {}\n", sub));
+        }
+    }
+
     // Effective job settings actually applied to this run.
     s.push_str("--- Settings ---\n");
     s.push_str(&format!("  Ten-bit: {}\n", if result.ten_bit { "Yes" } else { "No" }));
@@ -239,6 +249,9 @@ mod tests {
                     first_attempt_accepted: false,
                 },
             ],
+            external_subtitles: vec![
+                "Movie.it.srt [language=ita, title=Italiano]".into(),
+            ],
         }
     }
 
@@ -274,6 +287,9 @@ mod tests {
         assert!(content.contains("Min chunk bitrate: 4000 kbps"), "missing min chunk bitrate");
         assert!(content.contains("Max chunk bitrate: 8000 kbps"), "missing max chunk bitrate");
         assert!(content.contains("Avg chunk bitrate: 6000 kbps"), "missing avg chunk bitrate");
+        // External subtitle section lists the discovered .srt files.
+        assert!(content.contains("--- External Subtitles ---"), "missing external subtitle section");
+        assert!(content.contains("Movie.it.srt [language=ita, title=Italiano]"), "missing external subtitle entry");
         let _ = std::fs::remove_file(&path);
     }
 

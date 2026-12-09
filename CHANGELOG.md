@@ -2,6 +2,13 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.89 (2026-12-09)
+
+### Added
+- **External `.srt` subtitles next to the source are auto-discovered and muxed into the output.** At the final remux stage, new module `src/subtitles.rs` scans the source folder for `.srt` files matching the source stem — exact (`Movie.srt`, language `und`, title "External") or with dot-separated tags (`Movie.it.srt`, `Movie.eng.srt`, `Movie.it.forced.srt`, `Movie.en.sdh.srt`), case-insensitively and sorted deterministically. Suffix tags are parsed into an ISO-639-2 language code (2-letter codes mapped: it→ita, en→eng, es→spa, fr→fre, de→ger, pt→por, ja→jpn, ko→kor, zh→chi, ru→rus, nl→dut, pl→pol; known 3-letter codes accepted verbatim; unknown → `und`), a human-readable stream title ("Italiano", "English (SDH)", "Italiano (Forced)") and a `forced` disposition.
+- **Container-aware subtitle muxing with the existing fallback chain preserved.** Each discovered `.srt` is passed as an extra `-i` input and mapped right after the embedded subtitle streams: MKV encodes them as `srt` (per-stream `-c:N:0`, embedded tracks stay `copy`), MP4/M4V/MOV convert everything to `mov_text`, WebM skips external SRTs with an info log. Language/title metadata and the `forced` disposition are written to the output subtitle streams (indexes computed from a one-shot ffprobe of the source's embedded subtitle count). A malformed `.srt` only degrades along the gradual remux chain (video+audio+all subs → video+audio+embedded subs → video+audio → video-only) instead of failing the job.
+- **Discovered subtitles are logged and reported.** Each external subtitle is logged as `[SUBS] external subtitle: … (language=…, title=…)` and listed in a new `--- External Subtitles ---` section of `<name>_report.txt`. Unit tests cover discovery/matching, the 2→3-letter language mapping, title generation, the `forced` flag, container codec mapping (mkv→srt, mp4/m4v→mov_text, webm→skipped) and the generated ffmpeg arguments.
+
 ## v0.88 (2026-12-09)
 
 ### Changed

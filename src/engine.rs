@@ -51,6 +51,8 @@ pub struct EngineResult {
     pub elapsed_seconds: f64,
     /// Per-chunk outcomes collected during the encode (aligned by chunk index).
     pub chunks: Vec<crate::chunk_encode::ChunkOutcome>,
+    /// Human-readable descriptions of the external .srt subtitles discovered next to the source.
+    pub external_subtitles: Vec<String>,
 }
 
 /// Per-chunk record for the live log / report.
@@ -286,6 +288,11 @@ pub fn run_workflow(
     let input_size_bytes = src.as_ref().map(|s| s.size_bytes).unwrap_or_else(|| std::fs::metadata(input).map(|m| m.len()).unwrap_or(0));
     let elapsed_seconds = start.elapsed().as_secs_f64();
     let audio_codec_label = if audio_codec.to_lowercase() == "copy" { "Copy".into() } else { format!("Opus {}k", audio_bitrate / 1000) };
+    // External .srt subtitles discovered next to the source (listed in the report).
+    let external_subtitles = crate::subtitles::discover_external_subtitles(std::path::Path::new(input))
+        .into_iter()
+        .map(|s| format!("{} [language={}, title={}{}]", s.path.display(), s.language, s.title, if s.forced { " (forced)" } else { "" }))
+        .collect();
 
     let mut result = EngineResult {
         input: input.to_string(),
@@ -311,6 +318,7 @@ pub fn run_workflow(
         input_size_bytes,
         elapsed_seconds,
         chunks,
+        external_subtitles,
     };
     result.passes = passes;
 

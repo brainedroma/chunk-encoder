@@ -1937,14 +1937,23 @@ fn concat_args(ff: &Path, list_path: &Path, combined: &Path) -> Vec<String> {
 /// starts at t=0 cleanly; `-start_at_zero` + `-max_interleave_delta 0` bound the interleave gap so
 /// the first frame is immediately playable, and `-movflags +faststart` writes the moov atom up
 /// front for MP4/MOV output.
-fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &str, hdr: &crate::ffmpeg::HdrMetadata, output: &str, audio_codec: &str, audio_bitrate: u32) -> Vec<String> {
+fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &str, hdr: &crate::ffmpeg::HdrMetadata, output: &str, audio_codec: &str, audio_bitrate: u32, ext_subs: &[crate::subtitles::ExternalSubtitle], src_stream_counts: Option<(usize, usize)>, ext_inputs: bool) -> Vec<String> {
     let mut args: Vec<String> = vec![
         ff.to_string_lossy().into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
         "-y".into(),
         "-i".into(), combined.display().to_string(),
         "-i".into(), input.to_string(),
-        "-map".into(), "0:v:0".into(),
     ];
+    // External .srt inputs follow the source, and only on the attempt that maps them: an
+    // unopenable .srt would otherwise fail every attempt. ALL inputs must precede any
+    // -map/option: an option placed between two -i flags is parsed as belonging to the next input.
+    if ext_inputs {
+        for s in ext_subs {
+            args.extend(["-i".into(), s.path.display().to_string()]);
+        }
+    }
+    args.push("-map".into());
+    args.push("0:v:0".into());
     args.extend(maps.iter().cloned());
     args.extend(hdr.container_color_flags());
     // A .m4v filename makes ffmpeg pick the restrictive IPoD muxer, which rejects AV1;
@@ -1984,6 +1993,18 @@ fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &st
         "webm" => args.extend(["-c:s".into(), "srt".into()]),
         _ => {}
     }
+    // External subtitle metadata/disposition (and, for MKV where the global `-c copy` would
+    // otherwise try to copy raw SRT, an explicit per-stream SRT encode). Output stream 0 is the
+    // mapped video; audio then subtitle streams of the source follow, so the first external
+    // subtitle lands at output index 1 + audio_count + embedded_count.
+    if ext_inputs && !ext_subs.is_empty() {
+        if let Some(codec) = crate::subtitles::subtitle_codec_for_container(ext) {
+            let out_base = src_stream_counts.map(|(a, s)| 1 + a + s).unwrap_or(0);
+            args.extend(crate::subtitles::external_sub_args(
+                ext_subs, out_base, codec, ext == "mkv", src_stream_counts.map(|(_, s)| s),
+            ));
+        }
+    }
     args.push(output.to_string());
     args
 }
@@ -1993,17 +2014,68 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
     let ff = embed::ffmpeg_path();
     let ext = output.rsplit_once('.').map(|(_, p)| p.to_lowercase()).unwrap_or_default();
 
-    // Candidate stream maps, richest first; run until one succeeds.
-    let candidates: Vec<Vec<String>> = vec![
+    // External .srt files next to the source are auto-discovered and muxed as extra subtitle
+    // inputs. The container decides the codec: MKV keeps them as SRT, MP4/M4V/MOV convert them
+    // to mov_text; containers without SRT support (e.g. WebM) skip them with an info log.
+    // Empty .srt files are dropped up front: ffmpeg fails to OPEN them ("Invalid data"), and an
+    // unopenable input would otherwise take down every remux attempt, fallbacks included.
+    let all_ext_subs: Vec<crate::subtitles::ExternalSubtitle> = crate::subtitles::discover_external_subtitles(std::path::Path::new(input))
+        .into_iter()
+        .filter(|s| {
+            let non_empty = fs::metadata(&s.path).map(|m| m.len() > 0).unwrap_or(false);
+            if !non_empty {
+                crate::ffmpeg::log_push(log, format!("[SUBS] skipping empty subtitle file: {}", s.path.display()));
+            }
+            non_empty
+        })
+        .collect();
+    let ext_subs: Vec<crate::subtitles::ExternalSubtitle> = if all_ext_subs.is_empty() {
+        Vec::new()
+    } else if let Some(_codec) = crate::subtitles::subtitle_codec_for_container(&ext) {
+        for s in &all_ext_subs {
+            crate::ffmpeg::log_push(log, format!(
+                "[SUBS] external subtitle: {} (language={}, title={}{})",
+                s.path.display(), s.language, s.title, if s.forced { ", forced" } else { "" }
+            ));
+        }
+        all_ext_subs
+    } else {
+        crate::ffmpeg::log_push(log, format!(
+            "[SUBS] container '.{}' does not support SRT — skipping {} external subtitle(s)",
+            ext, all_ext_subs.len()
+        ));
+        Vec::new()
+    };
+    // OUTPUT stream indexes for per-stream codec/metadata/disposition depend on how many audio
+    // and subtitle streams the source already carries; probe them once (None -> metadata skipped).
+    let src_stream_counts = if ext_subs.is_empty() {
+        None
+    } else {
+        crate::subtitles::probe_stream_type_counts(input, log, cancelled, registry)
+    };
+
+    // Candidate stream maps, richest first; run until one succeeds. The richest attempt also
+    // maps every external subtitle right after the embedded ones. The external inputs are passed
+    // ONLY to that attempt: a malformed .srt fails at input-open time, so attaching it to the
+    // fallback attempts too would make them fail as well — instead they degrade to the
+    // embedded-only / audio-only / video-only chains without ever touching the bad file.
+    let mut candidates: Vec<Vec<String>> = vec![
         vec!["-map".into(), "1:a?".into(), "-map".into(), "1:s?".into(), "-map".into(), "1:t?".into(), "-map_chapters".into(), "1".into()],
         vec!["-map".into(), "1:a?".into(), "-map".into(), "1:s?".into(), "-map_chapters".into(), "1".into()],
         vec!["-map".into(), "1:a?".into(), "-map_chapters".into(), "1".into()],
         vec!["-map_chapters".into(), "1".into()],
         Vec::new(),
     ];
+    if !ext_subs.is_empty() {
+        // External subtitle inputs follow the combined (0) and source (1) inputs.
+        for j in 0..ext_subs.len() {
+            candidates[0].extend(["-map".into(), format!("{}:0", 2 + j)]);
+        }
+    }
 
-    for maps in &candidates {
-        let args = remux_args(&ff, combined, input, maps, &ext, hdr, output, audio_codec, audio_bitrate);
+    for (ci, maps) in candidates.iter().enumerate() {
+        let ext_inputs = !ext_subs.is_empty() && ci == 0;
+        let args = remux_args(&ff, combined, input, maps, &ext, hdr, output, audio_codec, audio_bitrate, &ext_subs, src_stream_counts, ext_inputs);
         if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { return false; } }
         let (ok, _stdout, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
         if ok && file_non_empty(output) {
@@ -2903,7 +2975,7 @@ use std::sync::{Arc, Mutex};
         let ff = std::path::PathBuf::from("ffmpeg");
         let combined = std::path::PathBuf::from("combined_video.mkv");
         // MP4 output forces the mp4 muxer (no explicit -f) plus mov_text subtitle conversion.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0);
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0, &[], None, false);
         let joined = args.join(" ");
         assert!(joined.contains("-avoid_negative_ts"), "remux must set -avoid_negative_ts: {}", joined);
         assert!(joined.contains("make_zero"), "remux must set make_zero: {}", joined);
@@ -2915,14 +2987,28 @@ use std::sync::{Arc, Mutex};
         assert!(joined.contains("+faststart"), "mp4 remux must set -movflags +faststart: {}", joined);
 
         // MKV output forces the matroska muxer and skips subtitle conversion.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0);
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false);
         let joined = args.join(" ");
         assert!(joined.contains("matroska"), "mkv remux must force matroska muxer: {}", joined);
         assert!(!joined.contains("mov_text"), "mkv remux must not convert to mov_text: {}", joined);
         assert!(!joined.contains("+faststart"), "mkv remux must not set +faststart: {}", joined);
 
+        // MKV with an external .srt: the extra input is attached and encoded per-stream as SRT
+        // with language/title metadata and a forced disposition on the output sub stream.
+        let ext = vec![
+            crate::subtitles::ExternalSubtitle { path: std::path::PathBuf::from("input.it.srt"), language: "ita".into(), title: "Italiano".into(), forced: true },
+        ];
+        // Source has no audio and no embedded subs: the external sub is output stream 1.
+        let args = super::remux_args(&ff, &combined, "input.mp4", &["-map".into(), "2:0".into()], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &ext, Some((0, 0)), true);
+        let joined = args.join(" ");
+        assert!(joined.contains("-i input.it.srt"), "external sub must be an extra input: {}", joined);
+        assert!(joined.contains("-c:1 srt"), "mkv external sub must encode per-stream srt: {}", joined);
+        assert!(joined.contains("-metadata:s:s:0 language=ita"), "external sub language metadata: {}", joined);
+        assert!(joined.contains("-metadata:s:s:0 title=Italiano"), "external sub title metadata: {}", joined);
+        assert!(joined.contains("-disposition:s:0 forced"), "forced disposition: {}", joined);
+
         // Opus audio override appends -c:a opus and -b:a with the chosen bitrate.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "opus", 128000);
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "opus", 128000, &[], None, false);
         let joined = args.join(" ");
         assert!(joined.contains("-c:a opus"), "opus remux must set -c:a opus: {}", joined);
         assert!(joined.contains("-b:a 128000"), "opus remux must set -b:a 128000: {}", joined);
