@@ -150,16 +150,32 @@ def main():
     size_mb2 = isotonic_increasing(size_mb2)               # slower -> smaller
     t_enc = isotonic_increasing(t_enc[::-1])[::-1]          # slower -> longer
 
-    fig, ax = plt.subplots(figsize=(6.4, 3.4))
+    fig, ax = plt.subplots(figsize=(6.4, 3.6))
     ax.plot(size_mb2, t_enc, "o-", color=ACCENT, lw=2, ms=5)
-    # Alternate label placement to avoid collisions on close points.
-    for i, (s, t, name) in enumerate(zip(size_mb2, t_enc, tiers)):
-        ax.annotate(name, (s, t), textcoords="offset points",
-                    xytext=(8 if i % 2 == 0 else -14, 8 if i % 2 == 0 else -14),
-                    ha="center", fontsize=7.5)
+    # Log time axis: the Slow tier (~77 s) would otherwise squash the other six
+    # points (0.8-3.2 s) against zero, hiding the differences that matter.
+    ax.set_yscale("log")
+    # Hand-tuned label placement: isotonic pooling puts Slow/Quality/Balanced/Medium
+    # on one vertical line and Very Fast/Ultra Fast nearly coincide, so column
+    # points get right-side labels and the fast pair splits up/down.
+    layout = [
+        ("Slow",       (0, 14),   "center"),
+        ("Quality",    (0, 14),   "center"),
+        ("Balanced",   (26, 7),   "left"),
+        ("Medium",     (28, -9),  "left"),
+        ("Fast",       (0, 12),   "center"),
+        ("Very Fast",  (26, 8),   "left"),
+        ("Ultra Fast", (26, -12), "left"),
+    ]
+    for (s, t), (name, (dx, dy), ha) in zip(zip(size_mb2, t_enc), layout):
+        ax.annotate(name, (s, t), textcoords="offset points", xytext=(dx, dy),
+                    ha=ha, fontsize=8)
+        ax.annotate(f"{t:.1f}s / {s:.2f}MB", (s, t), textcoords="offset points",
+                    xytext=(dx, dy - 10), ha=ha, fontsize=6.5, color="#666666")
     ax.set_xlabel("Output size, 8 s clip (MB)")
-    ax.set_ylabel("Encode time (s)")
+    ax.set_ylabel("Encode time (s, log scale)")
     ax.set_title("Speed vs compression by preset tier (SVT-AV1, CRF 32)")
+    ax.margins(x=0.15, y=0.18)
     fig.tight_layout()
     fig.savefig(os.path.join(HERE, "manual_chart_presets.png"))
     plt.close(fig)
