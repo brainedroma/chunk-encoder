@@ -2,6 +2,20 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.94 (2026-12-10)
+
+### Added
+- **WebM now carries external subtitles as WebVTT.** `subtitle_codec_for_container("webm")` returns `webvtt` instead of skipping: external `.srt` files next to the source are converted to WebVTT (the codec the Matroska-based WebM muxer accepts) with full `language`/`title` metadata, per-stream `-c:N webvtt` encoding. Containers without a text-subtitle codec (e.g. AVI) still skip them with an info log. Verified end-to-end: a WebM output of an 8 s source with `smoke.it.srt` carries `av1 + opus + webvtt(ita/Italiano)`.
+- **Pre-flight disk-space check (new `src/disk.rs`).** Before every job the engine queries the free space on the output filesystem (Windows `GetDiskFreeSpaceExW` / Unix `statvfs`, no extra crates) and compares it against an estimate of 2× the input size plus 256 MB headroom (the work dir keeps ~3× the expected output at peak: chunk files + combined intermediate + final output). Insufficient space fails the job early with a clear `[DISK]` error instead of dying half-way on a full disk; the passing check is logged as `[DISK] pre-flight OK`.
+- **External .srt preview in the source card.** The subtitle discovery the remux uses now runs when the source path changes and the GUI shows a line under the Source field — `N external .srt detected: Italiano, English (SDH) — will be muxed into the output` (green), or the skip warning in amber when the selected container cannot carry them — before the job is launched.
+- **Atomic writes for `settings.json` and `queue_state.json`.** Both are serialized into a `.json.tmp` sibling and renamed over the target (with a direct-write fallback), so a crash mid-write can no longer leave a corrupted configuration or queue behind.
+
+### Tests
+- New `disk` unit tests (free-space query resolves through missing ancestors, `estimate_needed` scaling/saturation, `human_size` units). The container-codec test now expects `webvtt` for WebM, and a remux argument test asserts the per-stream `-c:N webvtt` conversion plus language/title metadata for WebM outputs.
+
+### Docs
+- Both user manuals (IT/EN): the external-.srt entry now documents the WebVTT conversion for WebM and the source-card preview; PDFs regenerated for v0.94.
+
 ## v0.93 (2026-12-10)
 
 ### Added

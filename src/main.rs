@@ -21,6 +21,7 @@ mod config;
 mod report;
 mod subtitles;
 mod external_audio;
+mod disk;
 mod stereo3d;
 mod mvc;
 mod embed;
@@ -319,6 +320,26 @@ fn load_settings() -> Option<SavedPrefs> {
     })
 }
 
+/// Write `text` to `path` atomically: serialize into a temporary sibling first, then rename it
+/// over the target. A crash mid-write can then never leave a half-written settings.json /
+/// queue_state.json behind — on restart the previous complete file is still there. Falls back
+/// to a direct write when the rename is not possible (e.g. cross-device).
+fn write_text_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Rename failed (should not happen for a same-directory sibling): fall back to a
+            // direct write so the state is never lost entirely.
+            std::fs::write(path, text)?;
+            let _ = std::fs::remove_file(&tmp);
+            let _ = e;
+            Ok(())
+        }
+    }
+}
+
 fn save_settings(p: &SavedPrefs) {
     let path = embed::exe_dir().join("settings.json");
     let json = serde_json::json!({
@@ -342,7 +363,7 @@ fn save_settings(p: &SavedPrefs) {
         "audio_codec_idx": p.audio_codec_idx,
         "stereo_3d_mode": serde_json::to_value(&p.stereo_3d).unwrap_or(serde_json::Value::String("auto".into())),
     });
-    let _ = std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap_or_default());
+    let _ = write_text_atomic(&path, &serde_json::to_string_pretty(&json).unwrap_or_default());
 }
 
 /// Compute the output path for a queued item: under the batch output directory (preserving the
@@ -449,7 +470,7 @@ fn save_queue_state(items: &[QueueItem]) {
             .collect::<Vec<_>>(),
     )
     .unwrap_or_default();
-    let _ = std::fs::write(embed::exe_dir().join("queue_state.json"), json);
+    let _ = write_text_atomic(&embed::exe_dir().join("queue_state.json"), &json);
 }
 
 /// Load the persisted queue (if any) and restore it as Pending items.
@@ -617,6 +638,9 @@ pub struct Av1App {
     startup_repainted: bool,
     source_info: Option<StreamInfo>,
     probed_source_path: String,
+    /// Human-readable titles of the external .srt subtitles discovered next to the source,
+    /// shown as a preview on the source card before launching (empty when none/unknown).
+    detected_subs: Vec<String>,
     encode_started_at: Option<std::time::Instant>,
     final_elapsed: Option<std::time::Duration>,
     // Pending file-dialog results, resolved on a background thread and polled each frame.
@@ -775,6 +799,7 @@ impl Av1App {
             startup_repainted: false,
             source_info: None,
             probed_source_path: String::new(),
+            detected_subs: Vec::new(),
             encode_started_at: None,
             final_elapsed: None,
             source_dialog: None,
@@ -1247,6 +1272,16 @@ impl Av1App {
                 } else {
                     None
                 };
+                // Preview of the external .srt subtitles discovered next to the source (the same
+                // discovery the final remux uses), shown on the source card before launching.
+                self.detected_subs = if !self.source_path.trim().is_empty() && std::fs::metadata(&self.source_path).is_ok() {
+                    crate::subtitles::discover_external_subtitles(std::path::Path::new(&self.source_path))
+                        .into_iter()
+                        .map(|s| s.title)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             }
             if self.busy.load(Ordering::Relaxed) { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
             // Force one immediate repaint right after launch so the startup probe log is visible.
@@ -1368,6 +1403,27 @@ impl Av1App {
                     });
                 }
             }
+        }
+        // External .srt subtitle preview: the files discovered next to the source are auto-muxed
+        // into the final remux; warn when the selected output container cannot carry them.
+        if !self.detected_subs.is_empty() {
+            let out_ext = effective_container(CONTAINERS[self.format_idx], std::path::Path::new(&self.source_path));
+            let carried = crate::subtitles::subtitle_codec_for_container(&out_ext).is_some();
+            let text = if carried {
+                format!(
+                    "{} external .srt detected: {} — will be muxed into the output",
+                    self.detected_subs.len(), self.detected_subs.join(", ")
+                )
+            } else {
+                format!(
+                    "{} external .srt detected: {} — container '.{}' does not support subtitles, they will be skipped",
+                    self.detected_subs.len(), self.detected_subs.join(", "), out_ext
+                )
+            };
+            let color = if carried { Color32::from_rgb(22, 101, 52) } else { Color32::from_rgb(180, 83, 9) };
+            s.horizontal(|h| {
+                h.label(RichText::new(text).color(color));
+            });
         }
         // Two equal-height panels side by side, each with two compact rows of controls, sharing
         // the same outer left/right edges as the rows above and below.

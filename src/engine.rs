@@ -107,16 +107,43 @@ pub fn run_workflow(
     // Probe HDR (PQ/HLG) colorimetry so we can force 10-bit and propagate metadata downstream.
     let hdr = ffmpeg::probe_hdr(input, log, cancelled, registry);
 
+    // Pre-flight disk-space check: the work dir keeps ~3x the expected output on disk at peak
+    // (per-chunk files + the combined intermediate + the final output), so require an estimate
+    // of 2x the input size plus headroom on the output's filesystem before starting. Fails the
+    // job early with a clear message instead of dying half-way on a full disk.
+    let mut fatal_err: Option<String> = None;
+    {
+        let input_size = src.as_ref().map(|s| s.size_bytes).unwrap_or(0);
+        if let Some(free) = crate::disk::free_space(std::path::Path::new(output)) {
+            let needed = crate::disk::estimate_needed(input_size);
+            if free < needed {
+                fatal_err = Some(format!(
+                    "Not enough disk space for '{}': {} free, ~{} needed (input {} + work-dir artifacts + 256 MB headroom)",
+                    output,
+                    crate::disk::human_size(free),
+                    crate::disk::human_size(needed),
+                    crate::disk::human_size(input_size),
+                ));
+                crate::ffmpeg::log_error(log, format!("[DISK] {}", fatal_err.clone().unwrap_or_default()));
+            } else {
+                crate::ffmpeg::log_push(log, format!(
+                    "[DISK] pre-flight OK: {} free on the output filesystem, ~{} needed",
+                    crate::disk::human_size(free),
+                    crate::disk::human_size(needed),
+                ));
+            }
+        }
+    }
+
     // Blu-ray 3D (H.264 MVC): when the source carries multiview video and 3D is not off,
     // decode both views with the bundled vendor/ decoder and stack them into Full-SBS /
     // Full-TAB geometry. The stacked intermediate becomes the video input of the pipeline;
     // audio/subtitles/chapters keep coming from the original source (`audio_src`).
     let mvc = crate::mvc::probe_mvc(input, log, cancelled, registry);
     let mut video_input: String = input.to_string();
-    let mut mvc_err: Option<String> = None;
     if mvc.is_mvc && stereo_3d != crate::stereo3d::Stereo3dSetting::Off {
         match crate::mvc::find_vendor_decoder(&embed::exe_dir()) {
-            None => mvc_err = Some(format!(
+            None => fatal_err = Some(format!(
                 "MVC 3D source detected ({}) but no 3D decoder was found in vendor/ or bin/ — expected one of {} (see vendor/README.md, or run vendor/build_mvc_decoder.sh), or set 3D Mode = Off to encode the 2D base view only",
                 mvc.evidence,
                 crate::mvc::VENDOR_DECODER_PRIORITY.join(", ")
@@ -124,11 +151,11 @@ pub fn run_workflow(
             Some(dec) => {
                 let (bw, bh) = src.as_ref().map(|s| (s.width, s.height)).unwrap_or((0, 0));
                 if bw == 0 || bh == 0 {
-                    mvc_err = Some("MVC source detected but the source dimensions are unknown".to_string());
+                    fatal_err = Some("MVC source detected but the source dimensions are unknown".to_string());
                 } else {
                     match crate::mvc::prepare_stacked(input, output, bw, bh, stereo_3d, &dec, log, cancelled, registry) {
                         Ok(p) => video_input = p.to_string_lossy().into_owned(),
-                        Err(e) => mvc_err = Some(e),
+                        Err(e) => fatal_err = Some(e),
                     }
                 }
             }
@@ -139,8 +166,8 @@ pub fn run_workflow(
             mvc.evidence
         ));
     }
-    if let Some(e) = &mvc_err {
-        crate::ffmpeg::log_error(log, format!("[MVC] {}", e));
+    if let Some(e) = &fatal_err {
+        crate::ffmpeg::log_error(log, format!("[FATAL] {}", e));
         let mut result = EngineResult {
             input: input.to_string(),
             output: output.to_string(),

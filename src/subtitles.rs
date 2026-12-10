@@ -138,11 +138,14 @@ pub fn discover_external_subtitles(source_path: &Path) -> Vec<ExternalSubtitle> 
 }
 
 /// Subtitle codec to use for external `.srt` muxing per output container.
-/// `None` means the container cannot carry the subtitles (e.g. WebM), so they are skipped.
+/// WebM converts them to WebVTT (ffmpeg's webvtt codec, carried by the Matroska-based
+/// WebM muxer); `None` means the container cannot carry the subtitles (e.g. AVI), so
+/// they are skipped.
 pub fn subtitle_codec_for_container(ext: &str) -> Option<&'static str> {
     match ext.to_lowercase().as_str() {
         "mkv" => Some("srt"),
         "mp4" | "m4v" | "mov" => Some("mov_text"),
+        "webm" => Some("webvtt"),
         _ => None,
     }
 }
@@ -308,8 +311,9 @@ mod tests {
         assert_eq!(subtitle_codec_for_container("mkv"), Some("srt"));
         assert_eq!(subtitle_codec_for_container("MP4"), Some("mov_text"));
         assert_eq!(subtitle_codec_for_container("m4v"), Some("mov_text"));
-        // WebM carries neither SRT nor mov_text: external subs are skipped.
-        assert_eq!(subtitle_codec_for_container("webm"), None);
+        // WebM converts external SRT to WebVTT (Matroska-based muxer, webvtt codec).
+        assert_eq!(subtitle_codec_for_container("webm"), Some("webvtt"));
+        // AVI carries no text-subtitle codec at all: external subs are skipped.
         assert_eq!(subtitle_codec_for_container("avi"), None);
     }
 

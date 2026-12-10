@@ -2006,8 +2006,10 @@ fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &st
     if ext_inputs && !ext_subs.is_empty() {
         if let Some(codec) = crate::subtitles::subtitle_codec_for_container(ext) {
             let out_base = src_stream_counts.map(|(a, s)| 1 + a + ext_audios.len() + s).unwrap_or(0);
+            // Per-stream codec selection for MKV (SubRip) and WebM (SRT -> WebVTT): the global
+            // `-c copy` must not carry the raw SRT into those containers unchanged.
             args.extend(crate::subtitles::external_sub_args(
-                ext_subs, out_base, codec, ext == "mkv", src_stream_counts.map(|(_, s)| s),
+                ext_subs, out_base, codec, matches!(ext, "mkv" | "webm"), src_stream_counts.map(|(_, s)| s),
             ));
         }
     }
@@ -2041,7 +2043,8 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
 
     // External .srt files next to the source are auto-discovered and muxed as extra subtitle
     // inputs. The container decides the codec: MKV keeps them as SRT, MP4/M4V/MOV convert them
-    // to mov_text; containers without SRT support (e.g. WebM) skip them with an info log.
+    // to mov_text, WebM converts them to WebVTT; containers without a text-subtitle codec
+    // (e.g. AVI) skip them with an info log.
     // Empty .srt files are dropped up front: ffmpeg fails to OPEN them ("Invalid data"), and an
     // unopenable input would otherwise take down every remux attempt, fallbacks included.
     let all_ext_subs: Vec<crate::subtitles::ExternalSubtitle> = crate::subtitles::discover_external_subtitles(std::path::Path::new(input))
@@ -3073,6 +3076,14 @@ use std::sync::{Arc, Mutex};
         assert!(joined.contains("-metadata:s:s:0 language=ita"), "external sub language metadata: {}", joined);
         assert!(joined.contains("-metadata:s:s:0 title=Italiano"), "external sub title metadata: {}", joined);
         assert!(joined.contains("-disposition:s:0 forced"), "forced disposition: {}", joined);
+
+        // WebM output: the external .srt is converted to WebVTT per-stream (the WebM muxer is
+        // Matroska-based and carries the webvtt codec), with the same language/title metadata.
+        let args = super::remux_args(&ff, &combined, "input.mp4", &["-map".into(), "2:0".into()], "webm", &crate::ffmpeg::HdrMetadata::default(), "out.webm", "copy", 0, &ext, Some((0, 0)), true, &crate::stereo3d::Detection::off(), &[], &[]);
+        let joined = args.join(" ");
+        assert!(joined.contains("-c:1 webvtt"), "webm external sub must encode per-stream webvtt: {}", joined);
+        assert!(joined.contains("-metadata:s:s:0 language=ita"), "webm external sub language metadata: {}", joined);
+        assert!(joined.contains("-metadata:s:s:0 title=Italiano"), "webm external sub title metadata: {}", joined);
 
         // Opus audio override appends -c:a opus and -b:a with the chosen bitrate.
         let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "opus", 128000, &[], None, false, &crate::stereo3d::Detection::off(), &[], &[]);
