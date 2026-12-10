@@ -2,6 +2,24 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.97 (2026-12-10)
+
+### Added
+- **Blu-ray folder (`BDMV`) source support — 2D and 3D MVC (new `src/bluray.rs`).** Point ChunkEncoder at a Blu-ray folder rip (a directory containing `BDMV/index.bdmv`, or the `BDMV` folder itself) and the whole pipeline runs on the disc's main movie: the selected playlist is extracted once with the bundled ffmpeg's libbluray protocol (`-playlist <N> -i "bluray:<root>" -map 0 -c copy`) into a working MKV next to the output, and the existing closed-loop AV1 pipeline (probe → scene analysis → chunk extraction → per-chunk verification → remux) encodes from it unchanged. Playlists are enumerated by parsing `BDMV/PLAYLIST/*.mpls` directly (libbluray-compatible parser: PlayItem In/Out spans in 45 kHz ticks, PlayListMark chapter entries); the **longest playlist is selected by default** (the main feature, matching ffmpeg's own title selection), with the playlist table and the selection logged as `[BD]` lines. Chapter markers from the playlist's PlayListMark entries are carried into the output through an ffmetadata chapters file mapped at remux time, and audio/subtitle streams are preserved by the working-file remux.
+- **3D MVC Blu-ray routing.** A disc carrying SSIF dependent-view streams (`BDMV/STREAM/*.ssif`) is detected as 3D and routed through the existing MVC pipeline (vendor decoder → Full-SBS/Full-TAB stacking), exactly like MakeMKV 3D rips; when 3D Mode is not Off the SSIF presence alone forces the MVC path (libbluray may expose only the base view, in which case the stacker falls back to duplicating the decoded view with a log note).
+- **GUI: "BD Folder…" button + playlist selector.** A new `BD Folder…` button next to the source `Browse...` opens a folder picker that validates the BDMV structure; a compact `BD playlist` dropdown then lists every playlist (`00888 — 5m20s`, with a `3D disc (SSIF)` tag) and lets you pin one instead of the auto/longest selection. Blu-ray folders are also recognized on **drag-and-drop** (single drop into an empty queue becomes the source; otherwise queued) and by **Add Folder…** / recursive scans — a BD folder is queued as a single title, never as its raw `.m2ts` fragments. External `.srt`/audio discovery for BD sources covers files placed **inside the root folder or beside it**, matched against the root's name; the auto-named output uses the root folder's name (`Movie_Name/` → `Movie_Name.av1.mkv`).
+- **CLI: BD directories + `--bd-playlist <N|auto>`.** A directory input that is a BD folder is encoded as a single Blu-ray title (no recursive `.m2ts` scan); `--bd-playlist` pins the playlist number (or `auto` for the default longest). `--dry-run` reports the BD root (2D/3D), the full playlist table with the resolved selection, the stream probe through the `bluray:` URL, external tracks and a disk estimate based on the playlist's clip sizes.
+- **Short-playlist fallback.** Playlists below libbluray's 180 s title floor (bonus features, trailers) are extracted directly from their `BDMV/STREAM/*.m2ts` clips (`-ss <in> -t <dur>` per PlayItem + concat demuxer), so every playlist on the disc is encodable.
+
+### Fixed
+- **`probe_stream_info` never reported audio/subtitle codecs.** The ffprobe invocation requested `stream=codec_name,width,height,…` without `codec_type`, so the JSON carried no type field and `audio_codecs`/`subtitle_codecs` were always empty — the MP4/M4V compatibility warning could never fire from a real probe. `codec_type` is now requested, making the source-card warning and the engine's MP4 check work as designed.
+
+### Tests
+- New `bluray` module tests: `detect_bluray_root` (root folder / `BDMV` subfolder / case-insensitive / non-BD directory / file), the MPLS parser (duration, clips, chapter marks, garbage rejection), `list_playlists` numbering/sorting, `select_playlist` (longest, explicit override, unknown override, deterministic tie-break), `input_args`/`extraction_args` construction (`-playlist N`, `bluray:` URL, `-map 0`, `-map_chapters 1`), the chapters ffmetadata writer (verified format, dedup, out-of-range clamping), `discover_bd_extras` (inside + beside the root), `playlist_size_bytes`, and a full end-to-end extraction on a synthetic two-playlist disc built in-test (auto-select → 200 s working MKV with h264+ac3 and 3 chapters; `--bd-playlist`-style override → the 185 s bonus; unknown number → clear error). New `main` tests: BD-root output stem naming, `expand_drop_paths`/`collect_videos` queueing a BD folder as a single title, and `--bd-playlist` flag recognition/parsing.
+
+### Docs
+- Both user manuals (IT/EN): new "Blu-ray folder (BDMV)" section covering folder detection, playlist selection (auto/longest vs pinned), 3D MVC discs, chapters, external tracks inside/beside the root, the CLI flags and the `--dry-run` BD report; PDFs regenerated for v0.97.
+
 ## v0.96 (2026-12-10)
 
 ### Fixed

@@ -24,6 +24,7 @@ mod external_audio;
 mod disk;
 mod stereo3d;
 mod mvc;
+mod bluray;
 mod embed;
 #[cfg(test)]
 mod test_utils;
@@ -77,9 +78,15 @@ fn collect_videos(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
                 .and_then(|f| f.to_str())
                 .map(|n| n.starts_with(".av1_work_"))
                 .unwrap_or(false);
-            if !is_work_dir {
-                collect_videos(&path, out);
+            if is_work_dir {
+                continue;
             }
+            // A Blu-ray folder inside the scanned tree becomes a single queue item.
+            if crate::bluray::detect_bluray_root(&path).is_some() {
+                out.push(path);
+                continue;
+            }
+            collect_videos(&path, out);
         } else if is_video_path(&path) && !is_already_encoded(&path) {
             out.push(path);
         }
@@ -123,6 +130,12 @@ fn expand_drop_paths(drops: &[std::path::PathBuf]) -> Vec<(std::path::PathBuf, O
     let mut all: Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> = Vec::new();
     for p in drops {
         if p.is_dir() {
+            // Blu-ray folder: queue it as a single title instead of dumping its raw .m2ts
+            // fragments (the engine navigates the BDMV structure at encode time).
+            if let Some(root) = crate::bluray::detect_bluray_root(p) {
+                all.push((root, None));
+                continue;
+            }
             let mut files = Vec::new();
             collect_videos(p, &mut files);
             files.sort_by(|a, b| {
@@ -712,6 +725,17 @@ pub struct Av1App {
     /// Preview labels of the external audio files discovered next to the source
     /// (e.g. "Italiano (ac3)"), shown alongside the .srt preview line.
     detected_audio: Vec<String>,
+    // Blu-ray folder state: the playlists detected on the current BD source (empty when the
+    // source is not a BD folder) and the playlist dropdown selection index (0 = auto/longest).
+    bd_playlists: Vec<crate::bluray::BdPlaylist>,
+    bd_playlist_idx: usize,
+    /// True when the current BD source carries an SSIF dependent view (3D MVC disc).
+    bd_is_3d: bool,
+    /// CLI `--bd-playlist <N>` override: forces this playlist number for every BD job
+    /// (bypasses the source-card dropdown). None = use the dropdown / auto selection.
+    bd_playlist_force: Option<u32>,
+    // Pending "BD Folder..." dialog result, resolved on a background thread and polled each frame.
+    bd_folder_dialog: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     encode_started_at: Option<std::time::Instant>,
     final_elapsed: Option<std::time::Duration>,
     // Pending file-dialog results, resolved on a background thread and polled each frame.
@@ -882,6 +906,11 @@ impl Av1App {
             probed_source_path: String::new(),
             detected_subs: Vec::new(),
             detected_audio: Vec::new(),
+            bd_playlists: Vec::new(),
+            bd_playlist_idx: 0,
+            bd_is_3d: false,
+            bd_playlist_force: None,
+            bd_folder_dialog: None,
             encode_started_at: None,
             final_elapsed: None,
             source_dialog: None,
@@ -1007,13 +1036,14 @@ impl Av1App {
             3 => stereo3d::Stereo3dSetting::Tab,
             _ => stereo3d::Stereo3dSetting::Auto,
         };
+        let bd_playlist = self.selected_bd_playlist();
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
             let _ = embed::ffmpeg_path();
             let _ = embed::ffprobe_path();
             let progress_for_finish = Arc::clone(&progress);
-            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s, audio_codec, audio_bitrate, stereo_3d);
+            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s, audio_codec, audio_bitrate, stereo_3d, bd_playlist);
             // Persist the complete job log next to the output file when the option is enabled.
             if save_log { crate::ffmpeg::save_job_log(&log, &output); }
             {
@@ -1044,9 +1074,25 @@ impl Av1App {
     /// Append files to the batch queue: keeps video containers, dedupes by input path, and
     /// auto-generates the output path using the selected format (original = keep the source's
     /// own container), under the batch output directory (preserving subfolders) when one is set.
+    /// The Blu-ray playlist selected in the source-card dropdown: `None` = auto (the longest
+    /// playlist, matching ffmpeg's bluray: selection); otherwise the dropdown's playlist number.
+    /// The CLI `--bd-playlist` override takes precedence over the dropdown.
+    fn selected_bd_playlist(&self) -> Option<u32> {
+        if let Some(n) = self.bd_playlist_force {
+            return Some(n);
+        }
+        if self.bd_playlist_idx == 0 {
+            None
+        } else {
+            self.bd_playlists.get(self.bd_playlist_idx - 1).map(|p| p.number)
+        }
+    }
+
     fn append_to_queue(&mut self, items: &[(PathBuf, Option<PathBuf>)]) {
         for (p, rel_subpath) in items {
-            if !is_video_path(p) { continue; }
+            // Blu-ray folders are queued as single titles (the engine navigates the BDMV
+            // structure); everything else must be a recognized video container.
+            if !is_video_path(p) && crate::bluray::detect_bluray_root(p).is_none() { continue; }
             let p = p.canonicalize().unwrap_or_else(|_| p.clone());
             if self.queue.lock().unwrap().iter().any(|it| it.input_path == p) { continue; }
             // The queued output extension follows the Format selection so the batch output
@@ -1099,6 +1145,22 @@ impl Av1App {
         std::thread::spawn(move || {
             let p = FileDialog::new()
                 .set_title("Add folder to queue")
+                .set_directory(&dir)
+                .pick_folder();
+            let _ = tx.send(p);
+        });
+        ctx.request_repaint();
+    }
+
+    /// Open the folder picker for "BD Folder…" on a background thread; the selected folder is
+    /// checked for a BDMV structure and, when recognized, becomes the single-file source.
+    fn choose_bd_folder(&mut self, ctx: &egui::Context) {
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+        self.bd_folder_dialog = Some(rx);
+        std::thread::spawn(move || {
+            let p = FileDialog::new()
+                .set_title("Select Blu-ray folder (BDMV)")
                 .set_directory(&dir)
                 .pick_folder();
             let _ = tx.send(p);
@@ -1219,6 +1281,7 @@ impl Av1App {
             3 => stereo3d::Stereo3dSetting::Tab,
             _ => stereo3d::Stereo3dSetting::Auto,
         };
+        let bd_playlist = self.selected_bd_playlist();
         self.stop_after_current.store(false, Ordering::Relaxed);
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
@@ -1226,7 +1289,7 @@ impl Av1App {
                 run_queue_worker(
                     queue, log, progress, store, busy, cancelled, reg,
                     encoder_name, tq, frac, grain, ten_bit, backend, metric_label, workers, preset_idx,
-                    total_files, skip_existing, save_log, seek_lookback_s, stop_after_current, audio_codec, audio_bitrate, stereo_3d,
+                    total_files, skip_existing, save_log, seek_lookback_s, stop_after_current, audio_codec, audio_bitrate, stereo_3d, bd_playlist,
                 );
         });
         true
@@ -1355,6 +1418,27 @@ impl Av1App {
                     }
                 }
             }
+            if let Some(rx) = self.bd_folder_dialog.take() {
+                match rx.try_recv() {
+                    Ok(Some(dir)) => {
+                        match crate::bluray::detect_bluray_root(&dir) {
+                            Some(root) => self.set_source_from_path(&root.to_string_lossy()),
+                            None => crate::ffmpeg::log_warning(&self.shared_log, format!(
+                                "[BD] '{}' is not a Blu-ray folder (expected a BDMV/index.bdmv structure)",
+                                dir.display()
+                            )),
+                        }
+                        ctx.request_repaint();
+                    }
+                    Ok(None) => {
+                        ctx.request_repaint();
+                    }
+                    Err(_) => {
+                        self.bd_folder_dialog = Some(rx);
+                        ctx.request_repaint();
+                    }
+                }
+            }
             if let Some(rx) = self.batch_dir_dialog.take() {
                 match rx.try_recv() {
                     Ok(Some(p)) => {
@@ -1381,8 +1465,9 @@ impl Av1App {
                         drops.push(p.to_path_buf());
                     }
                 });
+                let single_bd = drops.len() == 1 && crate::bluray::detect_bluray_root(&drops[0]).is_some();
                 if drops.len() == 1
-                    && drops[0].is_file()
+                    && (drops[0].is_file() || single_bd)
                     && self.queue.lock().unwrap().is_empty()
                 {
                     self.set_source_from_path(&drops[0].display().to_string());
@@ -1394,24 +1479,52 @@ impl Av1App {
             // Probe the source once when its path changes (for the compact source-info label).
             if self.source_path != self.probed_source_path {
                 self.probed_source_path = self.source_path.clone();
+                let bd_root = crate::bluray::detect_bluray_root(std::path::Path::new(&self.source_path));
+                // Blu-ray folder: enumerate the disc's playlists and reset the selection to
+                // auto (longest); probe the bluray: URL instead of the folder itself.
+                self.bd_playlists = match &bd_root {
+                    Some(root) => crate::bluray::list_playlists(root),
+                    None => Vec::new(),
+                };
+                self.bd_playlist_idx = 0;
+                self.bd_is_3d = match &bd_root {
+                    Some(root) => crate::bluray::has_ssif(root),
+                    None => false,
+                };
+                let probe_target: String = match &bd_root {
+                    Some(root) => crate::bluray::bd_input_url(root),
+                    None => self.source_path.clone(),
+                };
                 self.source_info = if !self.source_path.trim().is_empty() && std::fs::metadata(&self.source_path).is_ok() {
-                    crate::ffmpeg::probe_stream_info(&self.source_path, &self.shared_log, None, None)
+                    crate::ffmpeg::probe_stream_info(&probe_target, &self.shared_log, None, None)
                 } else {
                     None
                 };
+                // The bluray: protocol stream reports an unreliable duration (the demuxer only
+                // sees the opening packets); replace it with the MPLS playlist duration
+                // (auto = the longest playlist) so the source-info badge stays truthful.
+                if bd_root.is_some() {
+                    if let (Some(info), Some(pl)) = (self.source_info.as_mut(), crate::bluray::select_playlist(&self.bd_playlists, None)) {
+                        info.duration = pl.duration_secs;
+                    }
+                }
                 // Preview of the external .srt subtitles and audio files discovered next to
                 // the source (the same discovery the final remux uses), shown on the source
-                // card before launching.
+                // card before launching. Blu-ray folders search inside the root folder and
+                // beside it, matched against the root's name.
                 if !self.source_path.trim().is_empty() && std::fs::metadata(&self.source_path).is_ok() {
-                    let sp = std::path::Path::new(&self.source_path);
-                    self.detected_subs = crate::subtitles::discover_external_subtitles(sp)
-                        .into_iter()
-                        .map(|s| s.title)
-                        .collect();
-                    self.detected_audio = crate::external_audio::discover_external_audio(sp)
-                        .into_iter()
-                        .map(|a| audio_preview_label(&a))
-                        .collect();
+                    let (subs, auds) = match &bd_root {
+                        Some(root) => crate::bluray::discover_bd_extras(root),
+                        None => {
+                            let sp = std::path::Path::new(&self.source_path);
+                            (
+                                crate::subtitles::discover_external_subtitles(sp),
+                                crate::external_audio::discover_external_audio(sp),
+                            )
+                        }
+                    };
+                    self.detected_subs = subs.into_iter().map(|s| s.title).collect();
+                    self.detected_audio = auds.into_iter().map(|a| audio_preview_label(&a)).collect();
                 } else {
                     self.detected_subs = Vec::new();
                     self.detected_audio = Vec::new();
@@ -1492,17 +1605,52 @@ impl Av1App {
             let label_col_w = 84.0;
             let cb_col_w = 110.0;
             let cb_box_h = 28.0;
-            let input_w = (avail - label_col_w - cb_col_w - 90.0).max(120.0);
+            let input_w = (avail - label_col_w - cb_col_w - 185.0).max(120.0);
             s.horizontal(|h| {
                 h.with_layout(egui::Layout::left_to_right(Align::Center), |inner| {
                     inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Source file").halign(Align::Min))
-                        .on_hover_text("Single-file mode: the source file to encode. Output is written to the path below (or auto-named next to the source when Auto-name is on).");
+                        .on_hover_text("Single-file mode: the source file (or a Blu-ray folder) to encode. Output is written to the path below (or auto-named next to the source when Auto-name is on).");
                     inner.add(egui::TextEdit::singleline(&mut self.source_path)
                         .desired_width(input_w));
                     let browse_resp = inner.button("Browse...").on_hover_text("Pick the source file in a file dialog.");
                     if browse_resp.clicked() { self.choose_source(inner.ctx()); }
+                    let bd_resp = inner.button("BD Folder...").on_hover_text("Pick a Blu-ray folder (a directory containing BDMV/index.bdmv). The longest playlist (main movie) is selected automatically; 3D MVC discs route through the MVC pipeline.");
+                    if bd_resp.clicked() { self.choose_bd_folder(inner.ctx()); }
                 });
             });
+            // Blu-ray folder info + playlist selection (only when the source is a BD folder).
+            if !self.bd_playlists.is_empty() {
+                s.horizontal(|h| {
+                    h.with_layout(egui::Layout::left_to_right(Align::Center), |inner| {
+                        inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("BD playlist").halign(Align::Min))
+                            .on_hover_text("Playlists found on the Blu-ray folder. Auto selects the longest one (the main movie), matching ffmpeg's bluray: behaviour.");
+                        let bd3d_tag = if self.bd_is_3d { "  ·  3D disc (SSIF)" } else { "" };
+                        let sel_label = match self.bd_playlist_idx {
+                            0 => match crate::bluray::select_playlist(&self.bd_playlists, None) {
+                                Some(p) => format!("Auto — {:05} · {}{}", p.number, crate::bluray::fmt_bd_duration(p.duration_secs), bd3d_tag),
+                                None => format!("Auto{}", bd3d_tag),
+                            },
+                            i => match self.bd_playlists.get(i - 1) {
+                                Some(p) => format!("{:05} · {}{}", p.number, crate::bluray::fmt_bd_duration(p.duration_secs), bd3d_tag),
+                                None => format!("Auto{}", bd3d_tag),
+                            },
+                        };
+                        egui::ComboBox::from_id_salt("bd_playlist_combo")
+                            .selected_text(sel_label)
+                            .width(300.0)
+                            .show_ui(inner, |ui| {
+                                ui.selectable_value(&mut self.bd_playlist_idx, 0, "Auto (longest playlist)".to_string());
+                                ui.separator();
+                                for (i, p) in self.bd_playlists.iter().enumerate() {
+                                    ui.selectable_value(&mut self.bd_playlist_idx, i + 1, format!("{:05} — {}", p.number, crate::bluray::fmt_bd_duration(p.duration_secs)));
+                                }
+                            });
+                        if self.bd_playlist_idx > self.bd_playlists.len() {
+                            self.bd_playlist_idx = 0;
+                        }
+                    });
+                });
+            }
             s.horizontal(|h| {
                 h.with_layout(egui::Layout::left_to_right(Align::Center), |inner| {
                     inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Output file").halign(Align::Min))
@@ -2347,6 +2495,7 @@ fn run_queue_worker(
     audio_codec: &str,
     audio_bitrate: u32,
     stereo_3d: stereo3d::Stereo3dSetting,
+    bd_playlist: Option<u32>,
 ) {
     loop {
         // Pick the next pending item (FIFO order), if any.
@@ -2388,7 +2537,7 @@ fn run_queue_worker(
         let res = engine::run_workflow(
             &input, &output, &encoder_name, item_target, min_bitrate_fraction, grain, ten_bit, backend,
             &log, Arc::clone(&progress), workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s,
-            audio_codec, audio_bitrate, stereo_3d,
+            audio_codec, audio_bitrate, stereo_3d, bd_playlist,
         );
         // Persist this job's complete log next to its output file when the option is enabled.
         if save_log { crate::ffmpeg::save_job_log(&log, &output); }
@@ -3279,6 +3428,76 @@ mod tests {
     }
 
     #[test]
+    fn queued_output_path_uses_bd_folder_name_as_stem() {
+        // A Blu-ray root DIRECTORY is a valid queue input: the output stem is the folder name
+        // and the output lands next to it. "Original" falls back to .mkv (a folder has no
+        // extension of its own).
+        let base = std::env::temp_dir().join(format!("chunk_encoder_bd_out_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(base.join("Movie_Name")).unwrap();
+        let bd_root = base.join("Movie_Name");
+        assert_eq!(
+            queued_output_path(&bd_root, &None, "mkv", false, &None),
+            base.join("Movie_Name.mkv")
+        );
+        assert_eq!(
+            queued_output_path(&bd_root, &None, "Original", false, &None),
+            base.join("Movie_Name.mkv")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn expand_drop_paths_queues_bd_folder_as_single_title() {
+        // Dropping a Blu-ray folder queues it as ONE title (the engine navigates the BDMV
+        // structure) instead of dumping its raw .m2ts fragments; plain files still pass through.
+        let base = std::env::temp_dir().join(format!("chunk_encoder_bd_expand_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        let root = base.join("Movie_Name");
+        std::fs::create_dir_all(root.join("BDMV").join("PLAYLIST")).unwrap();
+        std::fs::create_dir_all(root.join("BDMV").join("STREAM")).unwrap();
+        std::fs::write(root.join("BDMV").join("index.bdmv"), b"INDX").unwrap();
+        std::fs::write(root.join("BDMV").join("STREAM").join("00888.m2ts"), vec![0u8; 16]).unwrap();
+        std::fs::write(base.join("other.mp4"), vec![0u8; 16]).unwrap();
+        let expanded = expand_drop_paths(&[root.clone(), base.join("other.mp4")]);
+        assert_eq!(expanded.len(), 2, "{:?}", expanded);
+        assert_eq!(expanded[0].0, root);
+        assert_eq!(expanded[0].1, None);
+        assert_eq!(expanded[1].0, base.join("other.mp4"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_videos_treats_bd_subfolder_as_single_item() {
+        // A BD folder inside a scanned tree becomes one queue item (no .m2ts fragments).
+        let base = std::env::temp_dir().join(format!("chunk_encoder_bd_collect_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        let root = base.join("Movie_Name");
+        std::fs::create_dir_all(root.join("BDMV").join("STREAM")).unwrap();
+        std::fs::write(root.join("BDMV").join("index.bdmv"), b"INDX").unwrap();
+        std::fs::write(root.join("BDMV").join("STREAM").join("00888.m2ts"), vec![0u8; 16]).unwrap();
+        std::fs::write(base.join("x.mp4"), vec![0u8; 16]).unwrap();
+        let mut out = Vec::new();
+        collect_videos(&base, &mut out);
+        assert_eq!(out.len(), 2, "{:?}", out);
+        assert!(out.contains(&root), "BD folder missing from {:?}", out);
+        assert!(out.contains(&base.join("x.mp4")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bd_playlist_cli_flag_is_recognized_and_parsed() {
+        let opts = parse_cli_args(&["--bd-playlist".to_string(), "888".to_string()]).unwrap();
+        assert_eq!(opts.bd_playlist.as_deref(), Some("888"));
+        let opts = parse_cli_args(&["--bd-playlist".to_string(), "auto".to_string()]).unwrap();
+        assert_eq!(opts.bd_playlist.as_deref(), Some("auto"));
+        // Missing value: a parse error.
+        assert!(parse_cli_args(&["--bd-playlist".to_string()]).is_err());
+        // The flag alone routes the app into CLI mode.
+        assert!(is_cli_flag("--bd-playlist"));
+    }
+
+    #[test]
     fn queued_output_extension_follows_format_dropdown() {
         let mut app = test_app();
         let p = fixture_output("tA.mp4");
@@ -3471,6 +3690,7 @@ struct CliOpts {
     no_av1_suffix: bool,
     no_skip_existing: bool,
     stereo_3d: Option<String>,
+    bd_playlist: Option<String>,
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
@@ -3493,6 +3713,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
         no_av1_suffix: false,
         no_skip_existing: false,
         stereo_3d: None,
+        bd_playlist: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -3581,6 +3802,11 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
                 if i >= args.len() { return Err("missing value for --stereo-3d".into()); }
                 opts.stereo_3d = Some(args[i].clone());
             }
+            "--bd-playlist" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --bd-playlist".into()); }
+                opts.bd_playlist = Some(args[i].clone());
+            }
             "--8bit" => { opts.ten_bit = Some(false); }
             "--10bit" => { opts.ten_bit = Some(true); }
             "--no-av1-suffix" => { opts.no_av1_suffix = true; }
@@ -3614,7 +3840,8 @@ Usage: chunk-encoder [options] [inputs...]
 
 Options:
   --cli                    Run headless CLI mode (no GUI)
-  -i, --input <PATH>       Video file or directory (scanned recursively); repeatable
+  -i, --input <PATH>       Video file, Blu-ray folder (BDMV) or directory (scanned
+                            recursively); repeatable
                            (positional arguments are also treated as inputs)
   -o, --output <PATH>      Single output file (for one input), or the batch output
                            directory when the input is a directory or multiple files
@@ -3634,6 +3861,8 @@ Options:
    --10bit / --8bit         Force 10-bit (yuv420p10le) or 8-bit (yuv420p) encoding
     --stereo-3d <auto|off|sbs|tab>   3D stereoscopy: auto-detect or force SBS/TAB packing
                            (propagates stereo_mode metadata + SAR/DAR to the output)
+    --bd-playlist <N|auto> Blu-ray folder playlist to encode (e.g. 888); auto = the
+                            longest playlist (main movie), the default
    --no-av1-suffix          Do not append the .av1 suffix to auto-generated output names
   --no-skip-existing       Re-encode even if the output file already exists
   -h, --help               Show this help and exit
@@ -3715,6 +3944,45 @@ fn dry_run_plan(app: &Av1App, input: &std::path::Path, output: &std::path::Path)
     let log = &app.shared_log;
     let mut s = String::new();
     s.push_str(&format!("=== DRY RUN: {} ===\n", input.display()));
+    // Blu-ray folder: detect the disc, enumerate its playlists and resolve the selection the
+    // same way the engine will (explicit --bd-playlist or the longest playlist). The bluray:
+    // URL replaces the folder path for every probe below.
+    let bd_root = crate::bluray::detect_bluray_root(input);
+    let (bd_playlists, bd_sel, probe_target) = match &bd_root {
+        Some(root) => {
+            let pls = crate::bluray::list_playlists(root);
+            let sel = crate::bluray::select_playlist(&pls, app.bd_playlist_force).cloned();
+            (pls, sel, crate::bluray::bd_input_url(root))
+        }
+        None => (Vec::new(), None, input.to_string_lossy().into_owned()),
+    };
+    if let Some(root) = &bd_root {
+        s.push_str(&format!(
+            "  BD folder:          {} ({})\n",
+            root.display(),
+            if crate::bluray::has_ssif(root) { "3D MVC — SSIF dependent view present" } else { "2D" }
+        ));
+        s.push_str(&format!(
+            "  BD playlists:       {}\n",
+            if bd_playlists.is_empty() {
+                "(none found)".to_string()
+            } else {
+                bd_playlists.iter().map(|p| format!("{:05} ({})", p.number, crate::bluray::fmt_bd_duration(p.duration_secs))).collect::<Vec<_>>().join(", ")
+            }
+        ));
+        s.push_str(&format!(
+            "  BD playlist:        {}\n",
+            match &bd_sel {
+                Some(p) => format!(
+                    "{:05} ({}) — {}",
+                    p.number,
+                    crate::bluray::fmt_bd_duration(p.duration_secs),
+                    if app.bd_playlist_force.is_some() { "explicit (--bd-playlist)" } else { "auto (longest)" }
+                ),
+                None => "(no playlists found)".to_string(),
+            }
+        ));
+    }
     // Resolved output and the settings this job would run with.
     let enc = crate::config::encoders()[app.encoder_idx];
     let enc_ok = app.available_encoders.iter().any(|a| a == enc.name);
@@ -3733,40 +4001,55 @@ fn dry_run_plan(app: &Av1App, input: &std::path::Path, output: &std::path::Path)
         "  Audio:              {}\n",
         if ac == "copy" { "Copy".to_string() } else { format!("Opus {}k", ab / 1000) }
     ));
-    // Source probe.
-    match crate::ffmpeg::probe_stream_info(&input.to_string_lossy(), log, None, None) {
-        Some(info) => s.push_str(&format!(
-            "  Source:             {}x{} {:.3}fps {} {:.1}s\n",
-            info.width, info.height,
-            info.fps_num as f64 / (info.fps_den as f64).max(1.0),
-            info.codec, info.duration
-        )),
+    // Source probe (the bluray: URL for a BD folder).
+    match crate::ffmpeg::probe_stream_info(&probe_target, log, None, None) {
+        Some(info) => {
+            // The bluray: protocol stream reports an unreliable duration (the demuxer only
+            // sees the opening packets); for BD sources use the MPLS playlist duration.
+            let dur = match &bd_sel { Some(p) => p.duration_secs, None => info.duration };
+            s.push_str(&format!(
+                "  Source:             {}x{} {:.3}fps {} {:.1}s\n",
+                info.width, info.height,
+                info.fps_num as f64 / (info.fps_den as f64).max(1.0),
+                info.codec, dur
+            ));
+        }
         None => s.push_str("  Source:             (probe failed — not a readable video?)\n"),
     }
     // 3D SBS/TAB + MVC detection (same probes the real job runs).
-    let stereo = stereo3d::probe_stereo3d(&input.to_string_lossy(), log, None, None, stereo3d_setting_of(app.stereo_3d_idx));
+    let stereo = stereo3d::probe_stereo3d(&probe_target, log, None, None, stereo3d_setting_of(app.stereo_3d_idx));
     s.push_str(&format!(
         "  3D:                 {}\n",
         if stereo.layout == stereo3d::StereoLayout::None { "2D".to_string() } else { stereo.label() }
     ));
-    let mvc = crate::mvc::probe_mvc(&input.to_string_lossy(), log, None, None);
+    let mvc = crate::mvc::probe_mvc(&probe_target, log, None, None);
     s.push_str(&format!(
         "  MVC:                {}\n",
         if mvc.is_mvc { format!("H.264 MVC ({})", mvc.evidence) } else { "no".to_string() }
     ));
-    // External subtitles + audio that the final remux would mux.
-    let subs = crate::subtitles::discover_external_subtitles(input);
+    // External subtitles + audio that the final remux would mux (BD folders search inside the
+    // root folder and beside it, matched against the root's name).
+    let (subs, auds) = match &bd_root {
+        Some(root) => crate::bluray::discover_bd_extras(root),
+        None => (
+            crate::subtitles::discover_external_subtitles(input),
+            crate::external_audio::discover_external_audio(input),
+        ),
+    };
     s.push_str(&format!(
         "  External subtitles: {}\n",
         if subs.is_empty() { "none".to_string() } else { subs.iter().map(|x| format!("{} ({})", x.title, x.language)).collect::<Vec<_>>().join(", ") }
     ));
-    let auds = crate::external_audio::discover_external_audio(input);
     s.push_str(&format!(
         "  External audio:     {}\n",
         if auds.is_empty() { "none".to_string() } else { auds.iter().map(audio_preview_label).collect::<Vec<_>>().join(", ") }
     ));
-    // Disk pre-flight (same estimate the engine applies before starting).
-    let input_size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    // Disk pre-flight (same estimate the engine applies before starting). For BD folders the
+    // playlist's clip files stand in for the input size (the folder itself has no size).
+    let input_size = match (&bd_root, &bd_sel) {
+        (Some(root), Some(sel)) => crate::bluray::playlist_size_bytes(root, sel),
+        _ => std::fs::metadata(input).map(|m| m.len()).unwrap_or(0),
+    };
     match crate::disk::space_info(output) {
         Some((free, total)) => {
             let needed = crate::disk::estimate_needed(input_size);
@@ -3880,6 +4163,15 @@ fn run_cli(args: &[String]) -> i32 {
             None => { eprintln!("[ERROR] invalid --stereo-3d '{}': expected auto/off/sbs/tab", s); return 1; }
         }
     }
+    if let Some(bp) = &opts.bd_playlist {
+        match bp.to_ascii_lowercase().as_str() {
+            "auto" | "longest" => app.bd_playlist_force = None,
+            other => match other.parse::<u32>() {
+                Ok(n) => app.bd_playlist_force = Some(n),
+                Err(_) => { eprintln!("[ERROR] invalid --bd-playlist '{}': expected a playlist number (e.g. 888) or 'auto'", bp); return 1; }
+            },
+        }
+    }
 
     // Expand inputs: directories are scanned recursively, files are deduplicated by path.
     let expanded = expand_drop_paths(&opts.inputs);
@@ -3989,7 +4281,7 @@ fn is_cli_flag(a: &str) -> bool {
         "--cli" | "-h" | "--help" | "-i" | "--input" | "-o" | "--output" | "--resume" | "--dry-run"
             | "--format" | "--encoder" | "--preset" | "--target" | "--metric" | "--floor"
             | "--workers" | "--film-grain" | "--8bit" | "--10bit" | "--no-av1-suffix" | "--no-skip-existing"
-            | "--seek-lookback" | "--stereo-3d"
+            | "--seek-lookback" | "--stereo-3d" | "--bd-playlist"
     )
 }
 

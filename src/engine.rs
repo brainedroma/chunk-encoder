@@ -90,8 +90,57 @@ pub fn run_workflow(
     audio_codec: &str,
     audio_bitrate: u32,
     stereo_3d: crate::stereo3d::Stereo3dSetting,
+    bd_playlist: Option<u32>,
 ) -> EngineResult {
     let start = std::time::Instant::now();
+    // 0. Blu-ray folder source: detect the BDMV root, select the playlist (explicit
+    //    `bd_playlist` or the longest) and extract it into a working MKV next to the output.
+    //    The standard file-based pipeline then runs on the working MKV unchanged; the BD root
+    //    stays the reference for external-track discovery, the report and the error messages.
+    let bd_root = crate::bluray::detect_bluray_root(std::path::Path::new(input));
+    let original_input = input.to_string();
+    let bd_extracted: Option<crate::bluray::BdExtracted> = match &bd_root {
+        Some(root) => match crate::bluray::extract_playlist(root, bd_playlist, output, log, cancelled, registry) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                crate::ffmpeg::log_error(log, format!("[BD] {}", e));
+                return EngineResult {
+                    input: original_input.clone(),
+                    output: output.to_string(),
+                    encoder: encoder_in.to_string(),
+                    source: None,
+                    distribution: vec![],
+                    final_requested_bps: target_quality,
+                    final_actual_bps: 0.0,
+                    quality: QualityMetrics { metric: backend.to_string(), mean: 0.0, percentile5: 0.0 },
+                    num_passes: 0,
+                    passes: vec![],
+                    report_path: std::path::PathBuf::new(),
+                    error: Some(e),
+                    scene_crf: vec![],
+                    preset: crate::config::preset_label(preset_idx).to_string(),
+                    ten_bit,
+                    film_grain_mode,
+                    audio_codec_label: if audio_codec.to_lowercase() == "copy" { "Copy".into() } else { format!("Opus {}k", audio_bitrate / 1000) },
+                    workers: 0,
+                    min_bitrate_fraction,
+                    output_size_bytes: 0,
+                    input_size_bytes: 0,
+                    elapsed_seconds: start.elapsed().as_secs_f64(),
+                    chunks: vec![],
+                    external_subtitles: vec![],
+                    external_audio: vec![],
+                    stereo_3d: "Off (2D)".to_string(),
+                };
+            }
+        },
+        None => None,
+    };
+    let input_owned: String = match &bd_extracted {
+        Some(e) => e.work.to_string_lossy().into_owned(),
+        None => original_input.clone(),
+    };
+    let input: &str = &input_owned;
     // 1. Probe source (for display + fallback duration).
     let src = ffmpeg::probe_stream_info(input, log, cancelled, registry);
     let src_avg_bps = src.as_ref().map(|s| {
@@ -113,7 +162,12 @@ pub fn run_workflow(
     // job early with a clear message instead of dying half-way on a full disk.
     let mut fatal_err: Option<String> = None;
     {
-        let input_size = src.as_ref().map(|s| s.size_bytes).unwrap_or(0);
+        let mut input_size = src.as_ref().map(|s| s.size_bytes).unwrap_or(0);
+        if bd_root.is_some() {
+            // The Blu-ray working MKV stays on disk for the whole run: account for it on top of
+            // the usual per-chunk + combined + output estimate.
+            input_size += std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+        }
         if let Some(free) = crate::disk::free_space(std::path::Path::new(output)) {
             let needed = crate::disk::estimate_needed(input_size);
             if free < needed {
@@ -139,7 +193,20 @@ pub fn run_workflow(
     // decode both views with the bundled vendor/ decoder and stack them into Full-SBS /
     // Full-TAB geometry. The stacked intermediate becomes the video input of the pipeline;
     // audio/subtitles/chapters keep coming from the original source (`audio_src`).
-    let mvc = crate::mvc::probe_mvc(input, log, cancelled, registry);
+    let mut mvc = crate::mvc::probe_mvc(input, log, cancelled, registry);
+    // A 3D Blu-ray folder (SSIF dependent view present) is routed through the MVC pipeline
+    // even when the extracted working file does not advertise MVC itself — libbluray may
+    // expose only the base view, in which case the stacking falls back to duplicating the
+    // single decoded view.
+    if bd_extracted.as_ref().map(|e| e.is_3d).unwrap_or(false)
+        && stereo_3d != crate::stereo3d::Stereo3dSetting::Off
+        && !mvc.is_mvc
+    {
+        mvc = crate::mvc::MvcStreamInfo {
+            is_mvc: true,
+            evidence: "3D Blu-ray folder (SSIF dependent view present)".into(),
+        };
+    }
     let mut video_input: String = input.to_string();
     if mvc.is_mvc && stereo_3d != crate::stereo3d::Stereo3dSetting::Off {
         match crate::mvc::find_vendor_decoder(&embed::exe_dir()) {
@@ -169,7 +236,7 @@ pub fn run_workflow(
     if let Some(e) = &fatal_err {
         crate::ffmpeg::log_error(log, format!("[FATAL] {}", e));
         let mut result = EngineResult {
-            input: input.to_string(),
+            input: original_input.clone(),
             output: output.to_string(),
             encoder: encoder_in.to_string(),
             source: src.clone(),
@@ -298,7 +365,7 @@ pub fn run_workflow(
         scene_crf.push(crf);
         crate::ffmpeg::log_push(log, "[PHASE] Encoding entire file".to_string());
         { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding entire file".into(); }
-        let ok = chunk_encode::encode_whole_file(&video_input, input, output, &encoder, crf, log, cancelled, registry, ten_bit, &hdr, &preset_args, 0, audio_codec, audio_bitrate, &stereo);
+        let ok = chunk_encode::encode_whole_file(&video_input, input, output, &encoder, crf, log, cancelled, registry, ten_bit, &hdr, &preset_args, 0, audio_codec, audio_bitrate, &stereo, bd_root.as_deref());
         if ok {
             ok_passes += 1;
         }
@@ -344,7 +411,7 @@ pub fn run_workflow(
          crate::ffmpeg::log_push(log, "[PHASE] Encoding & checking scenes".to_string());
          { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding & checking scenes".into(); }
             let res = chunk_encode::run_chunked(
-                &video_input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s, audio_codec, audio_bitrate, &stereo, input,
+                &video_input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s, audio_codec, audio_bitrate, &stereo, input, bd_root.as_deref(),
             );
         if res.ok {
             ok_passes += 1;
@@ -381,6 +448,16 @@ pub fn run_workflow(
             let _ = std::fs::remove_dir_all(p);
         }
     }
+    // The Blu-ray working MKV + chapters file are build artifacts too: drop them on success
+    // (they stay behind on failure for debugging, like the MVC workdir).
+    if success {
+        if let Some(e) = &bd_extracted {
+            let _ = std::fs::remove_file(&e.work);
+            if let Some(c) = &e.chapters {
+                let _ = std::fs::remove_file(c);
+            }
+        }
+    }
     if !success {
         // A mid-run Cancel produces no final output by design: pin the bar at the fraction reached
         // and report cancellation instead of a hard error or a jump to 100%.
@@ -411,18 +488,27 @@ pub fn run_workflow(
     let input_size_bytes = src.as_ref().map(|s| s.size_bytes).unwrap_or_else(|| std::fs::metadata(input).map(|m| m.len()).unwrap_or(0));
     let elapsed_seconds = start.elapsed().as_secs_f64();
     let audio_codec_label = if audio_codec.to_lowercase() == "copy" { "Copy".into() } else { format!("Opus {}k", audio_bitrate / 1000) };
-    // External .srt subtitles and audio files discovered next to the source (listed in the report).
-    let external_subtitles = crate::subtitles::discover_external_subtitles(std::path::Path::new(input))
-        .into_iter()
+    // External .srt subtitles and audio files discovered next to the source (listed in the
+    // report). For Blu-ray folders the search covers the BD root folder itself and the folder
+    // next to it, matched against the root's name.
+    let (ext_subs_v, ext_auds_v): (Vec<crate::subtitles::ExternalSubtitle>, Vec<crate::external_audio::ExternalAudio>) = match &bd_root {
+        Some(root) => crate::bluray::discover_bd_extras(root),
+        None => (
+            crate::subtitles::discover_external_subtitles(std::path::Path::new(input)),
+            crate::external_audio::discover_external_audio(std::path::Path::new(input)),
+        ),
+    };
+    let external_subtitles = ext_subs_v
+        .iter()
         .map(|s| format!("{} [language={}, title={}{}]", s.path.display(), s.language, s.title, if s.forced { " (forced)" } else { "" }))
         .collect();
-    let external_audio = crate::external_audio::discover_external_audio(std::path::Path::new(input))
-        .into_iter()
+    let external_audio = ext_auds_v
+        .iter()
         .map(|a| format!("{} [language={}, title={}]", a.path.display(), a.language, a.title))
         .collect();
 
     let mut result = EngineResult {
-        input: input.to_string(),
+        input: original_input.clone(),
         output: output.to_string(),
         encoder: encoder.clone(),
         source: src,

@@ -465,7 +465,7 @@ pub fn probe_stream_info(path: &str, log: &CmdLog, cancelled: Option<&AtomicBool
     let ff = crate::embed::ffprobe_path();
     let args: Vec<String> = vec![
         ff.to_string_lossy().to_string(), "-v".into(), "error".into(),
-        "-show_entries".into(), "stream=codec_name,width,height,r_frame_rate,duration:format=duration".into(),
+        "-show_entries".into(), "stream=codec_type,codec_name,width,height,r_frame_rate,duration:format=duration".into(),
         "-of".into(), "json".into(), path.into(),
     ];
     let out = run_cmd_cancelled(&args, log, cancelled, registry, None);
