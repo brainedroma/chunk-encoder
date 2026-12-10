@@ -2,6 +2,19 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.95 (2026-12-10)
+
+### Added
+- **In-job disk monitoring with automatic pause.** The v0.94 pre-flight check only guards the start of a job, but the work dir keeps growing during a chunked run (lossless references + chunk files). The chunk loop now calls `disk::wait_for_space_if_low` before starting every new chunk: while the output filesystem is below **1 GB free or 5% of its total capacity** the job pauses (logging `[DISK] low disk space … — pausing`), polls every 5 s, and resumes automatically with a `[DISK] space restored … — resuming` note once space is freed. Cancel stays responsive during the pause (100 ms polling steps). New `disk::space_info` (free + total via `GetDiskFreeSpaceExW` / `statvfs`) and `disk::low_space` predicate.
+- **Encoder availability in the dropdown.** At startup the app detects which catalogued encoders the bundled ffmpeg actually supports (`config::detect_available`); the Encoder menu marks missing entries greyed-out with a `(not detected)` suffix, and when the selected encoder is unavailable an amber warning names the fallback the job will use (`config::default_encoder`) — the runtime fallback is no longer silent.
+- **Backtrace in `crash.log`.** The existing panic hook (which writes the panic payload and location next to the executable so GUI crashes stop silently) now also captures `std::backtrace::Backtrace::force_capture()`, so crashes are diagnosable regardless of `RUST_BACKTRACE`. The entry builder is extracted as a testable `crash_entry` helper.
+
+### Tests
+- New `disk` tests: low-space threshold boundary cases (absolute 1 GB floor strict, 5% relative floor, unknown total), `space_info` free/total sanity, and the non-blocking fast path of `wait_for_space_if_low`. New `main` tests: `crash_entry` formatting (timestamp, payload, location placeholder, thread name) and an end-to-end panic-hook test asserting payload + backtrace reach `crash.log`.
+
+### Docs
+- Both user manuals (IT/EN): new "Rilevamento disponibilità / Availability detection" entry under the encoders section and a new "Controllo dello spazio su disco / Disk space check" entry in the workflow section; PDFs regenerated for v0.95.
+
 ## v0.94 (2026-12-10)
 
 ### Added

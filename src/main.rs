@@ -613,6 +613,9 @@ pub struct Av1App {
     source_path: String,
     output_path: String,
     encoder_idx: usize,
+    /// Encoder ids this ffmpeg build actually supports (from `config::detect_available`),
+    /// used to mark the dropdown entries and warn when the selection is unavailable.
+    available_encoders: Vec<String>,
     format_idx: usize,
     metric_idx: usize,
     target_quality: f32,
@@ -706,6 +709,9 @@ const MAX_GROUP_W: f32 = 1380.0;
 impl Av1App {
     pub fn new(_ctx: &eframe::CreationContext<'_>) -> Self {
         let log: CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
+        // Detect which catalogued encoders this ffmpeg build actually supports, so the dropdown
+        // can mark unavailable entries and warn before a job silently falls back.
+        let available_encoders = crate::config::detect_available(&embed::ffmpeg_path().to_string_lossy(), &log);
         let backend = quality::detect_metric_backend(&log);
         let metric_idx = match backend {
             quality::MetricBackend::VmaF => 0,
@@ -775,6 +781,7 @@ impl Av1App {
             source_path: String::new(),
             output_path: String::new(),
             encoder_idx,
+            available_encoders,
             format_idx,
             metric_idx,
             target_quality,
@@ -1425,6 +1432,19 @@ impl Av1App {
                 h.label(RichText::new(text).color(color));
             });
         }
+        // Encoder availability: when the selected encoder is missing from this ffmpeg build,
+        // make the runtime fallback explicit instead of letting it happen silently.
+        if !self.available_encoders.is_empty()
+            && !self.available_encoders.iter().any(|a| a == encs[self.encoder_idx].name)
+        {
+            let fallback = crate::config::default_encoder(&self.available_encoders);
+            s.horizontal(|h| {
+                h.label(RichText::new(format!(
+                    "Selected encoder ({}) is not available in this ffmpeg build — the job will fall back to '{}'",
+                    encs[self.encoder_idx].label, fallback
+                )).color(Color32::from_rgb(180, 83, 9)));
+            });
+        }
         // Two equal-height panels side by side, each with two compact rows of controls, sharing
         // the same outer left/right edges as the rows above and below.
         let panel_fill = if self.theme_dark {
@@ -1555,9 +1575,22 @@ impl Av1App {
                         g.horizontal(|r| {
                             r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
                             label_cell(r, OUTPUT_LABEL_W, "Encoder");
+                            // Mark the entries this ffmpeg build does not support so an
+                            // unavailable selection is visible before launch instead of
+                            // falling back silently at runtime.
+                            let enc_detected: Vec<bool> = encs.iter()
+                                .map(|e| self.available_encoders.iter().any(|a| a == e.name))
+                                .collect();
                             egui::ComboBox::from_id_salt("Encoder")
-                                .show_index(r, &mut self.encoder_idx, encs.len(), |i| RichText::new(encs[i].label))
-                                .on_hover_text("Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient.");
+                                .show_index(r, &mut self.encoder_idx, encs.len(), |i| {
+                                    if enc_detected[i] {
+                                        RichText::new(encs[i].label)
+                                    } else {
+                                        RichText::new(format!("{}  (not detected)", encs[i].label))
+                                            .color(Color32::from_rgb(140, 140, 140))
+                                    }
+                                })
+                                .on_hover_text("Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient. Entries marked '(not detected)' are missing from this ffmpeg build.");
                         });
                         g.horizontal(|r| {
                             r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
@@ -2251,9 +2284,19 @@ fn open_folder(path: &str) {
     }
 }
 
-/// Register a panic hook that appends the panic payload + location to `crash.log` next to
-/// the executable, so panics are visible even with `windows_subsystem = "windows"` (which
-/// hides the console window) — otherwise the app would close silently.
+/// Build the crash.log entry for a panic: epoch timestamp, payload, location and thread name.
+fn crash_entry(msg: &str, loc: Option<&std::panic::Location<'_>>, thread: &str, ts_secs: u64) -> String {
+    let loc_str = match loc {
+        Some(l) => format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        None => "unknown".to_string(),
+    };
+    format!("[{}] PANIC: {}\n  location: {}\n  thread: {:?}\n", ts_secs, msg, loc_str, thread)
+}
+
+/// Register a panic hook that appends the panic payload, location and backtrace to `crash.log`
+/// next to the executable, so panics are visible even with `windows_subsystem = "windows"`
+/// (which hides the console window) — otherwise the app would close silently. The backtrace is
+/// captured with `force_capture()` so it is present regardless of RUST_BACKTRACE.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let payload = info.payload();
@@ -2264,19 +2307,12 @@ fn install_panic_hook() {
         } else {
             format!("{:?}", payload)
         };
-        let loc = info.location();
-        let loc_str = match loc {
-            Some(l) => format!("{}:{}:{}", l.file(), l.line(), l.column()),
-            None => "unknown".to_string(),
-        };
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let entry = format!(
-            "[{}] PANIC: {}\n  location: {}\n  thread: {:?}\n\n",
-            ts, msg, loc_str, std::thread::current().name(),
-        );
+        let mut entry = crash_entry(&msg, info.location(), std::thread::current().name().unwrap_or(""), ts);
+        entry.push_str(&format!("  backtrace:\n{}\n\n", std::backtrace::Backtrace::force_capture()));
         if let Ok(exe) = std::env::current_exe() {
             let parent = exe.parent().unwrap_or(std::path::Path::new("."));
             if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -2298,6 +2334,31 @@ fn quality_summary(metric_label: &str, mean: f64, p5: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn crash_entry_contains_payload_location_and_timestamp() {
+        let entry = super::crash_entry("boom", None, "worker", 1_796_590_000);
+        assert!(entry.contains("1796590000"), "timestamp missing: {}", entry);
+        assert!(entry.contains("PANIC: boom"), "payload missing: {}", entry);
+        assert!(entry.contains("location: unknown"), "location placeholder missing: {}", entry);
+        assert!(entry.contains("thread: \"worker\""), "thread name missing: {}", entry);
+    }
+
+    #[test]
+    fn panic_hook_writes_crash_log_with_backtrace_next_to_exe() {
+        // End-to-end: install the hook, panic inside catch_unwind, verify crash.log.
+        let exe = std::env::current_exe().expect("current exe");
+        let dir = exe.parent().expect("exe parent").to_path_buf();
+        let path = dir.join("crash.log");
+        let _ = std::fs::remove_file(&path);
+        let prev = std::panic::take_hook();
+        super::install_panic_hook();
+        let _ = std::panic::catch_unwind(|| panic!("hook smoke test payload"));
+        std::panic::set_hook(prev);
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(content.contains("hook smoke test payload"), "payload missing from crash.log: {}", content);
+        assert!(content.contains("backtrace:"), "backtrace missing from crash.log");
+    }
 
     #[test]
     fn fmt_duration_switches_to_days_beyond_24h() {

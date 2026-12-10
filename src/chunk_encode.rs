@@ -1443,6 +1443,10 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     }
                     // Stop starting new chunks once cancelled.
                     if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { break; } }
+                    // In-job disk monitor: the work dir keeps growing with references and chunk
+                    // files, so pause before starting a new chunk while the output filesystem is
+                    // low on space instead of letting ffmpeg fail with "No space left on device".
+                    crate::disk::wait_for_space_if_low(std::path::Path::new(output), log, cancelled);
                     let idx = schedule[pos];
                     let r = &ranges_owned[idx];
                     // Reference segment (exact same trim+setpts filter as the encoded chunk).
