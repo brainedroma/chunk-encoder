@@ -34,3 +34,6 @@ test_out_cli
 
 # Scratch log from make_manual.py runs
 gen.txt
+
+# Python bytecode from manual/chart scripts
+__pycache__/

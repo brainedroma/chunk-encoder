@@ -37,6 +37,7 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
     s.push_str(&format!("  Min bitrate fraction: {}\n", result.min_bitrate_fraction));
     s.push_str(&format!("  Film grain: {}\n", result.film_grain_mode.label()));
     s.push_str(&format!("  Audio codec: {}\n", result.audio_codec_label));
+    s.push_str(&format!("  3D Stereo Mode: {}\n", result.stereo_3d));
     s.push_str(&format!("  Elapsed time: {}\n", format_elapsed(result.elapsed_seconds)));
 
     // File sizes and compression ratio.
@@ -252,6 +253,7 @@ mod tests {
             external_subtitles: vec![
                 "Movie.it.srt [language=ita, title=Italiano]".into(),
             ],
+            stereo_3d: "Off (2D)".into(),
         }
     }
 
@@ -276,6 +278,7 @@ mod tests {
         assert!(content.contains("Ten-bit: No"), "missing ten-bit setting");
         assert!(content.contains("Workers: 4"), "missing worker count");
         assert!(content.contains("Audio codec: Copy"), "missing audio codec label");
+        assert!(content.contains("3D Stereo Mode: Off (2D)"), "missing 3D stereo mode line");
         assert!(content.contains("Elapsed time: 1m 15s"), "missing elapsed time");
         // Per-chunk CRF / retry / grain statistics.
         assert!(content.contains("CRF range used: 16 - 20"), "missing CRF range");

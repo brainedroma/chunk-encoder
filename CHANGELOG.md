@@ -2,6 +2,20 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.91 (2026-12-10)
+
+### Added
+- **Native 3D Side-by-Side (SBS) / Top-and-Bottom (TAB) support.** New module `src/stereo3d.rs` auto-detects packed 3D sources at the probe stage (in priority order): container/stream `stereo_mode` tags (`side_by_side_*`, `top_bottom_*`, `block_lr`/`block_rl` and the canonical Matroska element strings ffprobe reports back), H.264/HEVC frame-packing side data visible in the raw ffprobe JSON, and — as a fallback — case-insensitive filename tokens (`hsbs`, `sbs`, `full-sbs`, `htab`, `tab`, `hou`, `ou`, `3d.sbs`, `3d.tab`; token matching, so `Table.Readings.mkv` stays 2D). Half- vs Full-SBS/TAB is classified from the coded resolution and `sample_aspect_ratio` so the display aspect ratio (DAR) is preserved accurately.
+- **New `3D Mode` setting (Auto / Off / SBS / TAB).** Persisted in `settings.json` as `"stereo_3d_mode"`, exposed as a GUI dropdown in the OUTPUT & PERFORMANCE card and as the CLI flag `--stereo-3d <auto|off|sbs|tab>` (aliases: `2d`/`off`, `side-by-side`, `ou`/`over-under`). `Auto` is the default; an explicit mode forces the layout (half/full still from the filename, else from the geometry heuristic).
+- **3D metadata propagation at the final remux.** The output video stream carries the `stereo_mode` metadata — the native Matroska StereoMode element (`stereo_mode=1` SBS / `=3` TAB) for MKV/WebM, the descriptive string (`side_by_side_left` / `top_bottom_left`) for MP4/M4V/MOV — plus `-aspect` whenever the source SAR is non-trivial, so SAR/DAR survive the remux and 3D TVs / VR players (Bigscreen, Skybox, Kodi, VLC) switch to 3D mode automatically. The packed frame geometry is untouched by the encode pipeline (no scaling anywhere), so reference and encoded chunks keep identical geometry through scene detection, extraction, encoding and VMAF/XPSNR/SSIM verification.
+- **3D status in the console and the report.** The detected/applied mode is logged as `[3D] SBS (Half-SBS, detected via …)` and `<name>_report.txt` gains a `3D Stereo Mode:` line in the Settings section.
+
+### Tests
+- New `stereo3d` unit tests: `--stereo-3d` parsing and aliases, container-tag and canonical-element mapping, frame-packing text scan, filename-token detection for Half/Full SBS and TAB plus 2D false-positive guards (`Table.Readings`, `Subtitles`), half/full geometry classification (including anamorphic SAR and 2.35:1), SAR parsing and DAR computation, and the per-container `stereo_mode` values. Remux argument tests assert the StereoMode element on MKV, the string form on MP4, `-aspect` propagation and its absence for 2D. Settings round-trip covers `"stereo_3d_mode"` (valid, bogus and missing values).
+
+### Docs
+- Both user manuals (IT/EN) document the new `3D Mode` option, the automatic SBS/TAB handling and the `--stereo-3d` CLI flag.
+
 ## v0.90 (2026-12-09)
 
 ### Added

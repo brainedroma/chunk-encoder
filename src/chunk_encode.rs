@@ -1321,7 +1321,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
 
 /// Encode an explicit list of ChunkRanges in parallel with per-chunk verification and closed-loop
 /// retry, then join via concat demuxer and remux with the source's non-video streams into `output`.
-    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String], lookback_s: f64, audio_codec: &str, audio_bitrate: u32) -> ChunkRunResult {
+    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String], lookback_s: f64, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection) -> ChunkRunResult {
     let wd_owner = new_workdir(output);
     let wd = wd_owner.path.clone();
     let n = ranges.len();
@@ -1811,7 +1811,7 @@ Ok(sc) => {
         return ChunkRunResult { ok: false, scores: scores.lock().unwrap().clone(), chunks: chunk_outcomes.lock().unwrap().clone() };
     }
 
-    let ok = join_and_remux(&combined, input, output, log, cancelled, registry, hdr, audio_codec, audio_bitrate);
+    let ok = join_and_remux(&combined, input, output, log, cancelled, registry, hdr, audio_codec, audio_bitrate, stereo);
     // Remove the working directory only on success; failed/cancelled runs keep their
     // chunk artifacts so a later run can resume instead of re-encoding.
     if ok { wd_owner.finish(); }
@@ -1937,7 +1937,7 @@ fn concat_args(ff: &Path, list_path: &Path, combined: &Path) -> Vec<String> {
 /// starts at t=0 cleanly; `-start_at_zero` + `-max_interleave_delta 0` bound the interleave gap so
 /// the first frame is immediately playable, and `-movflags +faststart` writes the moov atom up
 /// front for MP4/MOV output.
-fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &str, hdr: &crate::ffmpeg::HdrMetadata, output: &str, audio_codec: &str, audio_bitrate: u32, ext_subs: &[crate::subtitles::ExternalSubtitle], src_stream_counts: Option<(usize, usize)>, ext_inputs: bool) -> Vec<String> {
+fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &str, hdr: &crate::ffmpeg::HdrMetadata, output: &str, audio_codec: &str, audio_bitrate: u32, ext_subs: &[crate::subtitles::ExternalSubtitle], src_stream_counts: Option<(usize, usize)>, ext_inputs: bool, stereo: &crate::stereo3d::Detection) -> Vec<String> {
     let mut args: Vec<String> = vec![
         ff.to_string_lossy().into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
         "-y".into(),
@@ -2005,12 +2005,24 @@ fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &st
             ));
         }
     }
+    // 3D stereoscopy metadata: propagate the stereo_mode tag on the output video stream
+    // (MKV/WebM carry the native StereoMode element, MP4/M4V the descriptive string) and
+    // re-state the display aspect so SAR/DAR survive the remux — 3D TVs and VR players
+    // read these to switch to 3D mode automatically.
+    if let Some(tag) = stereo.layout.stereo_mode_tag(ext) {
+        args.push("-metadata:s:v:0".into());
+        args.push(tag);
+    }
+    if let Some(aspect) = &stereo.aspect {
+        args.push("-aspect".into());
+        args.push(aspect.clone());
+    }
     args.push(output.to_string());
     args
 }
 
 /// Run `join_and_remux` over the candidate stream maps and return true when the output exists and is non-empty.
-fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, hdr: &crate::ffmpeg::HdrMetadata, audio_codec: &str, audio_bitrate: u32) -> bool {
+fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, hdr: &crate::ffmpeg::HdrMetadata, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection) -> bool {
     let ff = embed::ffmpeg_path();
     let ext = output.rsplit_once('.').map(|(_, p)| p.to_lowercase()).unwrap_or_default();
 
@@ -2075,7 +2087,7 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
 
     for (ci, maps) in candidates.iter().enumerate() {
         let ext_inputs = !ext_subs.is_empty() && ci == 0;
-        let args = remux_args(&ff, combined, input, maps, &ext, hdr, output, audio_codec, audio_bitrate, &ext_subs, src_stream_counts, ext_inputs);
+        let args = remux_args(&ff, combined, input, maps, &ext, hdr, output, audio_codec, audio_bitrate, &ext_subs, src_stream_counts, ext_inputs, stereo);
         if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { return false; } }
         let (ok, _stdout, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
         if ok && file_non_empty(output) {
@@ -2091,7 +2103,7 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
 }
 
 /// Encode the entire input at a CRF (no trim), then remux non-video streams into `output`.
-pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], grain_level: u32, audio_codec: &str, audio_bitrate: u32) -> bool {
+pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], grain_level: u32, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection) -> bool {
     let wd_owner = new_workdir(output);
     let wd = wd_owner.path.clone();
     let ff = embed::ffmpeg_path();
@@ -2149,7 +2161,7 @@ pub fn encode_whole_file(input: &str, output: &str, encoder: &str, crf: u32, log
     } else {
         crate::ffmpeg::log_push(log, format!("[WHOLE] Resuming from cached combined video ({} bytes)", cache_len));
     }
-    let ok = join_and_remux(&combined, input, output, log, cancelled, registry, hdr, audio_codec, audio_bitrate);
+    let ok = join_and_remux(&combined, input, output, log, cancelled, registry, hdr, audio_codec, audio_bitrate, stereo);
     if ok { wd_owner.finish(); }
     ok
 }
@@ -2308,7 +2320,7 @@ use std::sync::{Arc, Mutex};
 
         // Mirror the app's default target-quality -> CRF mapping.
         let crf = crate::chunk_encode::quality_to_crf(90.0);
-        let ok = crate::chunk_encode::encode_whole_file(&input, &output, "libsvtav1", crf, &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 0, "copy", 0);
+        let ok = crate::chunk_encode::encode_whole_file(&input, &output, "libsvtav1", crf, &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 0, "copy", 0, &crate::stereo3d::Detection::off());
         let dump = if !ok {
             log.lock().unwrap()
                 .entries
@@ -2531,7 +2543,7 @@ use std::sync::{Arc, Mutex};
             .unwrap_or(0.0);
 
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress.clone(), 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress.clone(), 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(),
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2602,7 +2614,7 @@ use std::sync::{Arc, Mutex};
         // Second run over the same ranges must resume from the cached chunks and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(),
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2699,7 +2711,7 @@ use std::sync::{Arc, Mutex};
         // VMAF verification) and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(),
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2746,7 +2758,7 @@ use std::sync::{Arc, Mutex};
 
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(),
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2822,7 +2834,7 @@ use std::sync::{Arc, Mutex};
         // re-persisted with a real score.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(),
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2975,7 +2987,7 @@ use std::sync::{Arc, Mutex};
         let ff = std::path::PathBuf::from("ffmpeg");
         let combined = std::path::PathBuf::from("combined_video.mkv");
         // MP4 output forces the mp4 muxer (no explicit -f) plus mov_text subtitle conversion.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0, &[], None, false);
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0, &[], None, false, &crate::stereo3d::Detection::off());
         let joined = args.join(" ");
         assert!(joined.contains("-avoid_negative_ts"), "remux must set -avoid_negative_ts: {}", joined);
         assert!(joined.contains("make_zero"), "remux must set make_zero: {}", joined);
@@ -2987,7 +2999,7 @@ use std::sync::{Arc, Mutex};
         assert!(joined.contains("+faststart"), "mp4 remux must set -movflags +faststart: {}", joined);
 
         // MKV output forces the matroska muxer and skips subtitle conversion.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false);
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false, &crate::stereo3d::Detection::off());
         let joined = args.join(" ");
         assert!(joined.contains("matroska"), "mkv remux must force matroska muxer: {}", joined);
         assert!(!joined.contains("mov_text"), "mkv remux must not convert to mov_text: {}", joined);
@@ -2999,7 +3011,7 @@ use std::sync::{Arc, Mutex};
             crate::subtitles::ExternalSubtitle { path: std::path::PathBuf::from("input.it.srt"), language: "ita".into(), title: "Italiano".into(), forced: true },
         ];
         // Source has no audio and no embedded subs: the external sub is output stream 1.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &["-map".into(), "2:0".into()], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &ext, Some((0, 0)), true);
+        let args = super::remux_args(&ff, &combined, "input.mp4", &["-map".into(), "2:0".into()], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &ext, Some((0, 0)), true, &crate::stereo3d::Detection::off());
         let joined = args.join(" ");
         assert!(joined.contains("-i input.it.srt"), "external sub must be an extra input: {}", joined);
         assert!(joined.contains("-c:1 srt"), "mkv external sub must encode per-stream srt: {}", joined);
@@ -3008,10 +3020,43 @@ use std::sync::{Arc, Mutex};
         assert!(joined.contains("-disposition:s:0 forced"), "forced disposition: {}", joined);
 
         // Opus audio override appends -c:a opus and -b:a with the chosen bitrate.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "opus", 128000, &[], None, false);
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "opus", 128000, &[], None, false, &crate::stereo3d::Detection::off());
         let joined = args.join(" ");
         assert!(joined.contains("-c:a opus"), "opus remux must set -c:a opus: {}", joined);
         assert!(joined.contains("-b:a 128000"), "opus remux must set -b:a 128000: {}", joined);
+    }
+
+    #[test]
+    fn remux_args_propagate_3d_stereo_metadata_and_aspect() {
+        let ff = std::path::PathBuf::from("ffmpeg");
+        let combined = std::path::PathBuf::from("combined_video.mkv");
+
+        // SBS detection: stereo_mode=side_by_side_left on the output video stream.
+        let sbs = crate::stereo3d::Detection {
+            layout: crate::stereo3d::StereoLayout::Sbs, half: true,
+            sar: None, aspect: None, evidence: "test".into(),
+        };
+        let args = super::remux_args(&ff, &combined, "input.mkv", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false, &sbs);
+        let joined = args.join(" ");
+        // MKV carries the native StereoMode element: numeric value 1 = side-by-side.
+        assert!(joined.contains("-metadata:s:v:0 stereo_mode=1"), "SBS mkv remux must set the StereoMode element: {}", joined);
+        assert!(!joined.contains("-aspect "), "no -aspect when SAR is trivial: {}", joined);
+
+        // TAB detection with an anamorphic SAR: stereo_mode=top_bottom_left AND -aspect DAR.
+        let tab = crate::stereo3d::Detection {
+            layout: crate::stereo3d::StereoLayout::Tab, half: false,
+            sar: Some((4, 3)), aspect: Some("1.777778".into()), evidence: "test".into(),
+        };
+        let args = super::remux_args(&ff, &combined, "input.mkv", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0, &[], None, false, &tab);
+        let joined = args.join(" ");
+        assert!(joined.contains("-metadata:s:v:0 stereo_mode=top_bottom_left"), "TAB remux must set stereo_mode tag: {}", joined);
+        assert!(joined.contains("-aspect 1.777778"), "TAB remux must preserve the display aspect: {}", joined);
+
+        // 2D / off: neither flag appears.
+        let args = super::remux_args(&ff, &combined, "input.mkv", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false, &crate::stereo3d::Detection::off());
+        let joined = args.join(" ");
+        assert!(!joined.contains("stereo_mode"), "2D remux must not set stereo_mode: {}", joined);
+        assert!(!joined.contains("-aspect"), "2D remux must not set -aspect: {}", joined);
     }
 
     #[test]

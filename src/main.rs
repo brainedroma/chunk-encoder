@@ -20,6 +20,7 @@ mod ffmpeg;
 mod config;
 mod report;
 mod subtitles;
+mod stereo3d;
 mod embed;
 #[cfg(test)]
 mod test_utils;
@@ -249,6 +250,8 @@ struct SavedPrefs {
     save_log: bool,
     hide_ffmpeg_cmds: bool,
     audio_codec_idx: usize,
+    /// 3D stereoscopy mode: Auto / Off / SBS / TAB (persisted as "stereo_3d_mode").
+    stereo_3d: stereo3d::Stereo3dSetting,
 }
 
 /// Theme selection for the window. `Auto` follows the operating system's preferred color scheme at
@@ -307,6 +310,10 @@ fn load_settings() -> Option<SavedPrefs> {
         save_log: v.get("save_log").and_then(|x| x.as_bool()).unwrap_or(false),
         hide_ffmpeg_cmds: v.get("hide_ffmpeg_cmds").and_then(|x| x.as_bool()).unwrap_or(true),
         audio_codec_idx: v.get("audio_codec_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(AUDIO_CODEC_OPTIONS.len() - 1),
+        stereo_3d: v.get("stereo_3d_mode")
+            .and_then(|x| x.as_str())
+            .and_then(stereo3d::parse_stereo3d_arg)
+            .unwrap_or_default(),
     })
 }
 
@@ -331,6 +338,7 @@ fn save_settings(p: &SavedPrefs) {
         "save_log": p.save_log,
         "hide_ffmpeg_cmds": p.hide_ffmpeg_cmds,
         "audio_codec_idx": p.audio_codec_idx,
+        "stereo_3d_mode": serde_json::to_value(&p.stereo_3d).unwrap_or(serde_json::Value::String("auto".into())),
     });
     let _ = std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap_or_default());
 }
@@ -637,6 +645,8 @@ pub struct Av1App {
     hide_ffmpeg_cmds: bool,
     // Index into AUDIO_CODEC_OPTIONS for the non-video stream's remux codec.
     audio_codec_idx: usize,
+    // Index into stereo3d::STEREO_3D_LABELS for the 3D mode selection (Auto/Off/SBS/TAB).
+    stereo_3d_idx: usize,
     // Pending batch-directory dialog result, resolved on a background thread and polled each frame.
     batch_dir_dialog: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     // Render-path snapshots: cached copies read by draw_* via try_lock(), so the UI never blocks
@@ -679,17 +689,17 @@ impl Av1App {
         // Restore persisted UI settings from settings.json next to the executable (if present).
         let saved = load_settings();
         let (encoder_idx, format_idx, target_quality, film_grain_mode, film_grain_level, ten_bit, floor_enabled, floor_pct,
-            theme_mode, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, save_log, hide_ffmpeg_cmds, audio_codec_idx, saved_prefs) =
+            theme_mode, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, save_log, hide_ffmpeg_cmds, audio_codec_idx, stereo_3d, saved_prefs) =
             match saved {
                 Some(p) => {
                     let batch_output_dir = if p.batch_output_dir.is_empty() { None } else { Some(PathBuf::from(p.batch_output_dir.clone())) };
                     (p.encoder_idx, p.format_idx, p.target_quality, p.film_grain_mode, p.film_grain_level, p.ten_bit, p.floor_enabled,
                         p.floor_pct, p.theme_mode, p.preset_idx, p.workers,
-                        batch_output_dir, p.add_av1_suffix, p.skip_existing, p.save_log, p.hide_ffmpeg_cmds, p.audio_codec_idx, p,
+                        batch_output_dir, p.add_av1_suffix, p.skip_existing, p.save_log, p.hide_ffmpeg_cmds, p.audio_codec_idx, p.stereo_3d, p,
                     )
                 }
                 None => (
-                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, 0,
+                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, 0, stereo3d::Stereo3dSetting::Auto,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
@@ -709,9 +719,16 @@ impl Av1App {
                         save_log: false,
                         hide_ffmpeg_cmds: true,
                         audio_codec_idx: 0,
+                        stereo_3d: stereo3d::Stereo3dSetting::Auto,
                     },
                 ),
             };
+        let stereo_3d_idx = match stereo_3d {
+            stereo3d::Stereo3dSetting::Auto => 0,
+            stereo3d::Stereo3dSetting::Off => 1,
+            stereo3d::Stereo3dSetting::Sbs => 2,
+            stereo3d::Stereo3dSetting::Tab => 3,
+        };
         crate::ffmpeg::log_success(&log, format!(
             "Detected quality metric: {} ({}) — Ready",
             METRIC_LABELS[metric_idx],
@@ -767,6 +784,7 @@ impl Av1App {
             seek_lookback_s: chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
             hide_ffmpeg_cmds,
             audio_codec_idx,
+            stereo_3d_idx,
             batch_dir_dialog: None,
             saved_prefs,
             final_summary: None,
@@ -833,13 +851,19 @@ impl Av1App {
         let save_log = self.save_log;
         let seek_lookback_s = self.seek_lookback_s;
         let (audio_codec, audio_bitrate) = audio_codec_args(self.audio_codec_idx);
+        let stereo_3d = match self.stereo_3d_idx {
+            1 => stereo3d::Stereo3dSetting::Off,
+            2 => stereo3d::Stereo3dSetting::Sbs,
+            3 => stereo3d::Stereo3dSetting::Tab,
+            _ => stereo3d::Stereo3dSetting::Auto,
+        };
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
             let _ = embed::ffmpeg_path();
             let _ = embed::ffprobe_path();
             let progress_for_finish = Arc::clone(&progress);
-            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s, audio_codec, audio_bitrate);
+            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s, audio_codec, audio_bitrate, stereo_3d);
             // Persist the complete job log next to the output file when the option is enabled.
             if save_log { crate::ffmpeg::save_job_log(&log, &output); }
             {
@@ -1038,6 +1062,12 @@ impl Av1App {
         let seek_lookback_s = self.seek_lookback_s;
         let (audio_codec, audio_bitrate) = audio_codec_args(self.audio_codec_idx);
         let stop_after_current = Arc::clone(&self.stop_after_current);
+        let stereo_3d = match self.stereo_3d_idx {
+            1 => stereo3d::Stereo3dSetting::Off,
+            2 => stereo3d::Stereo3dSetting::Sbs,
+            3 => stereo3d::Stereo3dSetting::Tab,
+            _ => stereo3d::Stereo3dSetting::Auto,
+        };
         self.stop_after_current.store(false, Ordering::Relaxed);
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
@@ -1045,7 +1075,7 @@ impl Av1App {
                 run_queue_worker(
                     queue, log, progress, store, busy, cancelled, reg,
                     encoder_name, tq, frac, grain, ten_bit, backend, metric_label, workers, preset_idx,
-                    total_files, skip_existing, save_log, seek_lookback_s, stop_after_current, audio_codec, audio_bitrate,
+                    total_files, skip_existing, save_log, seek_lookback_s, stop_after_current, audio_codec, audio_bitrate, stereo_3d,
                 );
         });
         true
@@ -1097,6 +1127,12 @@ impl Av1App {
                 save_log: self.save_log,
                 hide_ffmpeg_cmds: self.hide_ffmpeg_cmds,
                 audio_codec_idx: self.audio_codec_idx,
+                stereo_3d: match self.stereo_3d_idx {
+                    1 => stereo3d::Stereo3dSetting::Off,
+                    2 => stereo3d::Stereo3dSetting::Sbs,
+                    3 => stereo3d::Stereo3dSetting::Tab,
+                    _ => stereo3d::Stereo3dSetting::Auto,
+                },
             };
             if self.saved_prefs != prefs {
                 self.saved_prefs = prefs;
@@ -1473,9 +1509,15 @@ impl Av1App {
                                 .on_hover_text("How the non-video stream is handled in the output: keep it as-is or re-encode to Opus at a fixed bitrate.");
                         });
                         g.end_row();
+                        // The 3D Mode dropdown occupies the slot directly beneath the
+                        // Format/Encoder/Audio block (second row, first column), keeping
+                        // the card a clean label/control grid without an empty gap row.
                         g.horizontal(|r| {
                             r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                            label_cell(r, OUTPUT_LABEL_W, "");
+                            label_cell(r, OUTPUT_LABEL_W, "3D Mode");
+                            egui::ComboBox::from_id_salt("Stereo3d")
+                                .show_index(r, &mut self.stereo_3d_idx, stereo3d::STEREO_3D_LABELS.len(), |i| RichText::new(stereo3d::STEREO_3D_LABELS[i]))
+                                .on_hover_text("3D stereoscopy. 'Auto' detects Side-by-Side / Top-and-Bottom packing from container tags, frame-packing side data or filename tokens and propagates stereo metadata so 3D TVs and VR players switch to 3D mode automatically.");
                         });
                         g.horizontal(|r| {
                             r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
@@ -2039,6 +2081,7 @@ fn run_queue_worker(
     stop_after_current: Arc<AtomicBool>,
     audio_codec: &str,
     audio_bitrate: u32,
+    stereo_3d: stereo3d::Stereo3dSetting,
 ) {
     loop {
         // Pick the next pending item (FIFO order), if any.
@@ -2078,7 +2121,7 @@ fn run_queue_worker(
         let res = engine::run_workflow(
             &input, &output, &encoder_name, target_quality, min_bitrate_fraction, grain, ten_bit, backend,
             &log, Arc::clone(&progress), workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s,
-            audio_codec, audio_bitrate,
+            audio_codec, audio_bitrate, stereo_3d,
         );
         // Persist this job's complete log next to its output file when the option is enabled.
         if save_log { crate::ffmpeg::save_job_log(&log, &output); }
@@ -2401,6 +2444,7 @@ mod tests {
             save_log: true,
             hide_ffmpeg_cmds: true,
             audio_codec_idx: 2,
+            stereo_3d: stereo3d::Stereo3dSetting::Sbs,
         };
         save_settings(&p);
         let loaded = load_settings().expect("settings.json not written");
@@ -2426,10 +2470,39 @@ mod tests {
         let loaded = load_settings().expect("should parse");
         assert!(loaded.add_av1_suffix, "legacy keep_av1_suffix key must be honored");
 
+        // The 3D mode setting round-trips through "stereo_3d_mode"; unknown values fall back to Auto.
+        let _ = std::fs::write(&path, "{\"stereo_3d_mode\": \"tab\"}");
+        let loaded = load_settings().expect("should parse");
+        assert_eq!(loaded.stereo_3d, stereo3d::Stereo3dSetting::Tab);
+        let _ = std::fs::write(&path, "{\"stereo_3d_mode\": \"bogus\"}");
+        let loaded = load_settings().expect("should parse");
+        assert_eq!(loaded.stereo_3d, stereo3d::Stereo3dSetting::Auto);
+        let _ = std::fs::write(&path, "{}");
+        let loaded = load_settings().expect("should parse");
+        assert_eq!(loaded.stereo_3d, stereo3d::Stereo3dSetting::Auto);
+
         // Garbage JSON degrades to None (defaults used).
         let _ = std::fs::write(&path, "not json");
         assert!(load_settings().is_none());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cli_stereo_3d_flag_parses_and_rejects() {
+        let ok = parse_cli_args(&["--stereo-3d".to_string(), "sbs".to_string()]).expect("parse failed");
+        assert_eq!(ok.stereo_3d.as_deref(), Some("sbs"));
+        let ok = parse_cli_args(&["--stereo-3d".to_string(), "TAB".to_string()]).expect("parse failed");
+        assert_eq!(ok.stereo_3d.as_deref(), Some("TAB"));
+        // The flag is recognized as a CLI flag so GUI initialization is bypassed.
+        assert!(is_cli_flag("--stereo-3d"));
+        // A missing value is an error.
+        assert!(parse_cli_args(&["--stereo-3d".to_string()]).is_err());
+        // The module-level parser accepts every documented value and rejects junk.
+        assert_eq!(stereo3d::parse_stereo3d_arg("auto"), Some(stereo3d::Stereo3dSetting::Auto));
+        assert_eq!(stereo3d::parse_stereo3d_arg("off"), Some(stereo3d::Stereo3dSetting::Off));
+        assert_eq!(stereo3d::parse_stereo3d_arg("sbs"), Some(stereo3d::Stereo3dSetting::Sbs));
+        assert_eq!(stereo3d::parse_stereo3d_arg("tab"), Some(stereo3d::Stereo3dSetting::Tab));
+        assert_eq!(stereo3d::parse_stereo3d_arg("nonsense"), None);
     }
 
     #[test]
@@ -2942,6 +3015,7 @@ struct CliOpts {
     ten_bit: Option<bool>,
     no_av1_suffix: bool,
     no_skip_existing: bool,
+    stereo_3d: Option<String>,
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
@@ -2962,6 +3036,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
         ten_bit: None,
         no_av1_suffix: false,
         no_skip_existing: false,
+        stereo_3d: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -3044,6 +3119,11 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
                     Err(_) => return Err(format!("invalid --film-grain '{}': expected an integer", args[i])),
                 }
             }
+            "--stereo-3d" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --stereo-3d".into()); }
+                opts.stereo_3d = Some(args[i].clone());
+            }
             "--8bit" => { opts.ten_bit = Some(false); }
             "--10bit" => { opts.ten_bit = Some(true); }
             "--no-av1-suffix" => { opts.no_av1_suffix = true; }
@@ -3092,6 +3172,8 @@ Options:
    --workers <auto|N>       Parallel workers: auto = resolution-aware default, or a fixed 1-8 (default: from settings.json)
    --film-grain <N>         Use a fixed film-grain level of N (0 disables, range 1..=35)
    --10bit / --8bit         Force 10-bit (yuv420p10le) or 8-bit (yuv420p) encoding
+    --stereo-3d <auto|off|sbs|tab>   3D stereoscopy: auto-detect or force SBS/TAB packing
+                           (propagates stereo_mode metadata + SAR/DAR to the output)
    --no-av1-suffix          Do not append the .av1 suffix to auto-generated output names
   --no-skip-existing       Re-encode even if the output file already exists
   -h, --help               Show this help and exit
@@ -3244,6 +3326,17 @@ fn run_cli(args: &[String]) -> i32 {
     }
     if opts.no_av1_suffix { app.add_av1_suffix = false; }
     if opts.no_skip_existing { app.skip_existing = false; }
+    if let Some(s) = &opts.stereo_3d {
+        match stereo3d::parse_stereo3d_arg(s) {
+            Some(m) => app.stereo_3d_idx = match m {
+                stereo3d::Stereo3dSetting::Auto => 0,
+                stereo3d::Stereo3dSetting::Off => 1,
+                stereo3d::Stereo3dSetting::Sbs => 2,
+                stereo3d::Stereo3dSetting::Tab => 3,
+            },
+            None => { eprintln!("[ERROR] invalid --stereo-3d '{}': expected auto/off/sbs/tab", s); return 1; }
+        }
+    }
 
     // Expand inputs: directories are scanned recursively, files are deduplicated by path.
     let expanded = expand_drop_paths(&opts.inputs);
@@ -3343,7 +3436,7 @@ fn is_cli_flag(a: &str) -> bool {
         "--cli" | "-h" | "--help" | "-i" | "--input" | "-o" | "--output" | "--resume"
             | "--format" | "--encoder" | "--preset" | "--target" | "--metric" | "--floor"
             | "--workers" | "--film-grain" | "--8bit" | "--10bit" | "--no-av1-suffix" | "--no-skip-existing"
-            | "--seek-lookback"
+            | "--seek-lookback" | "--stereo-3d"
     )
 }
 
