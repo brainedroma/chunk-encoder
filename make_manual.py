@@ -79,7 +79,8 @@ JSON_EXAMPLE = """{
   "skip_existing": true,
   "save_log": false,
   "hide_ffmpeg_cmds": true,
-  "audio_codec_idx": 0
+  "audio_codec_idx": 0,
+  "stereo_3d_mode": "auto"
 }"""
 
 # Each cell is one inseparable block: (kind, italian, english).

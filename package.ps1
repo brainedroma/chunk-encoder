@@ -162,28 +162,11 @@ if (Test-Path $vendorReadme) {
     Copy-Item $vendorReadme (Join-Path $LinuxStage "README-vendor.md") -Force
 }
 
-# Default settings.json (matches the app defaults when the file is absent).
-$defaultSettings = @{
-    format_idx = 0
-    encoder_idx = 0
-    preset_idx = 2
-    workers = 0
-    metric_idx = 0
-    target_quality = 94.0
-    film_grain_mode = "Auto"
-    film_grain_level = 8
-    ten_bit = $true
-    floor_enabled = $false
-    floor_pct = 60.0
-    theme = "auto"
-    batch_output_dir = ""
-    work_dir = ""
-    add_av1_suffix = $false
-    skip_existing = $true
-    audio_codec_idx = 0
-} | ConvertTo-Json
-Set-Content -Path (Join-Path $WinStage "settings.json") -Value $defaultSettings
-Set-Content -Path (Join-Path $LinuxStage "settings.json") -Value $defaultSettings
+# No bundled settings.json on purpose: when the file is absent the app falls back to the
+# exact code defaults (load_settings per-key defaults + DEFAULT_PRESET_IDX = Balanced+),
+# and writes its own settings.json next to the executable on the first settings change.
+# A bundled copy only ever drifts from the code (it once shipped preset_idx=2/Balanced
+# while the default had moved to Balanced+).
 
 # Ship the versioned user manuals and changelog inside every release zip; regenerate the
 # manuals if missing. make_manual.py reads the version from Cargo.toml (already bumped above)
