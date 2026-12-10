@@ -2,6 +2,18 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.93 (2026-12-10)
+
+### Added
+- **Automatic external audio track discovery and muxing.** New module `src/external_audio.rs` mirrors the external `.srt` subtitle workflow: audio files next to the source are auto-discovered by exact stem match (`Movie.mka`) or language/tag suffix match (`Movie.it.ac3`, `Movie.eng.dts`, `Movie.it.commentary.aac`) across the extensions `mka, ac3, eac3, dts, dtshd, aac, m4a, opus, ogg, flac, mp3, wav`, case-insensitively and sorted deterministically; the source file itself and unrelated audio files are ignored. Suffix tags are parsed with the same ISO-639-2 mapping as the subtitles (`it`→`ita`, `en`→`eng`, …; unknown → `und`) into a clean stream title (`"Italiano"`, `"English"`, `"Italiano (Commentary)"`), attached as `language`/`title` metadata on the output audio streams.
+- **Container/codec-aware muxing with fallback.** During the final remux each external audio file is passed as an extra `-i` input and mapped right after the embedded audio streams, honouring the Audio setting and the output container: **Copy** keeps compatible codecs (`aac`, `ac3`, `eac3`, `flac`, `opus`, `mp3`) in MKV, transcodes MP4-incompatible codecs (DTS/DTS-HD, raw PCM, …) to AAC for MP4/M4V via per-stream `-c:a:N aac`, and transcodes every external track to `libopus` 128k for WebM; **Opus 128k/96k** re-encodes embedded and external tracks alike with the global `-c:a opus -b:a`. The gradual remux fallback chain is preserved: a malformed/unreadable external audio file is attached only to the richest attempt, so it never fails the overall job. Discovered tracks are logged as `[AUDIO] external audio: …` and listed in the new `External Audio` section of `<name>_report.txt`.
+
+### Changed
+- **Versioned PDF manuals.** `make_manual.py` now writes `ChunkEncoder_Manual_v<VER>_IT.pdf` / `ChunkEncoder_Manual_v<VER>_EN.pdf` with the version read dynamically from `Cargo.toml` (cover `Version 0.93` / `Versione 0.93`, footers `ChunkEncoder v0.93 — N`) and removes stale older-version PDFs automatically; `package.ps1` bundles the versioned manuals into both release archives. Section 3 (*Join & remux* / *Giunzione e remux*) documents the external-audio auto-muxing, and the Report entry lists the new section.
+
+### Tests
+- New `external_audio` unit tests: discovery of exact and tagged files (`.mka`, `.it.ac3`, `.eng.dts`, `.it.commentary.aac`) with ignoring of unrelated files and of the source itself, language extraction and title generation, MP4 copy-safe codec classification, and remux argument generation across Copy/Opus and mkv/mp4/webm (including embedded-audio index shifts). A `chunk_encode` remux test asserts the extra inputs, metadata and per-container transcoding; the report test covers the `External Audio` section.
+
 ## v0.92 (2026-12-10)
 
 ### Added

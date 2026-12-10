@@ -185,15 +185,19 @@ $defaultSettings = @{
 Set-Content -Path (Join-Path $WinStage "settings.json") -Value $defaultSettings
 Set-Content -Path (Join-Path $LinuxStage "settings.json") -Value $defaultSettings
 
-# Ship the user manuals and changelog inside every release zip; regenerate the manuals if missing.
-if (-not (Test-Path (Join-Path $Root "manual-it.pdf")) -or -not (Test-Path (Join-Path $Root "manual-en.pdf"))) {
+# Ship the versioned user manuals and changelog inside every release zip; regenerate the
+# manuals if missing. make_manual.py reads the version from Cargo.toml (already bumped above)
+# and writes ChunkEncoder_Manual_v<VER>_IT.pdf / _EN.pdf, removing stale older-version PDFs.
+$ManualIt = Join-Path $Root ("ChunkEncoder_Manual_v{0}_IT.pdf" -f $displayVersion)
+$ManualEn = Join-Path $Root ("ChunkEncoder_Manual_v{0}_EN.pdf" -f $displayVersion)
+if (-not (Test-Path $ManualIt) -or -not (Test-Path $ManualEn)) {
     Write-Host "Regenerating user manuals via make_manual.py ..."
     python (Join-Path $Root "make_manual.py") 2>&1 | Out-Null
 }
-foreach ($m in @("manual-it.pdf", "manual-en.pdf")) {
-    if (-not (Test-Path (Join-Path $Root $m))) { throw "Manual not found after generation: $m" }
-    Copy-Item (Join-Path $Root $m) (Join-Path $WinStage $m) -Force
-    Copy-Item (Join-Path $Root $m) (Join-Path $LinuxStage $m) -Force
+foreach ($m in @($ManualIt, $ManualEn)) {
+    if (-not (Test-Path $m)) { throw "Manual not found after generation: $m" }
+    Copy-Item $m (Join-Path $WinStage (Split-Path -Leaf $m)) -Force
+    Copy-Item $m (Join-Path $LinuxStage (Split-Path -Leaf $m)) -Force
 }
 Copy-Item (Join-Path $Root "CHANGELOG.md") (Join-Path $WinStage "CHANGELOG.md") -Force
 Copy-Item (Join-Path $Root "CHANGELOG.md") (Join-Path $LinuxStage "CHANGELOG.md") -Force

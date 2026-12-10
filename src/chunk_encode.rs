@@ -1939,17 +1939,21 @@ fn concat_args(ff: &Path, list_path: &Path, combined: &Path) -> Vec<String> {
 /// starts at t=0 cleanly; `-start_at_zero` + `-max_interleave_delta 0` bound the interleave gap so
 /// the first frame is immediately playable, and `-movflags +faststart` writes the moov atom up
 /// front for MP4/MOV output.
-fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &str, hdr: &crate::ffmpeg::HdrMetadata, output: &str, audio_codec: &str, audio_bitrate: u32, ext_subs: &[crate::subtitles::ExternalSubtitle], src_stream_counts: Option<(usize, usize)>, ext_inputs: bool, stereo: &crate::stereo3d::Detection) -> Vec<String> {
+fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &str, hdr: &crate::ffmpeg::HdrMetadata, output: &str, audio_codec: &str, audio_bitrate: u32, ext_subs: &[crate::subtitles::ExternalSubtitle], src_stream_counts: Option<(usize, usize)>, ext_inputs: bool, stereo: &crate::stereo3d::Detection, ext_audios: &[crate::external_audio::ExternalAudio], ext_audio_copy_safe: &[bool]) -> Vec<String> {
     let mut args: Vec<String> = vec![
         ff.to_string_lossy().into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
         "-y".into(),
         "-i".into(), combined.display().to_string(),
         "-i".into(), input.to_string(),
     ];
-    // External .srt inputs follow the source, and only on the attempt that maps them: an
-    // unopenable .srt would otherwise fail every attempt. ALL inputs must precede any
-    // -map/option: an option placed between two -i flags is parsed as belonging to the next input.
+    // External audio and .srt inputs follow the source, and only on the attempt that maps
+    // them: an unopenable file would otherwise fail every attempt. ALL inputs must precede
+    // any -map/option: an option placed between two -i flags is parsed as belonging to the
+    // next input. External audio inputs come first (input index 2+j), then the subtitles.
     if ext_inputs {
+        for a in ext_audios {
+            args.extend(["-i".into(), a.path.display().to_string()]);
+        }
         for s in ext_subs {
             args.extend(["-i".into(), s.path.display().to_string()]);
         }
@@ -1997,15 +2001,22 @@ fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &st
     }
     // External subtitle metadata/disposition (and, for MKV where the global `-c copy` would
     // otherwise try to copy raw SRT, an explicit per-stream SRT encode). Output stream 0 is the
-    // mapped video; audio then subtitle streams of the source follow, so the first external
-    // subtitle lands at output index 1 + audio_count + embedded_count.
+    // mapped video; embedded audio, then the external audio tracks, then the embedded subtitles
+    // follow, so the first external subtitle lands at output index 1 + audio + ext_audio + embedded_count.
     if ext_inputs && !ext_subs.is_empty() {
         if let Some(codec) = crate::subtitles::subtitle_codec_for_container(ext) {
-            let out_base = src_stream_counts.map(|(a, s)| 1 + a + s).unwrap_or(0);
+            let out_base = src_stream_counts.map(|(a, s)| 1 + a + ext_audios.len() + s).unwrap_or(0);
             args.extend(crate::subtitles::external_sub_args(
                 ext_subs, out_base, codec, ext == "mkv", src_stream_counts.map(|(_, s)| s),
             ));
         }
+    }
+    // External audio metadata + container/codec-aware transcoding (MP4: AAC for the codecs it
+    // cannot store; WebM: libopus; MKV/Opus modes: nothing beyond the global audio handling).
+    if ext_inputs && !ext_audios.is_empty() {
+        args.extend(crate::external_audio::external_audio_args(
+            ext_audios, ext_audio_copy_safe, ext, audio_codec, src_stream_counts.map(|(a, _)| a),
+        ));
     }
     // 3D stereoscopy metadata: propagate the stereo_mode tag on the output video stream
     // (MKV/WebM carry the native StereoMode element, MP4/M4V the descriptive string) and
@@ -2060,19 +2071,52 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
         ));
         Vec::new()
     };
+    // External audio files next to the source are auto-discovered exactly like the external
+    // .srt subtitles and muxed as extra audio inputs right after the embedded audio streams.
+    // Empty files are dropped up front (ffmpeg fails to OPEN them); the container/codec
+    // compatibility is handled per-stream in remux_args/external_audio_args.
+    let all_ext_audio: Vec<crate::external_audio::ExternalAudio> = crate::external_audio::discover_external_audio(std::path::Path::new(input))
+        .into_iter()
+        .filter(|a| {
+            let non_empty = fs::metadata(&a.path).map(|m| m.len() > 0).unwrap_or(false);
+            if !non_empty {
+                crate::ffmpeg::log_push(log, format!("[AUDIO] skipping empty audio file: {}", a.path.display()));
+            }
+            non_empty
+        })
+        .collect();
+    for a in &all_ext_audio {
+        crate::ffmpeg::log_push(log, format!(
+            "[AUDIO] external audio: {} (language={}, title={})",
+            a.path.display(), a.language, a.title
+        ));
+    }
+    // MP4/MOV copy mode: probe each external file's audio codec; anything MP4 cannot store
+    // (dts/dca, raw PCM, ...) is transcoded to AAC instead of failing the remux header write.
+    // Other containers/modes need no probing (WebM always transcodes; MKV/Opus copy/encode all).
+    let ext_audio_copy_safe: Vec<bool> = if audio_codec == "copy" && matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+        all_ext_audio.iter().map(|a| {
+            let codec = crate::external_audio::probe_audio_codec(&a.path, log, cancelled, registry);
+            crate::external_audio::mp4_copy_safe(codec.as_deref().unwrap_or("unknown"))
+        }).collect()
+    } else {
+        vec![true; all_ext_audio.len()]
+    };
+
     // OUTPUT stream indexes for per-stream codec/metadata/disposition depend on how many audio
     // and subtitle streams the source already carries; probe them once (None -> metadata skipped).
-    let src_stream_counts = if ext_subs.is_empty() {
+    let src_stream_counts = if ext_subs.is_empty() && all_ext_audio.is_empty() {
         None
     } else {
         crate::subtitles::probe_stream_type_counts(input, log, cancelled, registry)
     };
 
     // Candidate stream maps, richest first; run until one succeeds. The richest attempt also
-    // maps every external subtitle right after the embedded ones. The external inputs are passed
-    // ONLY to that attempt: a malformed .srt fails at input-open time, so attaching it to the
-    // fallback attempts too would make them fail as well — instead they degrade to the
-    // embedded-only / audio-only / video-only chains without ever touching the bad file.
+    // maps every external audio track right after the embedded audio and every external
+    // subtitle after the embedded ones. The external inputs are passed ONLY to that attempt:
+    // a malformed file fails at input-open time, so attaching it to the fallback attempts too
+    // would make them fail as well — instead they degrade to the embedded-only / audio-only /
+    // video-only chains without ever touching the bad file.
     let mut candidates: Vec<Vec<String>> = vec![
         vec!["-map".into(), "1:a?".into(), "-map".into(), "1:s?".into(), "-map".into(), "1:t?".into(), "-map_chapters".into(), "1".into()],
         vec!["-map".into(), "1:a?".into(), "-map".into(), "1:s?".into(), "-map_chapters".into(), "1".into()],
@@ -2080,16 +2124,25 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
         vec!["-map_chapters".into(), "1".into()],
         Vec::new(),
     ];
+    let ea = all_ext_audio.len();
+    if ea > 0 {
+        // External audio inputs follow the combined (0) and source (1) inputs; map each one
+        // right after the embedded audio streams (candidate[0] order: video, embedded audio,
+        // external audio, embedded subs, chapters, external subs).
+        for j in 0..ea {
+            candidates[0].extend(["-map".into(), format!("{}:a", 2 + j)]);
+        }
+    }
     if !ext_subs.is_empty() {
-        // External subtitle inputs follow the combined (0) and source (1) inputs.
+        // External subtitle inputs follow the external audio inputs.
         for j in 0..ext_subs.len() {
-            candidates[0].extend(["-map".into(), format!("{}:0", 2 + j)]);
+            candidates[0].extend(["-map".into(), format!("{}:0", 2 + ea + j)]);
         }
     }
 
     for (ci, maps) in candidates.iter().enumerate() {
-        let ext_inputs = !ext_subs.is_empty() && ci == 0;
-        let args = remux_args(&ff, combined, input, maps, &ext, hdr, output, audio_codec, audio_bitrate, &ext_subs, src_stream_counts, ext_inputs, stereo);
+        let ext_inputs = ci == 0 && (!ext_subs.is_empty() || !all_ext_audio.is_empty());
+        let args = remux_args(&ff, combined, input, maps, &ext, hdr, output, audio_codec, audio_bitrate, &ext_subs, src_stream_counts, ext_inputs, stereo, &all_ext_audio, &ext_audio_copy_safe);
         if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { return false; } }
         let (ok, _stdout, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
         if ok && file_non_empty(output) {
@@ -2989,7 +3042,7 @@ use std::sync::{Arc, Mutex};
         let ff = std::path::PathBuf::from("ffmpeg");
         let combined = std::path::PathBuf::from("combined_video.mkv");
         // MP4 output forces the mp4 muxer (no explicit -f) plus mov_text subtitle conversion.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0, &[], None, false, &crate::stereo3d::Detection::off());
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0, &[], None, false, &crate::stereo3d::Detection::off(), &[], &[]);
         let joined = args.join(" ");
         assert!(joined.contains("-avoid_negative_ts"), "remux must set -avoid_negative_ts: {}", joined);
         assert!(joined.contains("make_zero"), "remux must set make_zero: {}", joined);
@@ -3001,7 +3054,7 @@ use std::sync::{Arc, Mutex};
         assert!(joined.contains("+faststart"), "mp4 remux must set -movflags +faststart: {}", joined);
 
         // MKV output forces the matroska muxer and skips subtitle conversion.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false, &crate::stereo3d::Detection::off());
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false, &crate::stereo3d::Detection::off(), &[], &[]);
         let joined = args.join(" ");
         assert!(joined.contains("matroska"), "mkv remux must force matroska muxer: {}", joined);
         assert!(!joined.contains("mov_text"), "mkv remux must not convert to mov_text: {}", joined);
@@ -3013,7 +3066,7 @@ use std::sync::{Arc, Mutex};
             crate::subtitles::ExternalSubtitle { path: std::path::PathBuf::from("input.it.srt"), language: "ita".into(), title: "Italiano".into(), forced: true },
         ];
         // Source has no audio and no embedded subs: the external sub is output stream 1.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &["-map".into(), "2:0".into()], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &ext, Some((0, 0)), true, &crate::stereo3d::Detection::off());
+        let args = super::remux_args(&ff, &combined, "input.mp4", &["-map".into(), "2:0".into()], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &ext, Some((0, 0)), true, &crate::stereo3d::Detection::off(), &[], &[]);
         let joined = args.join(" ");
         assert!(joined.contains("-i input.it.srt"), "external sub must be an extra input: {}", joined);
         assert!(joined.contains("-c:1 srt"), "mkv external sub must encode per-stream srt: {}", joined);
@@ -3022,10 +3075,51 @@ use std::sync::{Arc, Mutex};
         assert!(joined.contains("-disposition:s:0 forced"), "forced disposition: {}", joined);
 
         // Opus audio override appends -c:a opus and -b:a with the chosen bitrate.
-        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "opus", 128000, &[], None, false, &crate::stereo3d::Detection::off());
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "opus", 128000, &[], None, false, &crate::stereo3d::Detection::off(), &[], &[]);
         let joined = args.join(" ");
         assert!(joined.contains("-c:a opus"), "opus remux must set -c:a opus: {}", joined);
         assert!(joined.contains("-b:a 128000"), "opus remux must set -b:a 128000: {}", joined);
+    }
+
+    #[test]
+    fn remux_args_attach_external_audio_with_container_aware_transcode() {
+        let ff = std::path::PathBuf::from("ffmpeg");
+        let combined = std::path::PathBuf::from("combined_video.mkv");
+        let audios = vec![
+            crate::external_audio::ExternalAudio { path: std::path::PathBuf::from("input.it.ac3"), language: "ita".into(), title: "Italiano".into() },
+            crate::external_audio::ExternalAudio { path: std::path::PathBuf::from("input.eng.dts"), language: "eng".into(), title: "English".into() },
+        ];
+        // MKV copy: both inputs are attached and the global -c copy carries them; only
+        // language/title metadata is added (after the 1 embedded audio stream).
+        let args = super::remux_args(&ff, &combined, "input.mp4", &["-map".into(), "1:a?".into(), "-map".into(), "2:a".into(), "-map".into(), "3:a".into()], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], Some((1, 0)), true, &crate::stereo3d::Detection::off(), &audios, &[true, false]);
+        let joined = args.join(" ");
+        assert!(joined.contains("-i input.it.ac3"), "external audio must be an extra input: {}", joined);
+        assert!(joined.contains("-i input.eng.dts"), "second external audio must be an extra input: {}", joined);
+        assert!(joined.contains("-metadata:s:a:1 language=ita"), "external audio metadata after embedded: {}", joined);
+        assert!(joined.contains("-metadata:s:a:2 title=English"), "second external audio title: {}", joined);
+        assert!(!joined.contains("-c:a:"), "mkv copy needs no per-stream audio codec: {}", joined);
+
+        // MP4 copy with 1 embedded audio: the dts track (not copy-safe) is transcoded to AAC
+        // at global output index 1+1+1=3; the copy-safe ac3 track stays on the global copy.
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0, &[], Some((1, 0)), true, &crate::stereo3d::Detection::off(), &audios, &[true, false]);
+        let joined = args.join(" ");
+        assert!(joined.contains("-c:a:3 aac"), "dts must be transcoded to AAC at the shifted index: {}", joined);
+        assert!(!joined.contains("-c:a:2 "), "ac3 is copy-safe and must not be re-encoded: {}", joined);
+
+        // WebM copy: every external track is transcoded to libopus 128k.
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "webm", &crate::ffmpeg::HdrMetadata::default(), "out.webm", "copy", 0, &[], Some((0, 0)), true, &crate::stereo3d::Detection::off(), &audios, &[true, true]);
+        let joined = args.join(" ");
+        assert!(joined.contains("-c:a:1 libopus"), "webm must transcode track 0: {}", joined);
+        assert!(joined.contains("-b:a:1 128k"), "webm transcode bitrate: {}", joined);
+        assert!(joined.contains("-c:a:2 libopus"), "webm must transcode track 1: {}", joined);
+
+        // Opus mode: the global -c:a opus -b:a re-encodes the external tracks too; only the
+        // metadata is added, no per-stream codec.
+        let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "opus", 128000, &[], Some((0, 0)), true, &crate::stereo3d::Detection::off(), &audios, &[true, true]);
+        let joined = args.join(" ");
+        assert!(joined.contains("-c:a opus"), "global opus override applies: {}", joined);
+        assert!(joined.contains("-metadata:s:a:0 language=ita"), "opus mode keeps the metadata: {}", joined);
+        assert!(!joined.contains("-c:a:"), "no per-stream audio codec in opus mode: {}", joined);
     }
 
     #[test]
@@ -3038,7 +3132,7 @@ use std::sync::{Arc, Mutex};
             layout: crate::stereo3d::StereoLayout::Sbs, half: true,
             sar: None, aspect: None, evidence: "test".into(),
         };
-        let args = super::remux_args(&ff, &combined, "input.mkv", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false, &sbs);
+        let args = super::remux_args(&ff, &combined, "input.mkv", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false, &sbs, &[], &[]);
         let joined = args.join(" ");
         // MKV carries the native StereoMode element: numeric value 1 = side-by-side.
         assert!(joined.contains("-metadata:s:v:0 stereo_mode=1"), "SBS mkv remux must set the StereoMode element: {}", joined);
@@ -3049,13 +3143,13 @@ use std::sync::{Arc, Mutex};
             layout: crate::stereo3d::StereoLayout::Tab, half: false,
             sar: Some((4, 3)), aspect: Some("1.777778".into()), evidence: "test".into(),
         };
-        let args = super::remux_args(&ff, &combined, "input.mkv", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0, &[], None, false, &tab);
+        let args = super::remux_args(&ff, &combined, "input.mkv", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0, &[], None, false, &tab, &[], &[]);
         let joined = args.join(" ");
         assert!(joined.contains("-metadata:s:v:0 stereo_mode=top_bottom_left"), "TAB remux must set stereo_mode tag: {}", joined);
         assert!(joined.contains("-aspect 1.777778"), "TAB remux must preserve the display aspect: {}", joined);
 
         // 2D / off: neither flag appears.
-        let args = super::remux_args(&ff, &combined, "input.mkv", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false, &crate::stereo3d::Detection::off());
+        let args = super::remux_args(&ff, &combined, "input.mkv", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false, &crate::stereo3d::Detection::off(), &[], &[]);
         let joined = args.join(" ");
         assert!(!joined.contains("stereo_mode"), "2D remux must not set stereo_mode: {}", joined);
         assert!(!joined.contains("-aspect"), "2D remux must not set -aspect: {}", joined);
@@ -3072,7 +3166,7 @@ use std::sync::{Arc, Mutex};
         };
         let ff = std::path::PathBuf::from("ffmpeg");
         let combined = std::path::PathBuf::from("combined.mkv");
-        let args = super::remux_args(&ff, &combined, "in.mkv", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false, &det);
+        let args = super::remux_args(&ff, &combined, "in.mkv", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false, &det, &[], &[]);
         let joined = args.join(" ");
         assert!(joined.contains("-metadata:s:v:0 stereo_mode=1"), "MVC SBS remux must set the StereoMode element: {}", joined);
         assert!(joined.contains("-aspect 1.777778"), "MVC remux must preserve the 16:9 display aspect: {}", joined);

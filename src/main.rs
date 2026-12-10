@@ -20,6 +20,7 @@ mod ffmpeg;
 mod config;
 mod report;
 mod subtitles;
+mod external_audio;
 mod stereo3d;
 mod mvc;
 mod embed;

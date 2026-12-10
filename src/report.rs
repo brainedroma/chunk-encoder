@@ -30,6 +30,16 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
         }
     }
 
+    // External audio files auto-discovered next to the source and muxed into the output.
+    s.push_str("--- External Audio ---\n");
+    if result.external_audio.is_empty() {
+        s.push_str("  (none discovered)\n");
+    } else {
+        for audio in &result.external_audio {
+            s.push_str(&format!("  {}\n", audio));
+        }
+    }
+
     // Effective job settings actually applied to this run.
     s.push_str("--- Settings ---\n");
     s.push_str(&format!("  Ten-bit: {}\n", if result.ten_bit { "Yes" } else { "No" }));
@@ -253,6 +263,9 @@ mod tests {
             external_subtitles: vec![
                 "Movie.it.srt [language=ita, title=Italiano]".into(),
             ],
+            external_audio: vec![
+                "Movie.it.mka [language=ita, title=Italiano]".into(),
+            ],
             stereo_3d: "Off (2D)".into(),
         }
     }
@@ -293,6 +306,9 @@ mod tests {
         // External subtitle section lists the discovered .srt files.
         assert!(content.contains("--- External Subtitles ---"), "missing external subtitle section");
         assert!(content.contains("Movie.it.srt [language=ita, title=Italiano]"), "missing external subtitle entry");
+        // External audio section lists the discovered audio files.
+        assert!(content.contains("--- External Audio ---"), "missing external audio section");
+        assert!(content.contains("Movie.it.mka [language=ita, title=Italiano]"), "missing external audio entry");
         let _ = std::fs::remove_file(&path);
     }
 

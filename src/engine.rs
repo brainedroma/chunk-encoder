@@ -53,6 +53,8 @@ pub struct EngineResult {
     pub chunks: Vec<crate::chunk_encode::ChunkOutcome>,
     /// Human-readable descriptions of the external .srt subtitles discovered next to the source.
     pub external_subtitles: Vec<String>,
+    /// Human-readable descriptions of the external audio files discovered next to the source.
+    pub external_audio: Vec<String>,
     /// Human-readable 3D stereoscopy detection/applied label (e.g. "SBS (Half-SBS, ...)").
     pub stereo_3d: String,
 }
@@ -164,6 +166,7 @@ pub fn run_workflow(
             elapsed_seconds: start.elapsed().as_secs_f64(),
             chunks: vec![],
             external_subtitles: vec![],
+            external_audio: vec![],
             stereo_3d: "Off (2D)".to_string(),
         };
         let out_p = std::path::PathBuf::from(output);
@@ -381,10 +384,14 @@ pub fn run_workflow(
     let input_size_bytes = src.as_ref().map(|s| s.size_bytes).unwrap_or_else(|| std::fs::metadata(input).map(|m| m.len()).unwrap_or(0));
     let elapsed_seconds = start.elapsed().as_secs_f64();
     let audio_codec_label = if audio_codec.to_lowercase() == "copy" { "Copy".into() } else { format!("Opus {}k", audio_bitrate / 1000) };
-    // External .srt subtitles discovered next to the source (listed in the report).
+    // External .srt subtitles and audio files discovered next to the source (listed in the report).
     let external_subtitles = crate::subtitles::discover_external_subtitles(std::path::Path::new(input))
         .into_iter()
         .map(|s| format!("{} [language={}, title={}{}]", s.path.display(), s.language, s.title, if s.forced { " (forced)" } else { "" }))
+        .collect();
+    let external_audio = crate::external_audio::discover_external_audio(std::path::Path::new(input))
+        .into_iter()
+        .map(|a| format!("{} [language={}, title={}]", a.path.display(), a.language, a.title))
         .collect();
 
     let mut result = EngineResult {
@@ -412,6 +419,7 @@ pub fn run_workflow(
         elapsed_seconds,
         chunks,
         external_subtitles,
+        external_audio,
         stereo_3d: stereo.label(),
     };
     result.passes = passes;

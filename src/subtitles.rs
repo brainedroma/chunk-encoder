@@ -35,7 +35,7 @@ const TWO_TO_THREE: [(&str, &str); 12] = [
 ];
 
 /// 3-letter codes accepted verbatim as language tags (ISO-639-2 T/B variants plus extras).
-const KNOWN_THREE: [&str; 34] = [
+pub(crate) const KNOWN_THREE: [&str; 34] = [
     "ita", "eng", "spa", "fre", "fra", "ger", "deu", "por", "jpn", "kor", "chi", "zho",
     "rus", "dut", "nld", "pol", "tur", "swe", "nor", "dan", "fin", "ell", "gre", "heb",
     "ara", "hin", "tha", "ces", "cze", "hun", "ron", "srp", "hrv", "ukr",
@@ -61,7 +61,7 @@ pub fn language_title(code: &str) -> &'static str {
 }
 
 /// Map a 2-letter code to its ISO-639-2 3-letter equivalent, if known.
-fn two_letter_to_three(code: &str) -> Option<&'static str> {
+pub(crate) fn two_letter_to_three(code: &str) -> Option<&'static str> {
     TWO_TO_THREE.iter().find(|(a, _)| *a == code).map(|(_, b)| *b)
 }
 
