@@ -2,6 +2,19 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.92 (2026-12-10)
+
+### Added
+- **Blu-ray 3D (H.264 MVC) support via a bundled `vendor/` decoder.** New module `src/mvc.rs` detects multiview sources at the probe stage — H.264 with the `Stereo High` / `Multiview High` profile (MakeMKV/BD 3D rips), a `views` stream field >= 2, an MKV `stereo_mode` tag, or a `.ssif` file name (`.m2ts` with a 3D filename token also counts). When an MVC source is found and `3D Mode` is `Auto`/`SBS`/`TAB`, both views are decoded with the bundled decoder and stacked into **Full-SBS** (`3840x1080`, SAR 1:2 for a 1080p base view) or **Full-TAB** (`1920x2160`, SAR 2:1) so the exact 16:9 DAR is preserved; the stacked intermediate then runs through the standard scene-by-scene closed-loop AV1 encoding and VMAF/XPSNR/SSIM verification with identical geometry, and the final remux propagates `stereo_mode` (MKV/WebM StereoMode element 1/3, MP4/M4V the descriptive string) plus `-aspect`. With `3D Mode = Off` the dependent eye is skipped (logged) and the 2D base view is encoded normally. Audio, subtitles and chapters keep coming from the original source even when the video input is the stacked intermediate.
+- **Bundled reference MVC decoder.** `vendor/ldecod` (Linux ELF) and `vendor/ldecod.exe` (Windows PE) are the official open-source ITU-T H.264/MVC reference decoder (JM 19.0, Fraunhofer HHI), built by `vendor/build_mvc_decoder.sh` (native gcc + mingw-w64 cross-compiler in WSL Debian; the script patches three upstream portability issues: `-fcommon` for duplicate `ColorComponent` symbols, the `intptr_t` typedef guard in `win32.h`, and a `Winsock2.h` case-alias shim). Faster drop-in decoders are honoured when present, in priority order `FRIMDecode64.exe` / `FRIMDecode.exe` → `sample_decode` → `ldecod.exe` / `ldecod`, resolved from `vendor/` next to the executable, the packaged `bin/`, or the source-tree `vendor/` (development runs). `vendor/README.md` documents the bundle, the alternatives and the licenses; `package.ps1` now copies the decoders and the README into both the Windows and Linux release packages.
+- **Clear runtime error when no decoder is bundled:** an MVC source without any `vendor/`/`bin/` decoder fails the job with a message listing the expected binaries, pointing at `vendor/README.md` / `vendor/build_mvc_decoder.sh`, and suggesting the `3D Mode = Off` fallback.
+
+### Tests
+- New `mvc` unit tests: MVC detection from profile / `views` / `stereo_mode` tag / `.ssif` (plus negative cases for plain H.264/HEVC and broken JSON), vendor-decoder priority resolution across `vendor/` and `bin/`, Full-SBS / Full-TAB geometry and SAR/DAR calculation (both restore the 16:9 DAR), and a remux argument test asserting the StereoMode element and `-aspect` for an MVC-stacked source.
+
+### Docs
+- Both user manuals (IT/EN) gain a "Blu-ray 3D (MVC)" entry covering detection, the bundled decoders and their priority order, the stacking geometry/SAR, the `3D Mode = Off` fallback and the rebuild script; PDFs regenerated for v0.92.
+
 ## v0.91 (2026-12-10)
 
 ### Added

@@ -105,10 +105,86 @@ pub fn run_workflow(
     // Probe HDR (PQ/HLG) colorimetry so we can force 10-bit and propagate metadata downstream.
     let hdr = ffmpeg::probe_hdr(input, log, cancelled, registry);
 
+    // Blu-ray 3D (H.264 MVC): when the source carries multiview video and 3D is not off,
+    // decode both views with the bundled vendor/ decoder and stack them into Full-SBS /
+    // Full-TAB geometry. The stacked intermediate becomes the video input of the pipeline;
+    // audio/subtitles/chapters keep coming from the original source (`audio_src`).
+    let mvc = crate::mvc::probe_mvc(input, log, cancelled, registry);
+    let mut video_input: String = input.to_string();
+    let mut mvc_err: Option<String> = None;
+    if mvc.is_mvc && stereo_3d != crate::stereo3d::Stereo3dSetting::Off {
+        match crate::mvc::find_vendor_decoder(&embed::exe_dir()) {
+            None => mvc_err = Some(format!(
+                "MVC 3D source detected ({}) but no 3D decoder was found in vendor/ or bin/ — expected one of {} (see vendor/README.md, or run vendor/build_mvc_decoder.sh), or set 3D Mode = Off to encode the 2D base view only",
+                mvc.evidence,
+                crate::mvc::VENDOR_DECODER_PRIORITY.join(", ")
+            )),
+            Some(dec) => {
+                let (bw, bh) = src.as_ref().map(|s| (s.width, s.height)).unwrap_or((0, 0));
+                if bw == 0 || bh == 0 {
+                    mvc_err = Some("MVC source detected but the source dimensions are unknown".to_string());
+                } else {
+                    match crate::mvc::prepare_stacked(input, output, bw, bh, stereo_3d, &dec, log, cancelled, registry) {
+                        Ok(p) => video_input = p.to_string_lossy().into_owned(),
+                        Err(e) => mvc_err = Some(e),
+                    }
+                }
+            }
+        }
+    } else if mvc.is_mvc {
+        crate::ffmpeg::log_push(log, format!(
+            "[MVC] 3D Mode = Off — dependent eye skipped, encoding the 2D base view ({})",
+            mvc.evidence
+        ));
+    }
+    if let Some(e) = &mvc_err {
+        crate::ffmpeg::log_error(log, format!("[MVC] {}", e));
+        let mut result = EngineResult {
+            input: input.to_string(),
+            output: output.to_string(),
+            encoder: encoder_in.to_string(),
+            source: src.clone(),
+            distribution: vec![],
+            final_requested_bps: target_quality,
+            final_actual_bps: 0.0,
+            quality: QualityMetrics { metric: backend.to_string(), mean: 0.0, percentile5: 0.0 },
+            num_passes: 0,
+            passes: vec![],
+            report_path: std::path::PathBuf::new(),
+            error: Some(e.clone()),
+            scene_crf: vec![],
+            preset: crate::config::preset_label(preset_idx).to_string(),
+            ten_bit,
+            film_grain_mode,
+            audio_codec_label: if audio_codec.to_lowercase() == "copy" { "Copy".into() } else { format!("Opus {}k", audio_bitrate / 1000) },
+            workers: 0,
+            min_bitrate_fraction,
+            output_size_bytes: 0,
+            input_size_bytes: src.as_ref().map(|s| s.size_bytes).unwrap_or(0),
+            elapsed_seconds: start.elapsed().as_secs_f64(),
+            chunks: vec![],
+            external_subtitles: vec![],
+            stereo_3d: "Off (2D)".to_string(),
+        };
+        let out_p = std::path::PathBuf::from(output);
+        let parent = out_p.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let fname = out_p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+        let report_name = if let Some(ext) = out_p.extension() {
+            let stem = fname.trim_end_matches(&format!(".{}", ext.to_string_lossy()));
+            format!("{}_report.txt", stem)
+        } else {
+            format!("{}_report.txt", fname)
+        };
+        let report_path = parent.join(report_name);
+        result.report_path = report_path.clone();
+        crate::report::generate_report(&result, &report_path).ok();
+        return result;
+    }
+
     // 3D stereoscopy detection (SBS/TAB). The packed frame geometry is untouched by the
     // encode pipeline (no scaling anywhere), so reference and encoded chunks stay identical;
     // only the remux metadata (stereo_mode tag + SAR/DAR) is propagated downstream.
-    let stereo = crate::stereo3d::probe_stereo3d(input, log, cancelled, registry, stereo_3d);
+    let stereo = crate::stereo3d::probe_stereo3d(&video_input, log, cancelled, registry, stereo_3d);
     if stereo.layout != crate::stereo3d::StereoLayout::None {
         crate::ffmpeg::log_push(log, format!("[3D] {}", stereo.label()));
     }
@@ -192,7 +268,7 @@ pub fn run_workflow(
         scene_crf.push(crf);
         crate::ffmpeg::log_push(log, "[PHASE] Encoding entire file".to_string());
         { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding entire file".into(); }
-        let ok = chunk_encode::encode_whole_file(input, output, &encoder, crf, log, cancelled, registry, ten_bit, &hdr, &preset_args, 0, audio_codec, audio_bitrate, &stereo);
+        let ok = chunk_encode::encode_whole_file(&video_input, input, output, &encoder, crf, log, cancelled, registry, ten_bit, &hdr, &preset_args, 0, audio_codec, audio_bitrate, &stereo);
         if ok {
             ok_passes += 1;
         }
@@ -238,7 +314,7 @@ pub fn run_workflow(
          crate::ffmpeg::log_push(log, "[PHASE] Encoding & checking scenes".to_string());
          { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding & checking scenes".into(); }
             let res = chunk_encode::run_chunked(
-                input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s, audio_codec, audio_bitrate, &stereo,
+                &video_input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s, audio_codec, audio_bitrate, &stereo, input,
             );
         if res.ok {
             ok_passes += 1;
@@ -269,6 +345,12 @@ pub fn run_workflow(
     // Surface hard failures so the GUI reports an error instead of only writing a report file.
     let output_exists = std::fs::metadata(output).is_ok();
     let success = ok_passes > 0 && output_exists;
+    // The MVC stacking workdir is a build artifact: drop it once the output is complete.
+    if success && video_input != input {
+        if let Some(p) = std::path::Path::new(&video_input).parent() {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
     if !success {
         // A mid-run Cancel produces no final output by design: pin the bar at the fraction reached
         // and report cancellation instead of a hard error or a jump to 100%.

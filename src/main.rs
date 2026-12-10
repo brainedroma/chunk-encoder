@@ -21,6 +21,7 @@ mod config;
 mod report;
 mod subtitles;
 mod stereo3d;
+mod mvc;
 mod embed;
 #[cfg(test)]
 mod test_utils;

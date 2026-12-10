@@ -146,6 +146,21 @@ foreach ($name in @("ffmpeg", "ffprobe")) {
     $src = Join-Path $VendorDir $name
     if (Test-Path $src) { Copy-Item $src (Join-Path $LinuxBin $name) -Force }
 }
+# Bundle the 3D (MVC) decoders and their README into both packages so Blu-ray 3D sources
+# work out of the box (runtime resolution order lives in src/mvc.rs).
+foreach ($name in @("FRIMDecode64.exe", "FRIMDecode.exe", "sample_decode.exe", "ldecod.exe")) {
+    $src = Join-Path $VendorDir $name
+    if (Test-Path $src) { Copy-Item $src (Join-Path $WinBin $name) -Force }
+}
+foreach ($name in @("FRIMDecode64", "FRIMDecode", "sample_decode", "ldecod")) {
+    $src = Join-Path $VendorDir $name
+    if (Test-Path $src) { Copy-Item $src (Join-Path $LinuxBin $name) -Force }
+}
+$vendorReadme = Join-Path $VendorDir "README.md"
+if (Test-Path $vendorReadme) {
+    Copy-Item $vendorReadme (Join-Path $WinStage "README-vendor.md") -Force
+    Copy-Item $vendorReadme (Join-Path $LinuxStage "README-vendor.md") -Force
+}
 
 # Default settings.json (matches the app defaults when the file is absent).
 $defaultSettings = @{
