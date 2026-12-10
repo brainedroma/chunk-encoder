@@ -676,7 +676,11 @@ pub struct Av1App {
     encoder_idx: usize,
     /// Encoder ids this ffmpeg build actually supports (from `config::detect_available`),
     /// used to mark the dropdown entries and warn when the selection is unavailable.
+    /// Filled in by the background startup probes (empty until they complete).
     available_encoders: Vec<String>,
+    /// Receives the background startup-probe results (encoder availability + quality-metric
+    /// backend). The GUI polls it every frame; the headless CLI blocks on it once.
+    startup_probe_rx: Option<std::sync::mpsc::Receiver<(Vec<String>, crate::quality::MetricBackend)>>,
     format_idx: usize,
     metric_idx: usize,
     target_quality: f32,
@@ -773,15 +777,23 @@ const MAX_GROUP_W: f32 = 1380.0;
 impl Av1App {
     pub fn new(_ctx: &eframe::CreationContext<'_>) -> Self {
         let log: CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
-        // Detect which catalogued encoders this ffmpeg build actually supports, so the dropdown
-        // can mark unavailable entries and warn before a job silently falls back.
-        let available_encoders = crate::config::detect_available(&embed::ffmpeg_path().to_string_lossy(), &log);
-        let backend = quality::detect_metric_backend(&log);
-        let metric_idx = match backend {
-            quality::MetricBackend::VmaF => 0,
-            quality::MetricBackend::Xpsnr => 1,
-            quality::MetricBackend::Ssim => 2,
-        };
+        // Startup probes (parallel 1-frame encoder candidate probes + the `-filters` metric
+        // probe) run on a background thread so the window opens immediately and their
+        // [ENCODERS] / "Detected quality metric" lines land cleanly inside the GUI log panel
+        // instead of blocking UI initialisation. The GUI polls the receiver every frame
+        // (`poll_startup_probes`); the headless CLI blocks on it once (`wait_startup_probes`).
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        {
+            let log = log.clone();
+            let ff = embed::ffmpeg_path().to_string_lossy().into_owned();
+            std::thread::spawn(move || {
+                let available = crate::config::detect_available(&ff, &log);
+                let backend = quality::detect_metric_backend(&log);
+                let _ = probe_tx.send((available, backend));
+            });
+        }
+        // Default until the probe completes; `apply_startup_probes` refines it.
+        let metric_idx = 0;
         // Restore persisted UI settings from settings.json next to the executable (if present).
         let saved = load_settings();
         let (encoder_idx, format_idx, target_quality, film_grain_mode, film_grain_level, ten_bit, floor_enabled, floor_pct,
@@ -825,11 +837,8 @@ impl Av1App {
             stereo3d::Stereo3dSetting::Sbs => 2,
             stereo3d::Stereo3dSetting::Tab => 3,
         };
-        crate::ffmpeg::log_success(&log, format!(
-            "Detected quality metric: {} ({}) — Ready",
-            METRIC_LABELS[metric_idx],
-            backend,
-        ));
+        // The "Detected quality metric … — Ready" line is logged by `apply_startup_probes`
+        // once the background metric probe completes.
         // Verify ffmpeg/ffprobe resolve (bin/ folder next to the executable or the system PATH)
         // and report a startup error when missing instead of failing later mid-run.
         let ff = embed::ffmpeg_path();
@@ -845,7 +854,8 @@ impl Av1App {
             source_path: String::new(),
             output_path: String::new(),
             encoder_idx,
-            available_encoders,
+            available_encoders: Vec::new(),
+            startup_probe_rx: Some(probe_rx),
             format_idx,
             metric_idx,
             target_quality,
@@ -892,6 +902,47 @@ impl Av1App {
             queue_folder_dialog: None,
             progress_snapshot: LiveProgress::default(),
             log_snapshot: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Apply the background startup-probe results (encoder availability + quality backend).
+    /// Called once, when the probe thread delivers its message.
+    fn apply_startup_probes(&mut self, available: Vec<String>, backend: quality::MetricBackend) {
+        self.available_encoders = available;
+        self.metric_idx = match backend {
+            quality::MetricBackend::VmaF => 0,
+            quality::MetricBackend::Xpsnr => 1,
+            quality::MetricBackend::Ssim => 2,
+        };
+        crate::ffmpeg::log_success(&self.shared_log, format!(
+            "Detected quality metric: {} ({}) — Ready",
+            METRIC_LABELS[self.metric_idx],
+            backend,
+        ));
+    }
+
+    /// GUI hook: non-blocking poll of the startup-probe results, called every frame from
+    /// `logic()`. The receiver is kept alive until the probe thread delivers.
+    fn poll_startup_probes(&mut self) {
+        let rx = match self.startup_probe_rx.take() {
+            Some(rx) => rx,
+            None => return,
+        };
+        match rx.try_recv() {
+            Ok((available, backend)) => self.apply_startup_probes(available, backend),
+            Err(std::sync::mpsc::TryRecvError::Empty) => self.startup_probe_rx = Some(rx),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+
+    /// CLI hook: block until the startup probes complete, then apply their results.
+    fn wait_startup_probes(&mut self) {
+        let rx = match self.startup_probe_rx.take() {
+            Some(rx) => rx,
+            None => return,
+        };
+        if let Ok((available, backend)) = rx.recv() {
+            self.apply_startup_probes(available, backend);
         }
     }
 
@@ -1186,6 +1237,9 @@ impl Av1App {
         // On window close, mark the run as cancelled and stop active work so no ffmpeg process
         // leaks when the window goes away — mirrors the Cancel button behavior.
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+            // Pick up the background startup-probe results as soon as they arrive so the
+            // encoder dropdown markers and the quality metric update without a restart.
+            self.poll_startup_probes();
             if ctx.input(|i| i.viewport().close_requested()) {
                 self.cancelled.store(true, Ordering::Relaxed);
                 if let Some(reg) = &self.cancel_registry { crate::ffmpeg::kill_active(reg); }
@@ -1665,8 +1719,9 @@ impl Av1App {
                                 .map(|e| self.available_encoders.iter().any(|a| a == e.name))
                                 .collect();
                             egui::ComboBox::from_id_salt("Encoder")
-                                // Strictly 142 px closed button — the exact v0.95 footprint
-                                // for "SVT-AV1 (software)", so Audio / Workers keep plenty of
+                                // Strictly 135 px closed button: the "(SW)" labels are short
+                                // enough ("SVT-AV1 (SW)" ~130 px) that the selected entry
+                                // never truncates, while Audio / Workers keep plenty of
                                 // breathing room inside the OUTPUT & PERFORMANCE card even at
                                 // 140% DPI scaling. width() caps the button and
                                 // wrap_mode(Truncate) clips the selected label instead of
@@ -1675,7 +1730,7 @@ impl Av1App {
                                 // Extend), keeping the "(not detected)" suffix and grey
                                 // styling legible; the hover tooltip always carries the full
                                 // selected label.
-                                .width(142.0)
+                                .width(135.0)
                                 .wrap_mode(egui::TextWrapMode::Truncate)
                                 .show_index(r, &mut self.encoder_idx, encs.len(), |i| {
                                     let text = encoder_entry_label(encs[i].label, enc_detected[i]);
@@ -2457,11 +2512,11 @@ fn quality_summary(metric_label: &str, mean: f64, p5: f64) -> String {
 mod tests {
 
     #[test]
-    fn encoder_combo_is_strictly_142px_and_audio_fits_the_card() {
+    fn encoder_combo_is_strictly_135px_and_audio_fits_the_card() {
         // Reproduce the real OUTPUT & PERFORMANCE row with the real constants: the closed
-        // Encoder button must be exactly 142 pt (the exact v0.95 footprint for
-        // "SVT-AV1 (software)") so the Audio column never overflows the card — even with
-        // the longest "(not detected)" label selected.
+        // Encoder button must be exactly 135 pt — wide enough for the shortened
+        // "SVT-AV1 (SW)" label with no truncation — so the Audio column never overflows
+        // the card, even with the longest "(not detected)" label selected.
         let ctx = egui::Context::default();
         let mut idx = 6usize; // D3D12VA (GPU) — the longest catalogue label, not detected
         let mut audio_idx = 0usize;
@@ -2479,7 +2534,7 @@ mod tests {
                         r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
                         r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Encoder"));
                         let resp = egui::ComboBox::from_id_salt("enc_width_test")
-                            .width(142.0)
+                            .width(135.0)
                             .wrap_mode(egui::TextWrapMode::Truncate)
                             .show_index(r, &mut idx, 10, |i| {
                                 egui::RichText::new(super::encoder_entry_label("D3D12VA (GPU)", i != 3))
@@ -2494,7 +2549,7 @@ mod tests {
                 });
             });
         }
-        assert!((btn_w - 142.0).abs() < 0.75, "closed Encoder button must be strictly 142 px, got {}", btn_w);
+        assert!((btn_w - 135.0).abs() < 0.75, "closed Encoder button must be strictly 135 px, got {}", btn_w);
         assert!(audio_right <= 640.0, "Audio column overflows the card: right={}", audio_right);
     }
 
@@ -3748,6 +3803,10 @@ fn run_cli(args: &[String]) -> i32 {
     // Build the app: loads settings.json + queue_state.json next to the executable.
     let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
     let mut app = Av1App::new(&ctx);
+    // The startup encoder/metric probes run on a background thread: wait for them here so
+    // their [ENCODERS] / "Detected quality metric" lines are in the store before we print,
+    // and so the availability detection is ready before any CLI override is validated.
+    app.wait_startup_probes();
 
     // Print startup log entries (e.g. missing ffmpeg/ffprobe).
     for e in crate::ffmpeg::take_entries(&app.shared_log) {

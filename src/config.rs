@@ -27,9 +27,9 @@ pub struct Encoder {
 /// Get the encoder catalog (software fast first, then GPU options). libsvtav1 is preferred default.
 pub fn encoders() -> &'static [Encoder] {
     static ENCODERS: &[Encoder; 10] = &[
-        Encoder { name: "libsvtav1",   kind: EncKind::Software, label: "SVT-AV1 (software)",       desc: "Reference-quality software AV1 encoder; best quality per bit" },
-        Encoder { name: "librav1e",    kind: EncKind::Software, label: "RaV1e (software)",         desc: "Rust-based software AV1 encoder; fast, good quality" },
-        Encoder { name: "libaom-av1",  kind: EncKind::Software, label: "AOM AV1 (software)",       desc: "Official AOM reference encoder; very high quality but slow" },
+        Encoder { name: "libsvtav1",   kind: EncKind::Software, label: "SVT-AV1 (SW)",             desc: "Reference-quality software AV1 encoder; best quality per bit" },
+        Encoder { name: "librav1e",    kind: EncKind::Software, label: "RaV1e (SW)",               desc: "Rust-based software AV1 encoder; fast, good quality" },
+        Encoder { name: "libaom-av1",  kind: EncKind::Software, label: "AOM AV1 (SW)",             desc: "Official AOM reference encoder; very high quality but slow" },
         Encoder { name: "av1_nvenc",   kind: EncKind::Gpu,      label: "NVENC (NVIDIA GPU)",       desc: "NVIDIA hardware AV1 encode; fastest on RTX GPUs" },
         Encoder { name: "av1_qsv",     kind: EncKind::Gpu,      label: "QSV (Intel GPU/CPU)",      desc: "Intel Quick Sync hardware AV1 encode" },
         Encoder { name: "av1_amf",     kind: EncKind::Gpu,      label: "AMF (AMD GPU)",            desc: "AMD Advanced Media Framework hardware AV1 encode" },
@@ -222,17 +222,22 @@ pub fn encoder_availability_summary(available: &[String], unavailable: &[String]
 fn probe_encoder_runs(ffmpeg: &str, encoder: &str) -> bool {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
-    let mut child = match std::process::Command::new(ffmpeg)
-        .args([
-            "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi", "-i", "color=black:s=128x128:d=0.04",
-            "-frames:v", "1", "-c:v", encoder, "-f", "null", "-",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=black:s=128x128:d=0.04",
+        "-frames:v", "1", "-c:v", encoder, "-f", "null", "-",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    // CREATE_NO_WINDOW: the GUI is a windowed app, so every spawned child would otherwise
+    // flash its own console window during the startup probe sweep.
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => return true,
     };
@@ -346,6 +351,17 @@ mod tests {
             "per-encoder warning lines must be gone: {:?}",
             entries.iter().map(|e| &e.msg).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn software_encoder_labels_use_the_short_sw_suffix() {
+        // The closed dropdown button is width-capped, so the software labels carry the short
+        // "(SW)" suffix instead of "(software)" and never truncate.
+        let labels: Vec<&str> = encoders().iter().filter(|e| e.kind == EncKind::Software).map(|e| e.label).collect();
+        assert!(labels.contains(&"SVT-AV1 (SW)"), "missing shortened label: {:?}", labels);
+        assert!(labels.contains(&"RaV1e (SW)"), "missing shortened label: {:?}", labels);
+        assert!(labels.contains(&"AOM AV1 (SW)"), "missing shortened label: {:?}", labels);
+        assert!(!labels.iter().any(|l| l.contains("(software)")), "stale (software) label: {:?}", labels);
     }
 
     #[test]
