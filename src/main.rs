@@ -586,6 +586,16 @@ fn log_line_color(msg: &str, level: LogLevel, dark: bool) -> Color32 {
             Color32::from_rgb(55, 65, 81)
         };
     }
+    // The single muted "[ENCODERS] Not available on this system" summary line renders in neutral
+    // gray (informational, not a warning); the matching "Available" summary uses the green
+    // Success level, so this rule only catches the muted line.
+    if lower.starts_with("[encoders] not available") {
+        return if dark {
+            Color32::from_rgb(130, 140, 150)
+        } else {
+            Color32::from_rgb(107, 114, 128)
+        };
+    }
     if dark {
         // Neutral [CHUNK ...] / [REF ...] status lines (warm-start, promoted, instant resume, scene noise, …)
         // get a distinct cyan accent; level-based colors keep their precedence for the rest.
@@ -1655,7 +1665,18 @@ impl Av1App {
                                 .map(|e| self.available_encoders.iter().any(|a| a == e.name))
                                 .collect();
                             egui::ComboBox::from_id_salt("Encoder")
-                                .width(320.0)
+                                // Strictly 142 px closed button — the exact v0.95 footprint
+                                // for "SVT-AV1 (software)", so Audio / Workers keep plenty of
+                                // breathing room inside the OUTPUT & PERFORMANCE card even at
+                                // 140% DPI scaling. width() caps the button and
+                                // wrap_mode(Truncate) clips the selected label instead of
+                                // letting it grow the button. The open popup still expands to
+                                // the full label width (egui renders menu labels with wrap
+                                // Extend), keeping the "(not detected)" suffix and grey
+                                // styling legible; the hover tooltip always carries the full
+                                // selected label.
+                                .width(142.0)
+                                .wrap_mode(egui::TextWrapMode::Truncate)
                                 .show_index(r, &mut self.encoder_idx, encs.len(), |i| {
                                     let text = encoder_entry_label(encs[i].label, enc_detected[i]);
                                     if enc_detected[i] {
@@ -1664,7 +1685,10 @@ impl Av1App {
                                         RichText::new(text).color(Color32::from_rgb(140, 140, 140))
                                     }
                                 })
-                                .on_hover_text("Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient. Entries marked '(not detected)' are missing from this ffmpeg build.");
+                                .on_hover_text(format!(
+                                    "Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient. Entries marked '(not detected)' are missing from this ffmpeg build.\nSelected: {}",
+                                    encoder_entry_label(encs[self.encoder_idx].label, enc_detected[self.encoder_idx])
+                                ));
                         });
                         g.horizontal(|r| {
                             r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
@@ -2431,6 +2455,71 @@ fn quality_summary(metric_label: &str, mean: f64, p5: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn encoder_combo_is_strictly_142px_and_audio_fits_the_card() {
+        // Reproduce the real OUTPUT & PERFORMANCE row with the real constants: the closed
+        // Encoder button must be exactly 142 pt (the exact v0.95 footprint for
+        // "SVT-AV1 (software)") so the Audio column never overflows the card — even with
+        // the longest "(not detected)" label selected.
+        let ctx = egui::Context::default();
+        let mut idx = 6usize; // D3D12VA (GPU) — the longest catalogue label, not detected
+        let mut audio_idx = 0usize;
+        let mut btn_w = f32::NAN;
+        let mut audio_right = f32::NAN;
+        // The first grid frame is a hidden sizing pass; assert on the settled second frame.
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let card_inner = 640.0f32; // realistic OUTPUT card inner width at min window
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(card_inner, 60.0))),
+                );
+                egui::Grid::new("enc_width_grid").num_columns(3).spacing(egui::vec2(GRID_GAP_MIN, 6.0)).min_row_height(26.0).show(&mut child, |g| {
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Encoder"));
+                        let resp = egui::ComboBox::from_id_salt("enc_width_test")
+                            .width(142.0)
+                            .wrap_mode(egui::TextWrapMode::Truncate)
+                            .show_index(r, &mut idx, 10, |i| {
+                                egui::RichText::new(super::encoder_entry_label("D3D12VA (GPU)", i != 3))
+                            });
+                        btn_w = resp.rect.width();
+                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Audio"));
+                        let aresp = egui::ComboBox::from_id_salt("enc_width_audio")
+                            .show_index(r, &mut audio_idx, 3, |i| egui::RichText::new(super::AUDIO_CODEC_OPTIONS[i]));
+                        audio_right = aresp.rect.max.x;
+                    });
+                    g.end_row();
+                });
+            });
+        }
+        assert!((btn_w - 142.0).abs() < 0.75, "closed Encoder button must be strictly 142 px, got {}", btn_w);
+        assert!(audio_right <= 640.0, "Audio column overflows the card: right={}", audio_right);
+    }
+
+    #[test]
+    fn encoder_summary_lines_render_green_and_muted_gray() {
+        // The single "[ENCODERS] Not available on this system" summary line is informational:
+        // muted neutral gray in both themes, never the orange warning color.
+        let miss_dark = super::log_line_color(
+            "[ENCODERS] Not available on this system: NVENC, QSV",
+            super::LogLevel::Info,
+            true,
+        );
+        let miss_light = super::log_line_color(
+            "[ENCODERS] Not available on this system: NVENC, QSV",
+            super::LogLevel::Info,
+            false,
+        );
+        assert_eq!(miss_dark, Color32::from_rgb(130, 140, 150));
+        assert_eq!(miss_light, Color32::from_rgb(107, 114, 128));
+        // The matching "Available" summary uses the green success level in both themes.
+        let ok_dark = super::log_line_color("[ENCODERS] Available: SVT-AV1 (libsvtav1)", super::LogLevel::Success, true);
+        let ok_light = super::log_line_color("[ENCODERS] Available: SVT-AV1 (libsvtav1)", super::LogLevel::Success, false);
+        assert_eq!(ok_dark, Color32::from_rgb(90, 220, 120));
+        assert_eq!(ok_light, Color32::from_rgb(16, 135, 65));
+    }
 
     #[test]
     fn crash_entry_contains_payload_location_and_timestamp() {

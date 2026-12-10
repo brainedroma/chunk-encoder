@@ -155,22 +155,63 @@ pub fn detect_available(ffmpeg: &str, log: &crate::ffmpeg::CmdLog) -> Vec<String
         // Deterministic order: follow the catalogue, not the probe completion order.
         results.sort_by_key(|(name, _)| encoders().iter().position(|e| e.name == name.as_str()).unwrap_or(usize::MAX));
         let mut found: Vec<String> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
         for (name, ok) in &results {
             if *ok {
                 found.push(name.clone());
             } else {
-                crate::ffmpeg::log_warning(log, format!(
-                    "[ENCODERS] '{}' is compiled into this ffmpeg build but its 1-frame probe failed — treated as unavailable (missing GPU/driver?)",
-                    name
-                ));
+                missing.push(name.clone());
             }
         }
         if found.is_empty() {
-            encoders().iter().map(|e| e.name.to_string()).collect::<Vec<String>>()
-        } else {
-            found
+            return encoders().iter().map(|e| e.name.to_string()).collect::<Vec<String>>();
         }
+        // Clean, reassuring startup summary: one green "Available" line plus a single muted
+        // gray line listing the probed-but-unavailable encoders (instead of one orange
+        // warning line per encoder). The saved-encoder fallback stays an orange GUI warning.
+        let (avail_line, missing_line) = encoder_availability_summary(&found, &missing);
+        crate::ffmpeg::log_success(log, avail_line);
+        if let Some(line) = missing_line {
+            crate::ffmpeg::log_push(log, line);
+        }
+        found
     }
+}
+
+/// Display brand without the parenthesised qualifier: "NVENC (NVIDIA GPU)" -> "NVENC".
+fn short_label(label: &str) -> &str {
+    label.split(" (").next().unwrap_or(label)
+}
+
+/// Format the startup encoder-availability summary from the probe results:
+/// - green line `[ENCODERS] Available: SVT-AV1 (libsvtav1), RaV1e (librav1e), ...`
+///   (display brand + the ffmpeg encoder id);
+/// - single muted line `[ENCODERS] Not available on this system: NVENC, QSV, ...`
+///   (`None` when nothing is missing).
+pub fn encoder_availability_summary(available: &[String], unavailable: &[String]) -> (String, Option<String>) {
+    let entry = |name: &str| encoders().iter().find(|e| e.name == name);
+    let avail = available
+        .iter()
+        .map(|n| match entry(n) {
+            Some(e) => format!("{} ({})", short_label(e.label), e.name),
+            None => n.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let missing = if unavailable.is_empty() {
+        None
+    } else {
+        let miss = unavailable
+            .iter()
+            .map(|n| match entry(n) {
+                Some(e) => short_label(e.label).to_string(),
+                None => n.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!("[ENCODERS] Not available on this system: {}", miss))
+    };
+    (format!("[ENCODERS] Available: {}", avail), missing)
 }
 
 /// 1-frame null-sink test encode used to verify an encoder actually works on this system
@@ -292,6 +333,34 @@ mod tests {
         for a in &available {
             assert!(encoders().iter().any(|e| e.name == a), "unknown encoder reported: {}", a);
         }
+        // The startup console gets the clean summary: one green "Available" line and NO
+        // per-encoder orange warning lines.
+        let entries = crate::ffmpeg::take_entries(&log);
+        assert!(
+            entries.iter().any(|e| e.msg.starts_with("[ENCODERS] Available:")),
+            "green availability summary missing from the log: {:?}",
+            entries.iter().map(|e| &e.msg).collect::<Vec<_>>()
+        );
+        assert!(
+            !entries.iter().any(|e| e.msg.contains("1-frame probe failed")),
+            "per-encoder warning lines must be gone: {:?}",
+            entries.iter().map(|e| &e.msg).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn encoder_availability_summary_formats_green_and_muted_lines() {
+        let av = vec!["libsvtav1".to_string(), "librav1e".to_string()];
+        let miss = vec!["av1_nvenc".to_string(), "av1_qsv".to_string()];
+        let (avail, missing) = encoder_availability_summary(&av, &miss);
+        assert_eq!(avail, "[ENCODERS] Available: SVT-AV1 (libsvtav1), RaV1e (librav1e)");
+        assert_eq!(
+            missing.as_deref(),
+            Some("[ENCODERS] Not available on this system: NVENC, QSV")
+        );
+        // An empty unavailable list produces no muted line at all.
+        let (_, none) = encoder_availability_summary(&av, &[]);
+        assert!(none.is_none());
     }
 
     #[test]
