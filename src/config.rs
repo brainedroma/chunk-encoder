@@ -118,23 +118,97 @@ impl std::fmt::Display for Encoder {
     }
 }
 
-/// Query the bundled ffmpeg build and return the list of AV1 encoder names it actually supports.
+/// Query the bundled ffmpeg build and return the list of AV1 encoders it can actually USE.
+///
+/// `ffmpeg -encoders` lists every wrapper compiled into the binary (`av1_nvenc`, `av1_qsv`,
+/// `av1_amf`, `av1_d3d12va`, `av1_mf`, `av1_vulkan`, ...) even when the system lacks the
+/// corresponding GPU or driver, so a listed encoder is only a candidate. Each candidate is
+/// verified with a fast 1-frame null-sink test encode (3 s timeout); encoders whose probe
+/// fails or hangs are reported as unavailable. When `-encoders` itself cannot be run, or no
+/// candidate survives, the full catalogue is returned (the legacy optimistic behaviour).
 pub fn detect_available(ffmpeg: &str, log: &crate::ffmpeg::CmdLog) -> Vec<String> {
     let out = crate::ffmpeg::run_cmd(&[ffmpeg.to_string(), "-hide_banner".to_string(), "-encoders".to_string()], log);
     if !out.0 {
         // Can't query the build; assume all catalogued encoders are present.
         return encoders().iter().map(|e| e.name.to_string()).collect();
     }
-    let mut found: Vec<String> = Vec::new();
-    for e in encoders() {
-        if has_encoder_id(&out.1, &e.name) {
-            found.push(e.name.to_string());
+    let candidates: Vec<&'static str> = encoders()
+        .iter()
+        .filter(|e| has_encoder_id(&out.1, e.name))
+        .map(|e| e.name)
+        .collect();
+    if candidates.is_empty() {
+        encoders().iter().map(|e| e.name.to_string()).collect()
+    } else {
+        // Probe every candidate in parallel (each spawns its own ffmpeg, 3 s cap).
+        let results = std::sync::Mutex::new(Vec::<(String, bool)>::new());
+        std::thread::scope(|s| {
+            for name in candidates {
+                let results = &results;
+                s.spawn(move || {
+                    let ok = probe_encoder_runs(ffmpeg, name);
+                    results.lock().unwrap().push((name.to_string(), ok));
+                });
+            }
+        });
+        let mut results = results.into_inner().unwrap_or_default();
+        // Deterministic order: follow the catalogue, not the probe completion order.
+        results.sort_by_key(|(name, _)| encoders().iter().position(|e| e.name == name.as_str()).unwrap_or(usize::MAX));
+        let mut found: Vec<String> = Vec::new();
+        for (name, ok) in &results {
+            if *ok {
+                found.push(name.clone());
+            } else {
+                crate::ffmpeg::log_warning(log, format!(
+                    "[ENCODERS] '{}' is compiled into this ffmpeg build but its 1-frame probe failed — treated as unavailable (missing GPU/driver?)",
+                    name
+                ));
+            }
+        }
+        if found.is_empty() {
+            encoders().iter().map(|e| e.name.to_string()).collect::<Vec<String>>()
+        } else {
+            found
         }
     }
-    if found.is_empty() {
-        encoders().iter().map(|e| e.name.to_string()).collect::<Vec<String>>()
-    } else {
-        found
+}
+
+/// 1-frame null-sink test encode used to verify an encoder actually works on this system
+/// (GPU encoders fail to initialise — or hang — without their GPU/driver). Returns true on
+/// exit status 0, false on a failed probe, on the 3 s timeout, or when the process cannot
+/// even be spawned (in which case the encoder is assumed usable, matching the legacy
+/// optimistic behaviour).
+fn probe_encoder_runs(ffmpeg: &str, encoder: &str) -> bool {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = match std::process::Command::new(ffmpeg)
+        .args([
+            "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=black:s=128x128:d=0.04",
+            "-frames:v", "1", "-c:v", encoder, "-f", "null", "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return true,
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return true,
+        }
     }
 }
 
@@ -205,6 +279,28 @@ mod tests {
     fn preset_args_unknown_encoder_returns_empty() {
         assert!(preset_args("some_unknown_encoder", 0).is_empty());
         assert!(preset_args("some_unknown_encoder", 5).is_empty());
+    }
+
+    #[test]
+    fn detect_available_probes_the_bundled_build_and_keeps_working_encoders() {
+        let log: crate::ffmpeg::CmdLog = std::sync::Arc::new(std::sync::Mutex::new(crate::ffmpeg::LogStore::default()));
+        let ff = crate::embed::ffmpeg_path();
+        let available = detect_available(&ff.to_string_lossy(), &log);
+        // The bundled build always carries the software reference encoder...
+        assert!(available.iter().any(|a| a == "libsvtav1"), "libsvtav1 must be detected: {:?}", available);
+        // ...and every reported encoder is a catalogue entry (no stray names).
+        for a in &available {
+            assert!(encoders().iter().any(|e| e.name == a), "unknown encoder reported: {}", a);
+        }
+    }
+
+    #[test]
+    fn probe_encoder_runs_accepts_working_and_rejects_bogus_encoders() {
+        let ff = crate::embed::ffmpeg_path().to_string_lossy().into_owned();
+        // A compiled-in software encoder completes the 1-frame probe...
+        assert!(probe_encoder_runs(&ff, "libsvtav1"));
+        // ...while an unknown id fails fast with a non-zero exit status.
+        assert!(!probe_encoder_runs(&ff, "av1_does_not_exist"));
     }
 
     #[test]

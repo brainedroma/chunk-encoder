@@ -221,6 +221,55 @@ struct QueueItem {
     /// Quality metrics recorded when the item finished (persisted in queue_state.json).
     quality_mean: Option<f64>,
     quality_p5: Option<f64>,
+    /// Per-item target VMAF override (persisted in queue_state.json as "target_quality");
+    /// `None` follows the global Target quality setting.
+    target_override: Option<f32>,
+}
+
+/// Effective target VMAF for a queue item: the per-item override when set, otherwise the
+/// global Target quality setting.
+fn effective_target(item: &QueueItem, global: f32) -> f64 {
+    f64::from(item.target_override.unwrap_or(global))
+}
+
+/// Fixed ladder of per-item VMAF overrides offered by the queue row selector. The entry
+/// equal to the global target is omitted at render time ("Global" already covers it).
+const QUEUE_VMAF_LADDER: [f32; 11] = [80.0, 85.0, 88.0, 90.0, 92.0, 94.0, 95.0, 96.0, 97.0, 98.0, 99.0];
+
+/// Build the queue-row VMAF selector options: `(label, override_value)` pairs, the first
+/// entry being the global default. Pure so the UI and the tests share one definition.
+fn queue_vmaf_options(global: f32) -> Vec<(String, Option<f32>)> {
+    let mut out = vec![(format!("VMAF global ({:.0})", global), None)];
+    for v in QUEUE_VMAF_LADDER {
+        if (v - global).abs() > 0.05 {
+            out.push((format!("VMAF {:.0}", v), Some(v)));
+        }
+    }
+    out
+}
+
+/// Dropdown entry label for an encoder: the catalogue label, or the same with a
+/// "(not detected)" suffix when this ffmpeg build cannot use it (v0.95 availability marker).
+fn encoder_entry_label(label: &str, detected: bool) -> String {
+    if detected { label.to_string() } else { format!("{}  (not detected)", label) }
+}
+
+/// Human-readable preview label for an external audio file: `<title> (<ext>)`,
+/// e.g. "Italiano (ac3)". Shared by the GUI preview line and the --dry-run plan.
+fn audio_preview_label(a: &crate::external_audio::ExternalAudio) -> String {
+    let ext = a.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    format!("{} ({})", a.title, ext)
+}
+
+/// Map the 3D Mode dropdown index onto the stereo setting (shared by start_encoding,
+/// start_queue and the --dry-run plan).
+fn stereo3d_setting_of(idx: usize) -> stereo3d::Stereo3dSetting {
+    match idx {
+        1 => stereo3d::Stereo3dSetting::Off,
+        2 => stereo3d::Stereo3dSetting::Sbs,
+        3 => stereo3d::Stereo3dSetting::Tab,
+        _ => stereo3d::Stereo3dSetting::Auto,
+    }
 }
 
 /// Worker values accepted by the UI/CLI: 0 = Auto (resolution-aware worker count), otherwise a fixed 1-8.
@@ -465,6 +514,7 @@ fn save_queue_state(items: &[QueueItem]) {
                     "status": status_to_str(&it.status),
                     "quality_mean": it.quality_mean,
                     "quality_p5": it.quality_p5,
+                    "target_quality": it.target_override,
                 })
             })
             .collect::<Vec<_>>(),
@@ -497,8 +547,9 @@ fn load_queue_state() -> Vec<QueueItem> {
             .unwrap_or(QueueStatus::Pending);
         let quality_mean = item.get("quality_mean").and_then(|x| x.as_f64());
         let quality_p5 = item.get("quality_p5").and_then(|x| x.as_f64());
+        let target_override = item.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32);
         if let (Some(ip), Some(op)) = (input_path, output_path) {
-            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5 });
+            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5, target_override });
         }
     }
     out
@@ -644,6 +695,9 @@ pub struct Av1App {
     /// Human-readable titles of the external .srt subtitles discovered next to the source,
     /// shown as a preview on the source card before launching (empty when none/unknown).
     detected_subs: Vec<String>,
+    /// Preview labels of the external audio files discovered next to the source
+    /// (e.g. "Italiano (ac3)"), shown alongside the .srt preview line.
+    detected_audio: Vec<String>,
     encode_started_at: Option<std::time::Instant>,
     final_elapsed: Option<std::time::Duration>,
     // Pending file-dialog results, resolved on a background thread and polled each frame.
@@ -807,6 +861,7 @@ impl Av1App {
             source_info: None,
             probed_source_path: String::new(),
             detected_subs: Vec::new(),
+            detected_audio: Vec::new(),
             encode_started_at: None,
             final_elapsed: None,
             source_dialog: None,
@@ -944,6 +999,7 @@ impl Av1App {
                 status: QueueStatus::Pending,
                 quality_mean: None,
                 quality_p5: None,
+                target_override: None,
             });
         }
         self.persist_queue();
@@ -1279,16 +1335,23 @@ impl Av1App {
                 } else {
                     None
                 };
-                // Preview of the external .srt subtitles discovered next to the source (the same
-                // discovery the final remux uses), shown on the source card before launching.
-                self.detected_subs = if !self.source_path.trim().is_empty() && std::fs::metadata(&self.source_path).is_ok() {
-                    crate::subtitles::discover_external_subtitles(std::path::Path::new(&self.source_path))
+                // Preview of the external .srt subtitles and audio files discovered next to
+                // the source (the same discovery the final remux uses), shown on the source
+                // card before launching.
+                if !self.source_path.trim().is_empty() && std::fs::metadata(&self.source_path).is_ok() {
+                    let sp = std::path::Path::new(&self.source_path);
+                    self.detected_subs = crate::subtitles::discover_external_subtitles(sp)
                         .into_iter()
                         .map(|s| s.title)
-                        .collect()
+                        .collect();
+                    self.detected_audio = crate::external_audio::discover_external_audio(sp)
+                        .into_iter()
+                        .map(|a| audio_preview_label(&a))
+                        .collect();
                 } else {
-                    Vec::new()
-                };
+                    self.detected_subs = Vec::new();
+                    self.detected_audio = Vec::new();
+                }
             }
             if self.busy.load(Ordering::Relaxed) { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
             // Force one immediate repaint right after launch so the startup probe log is visible.
@@ -1430,6 +1493,16 @@ impl Av1App {
             let color = if carried { Color32::from_rgb(22, 101, 52) } else { Color32::from_rgb(180, 83, 9) };
             s.horizontal(|h| {
                 h.label(RichText::new(text).color(color));
+            });
+        }
+        // External audio preview: the files discovered next to the source are auto-muxed into
+        // the final remux (container/codec aware), so they are always carried.
+        if !self.detected_audio.is_empty() {
+            s.horizontal(|h| {
+                h.label(RichText::new(format!(
+                    "{} external audio detected: {} — will be muxed into the output",
+                    self.detected_audio.len(), self.detected_audio.join(", ")
+                )).color(Color32::from_rgb(22, 101, 52)));
             });
         }
         // Encoder availability: when the selected encoder is missing from this ffmpeg build,
@@ -1582,12 +1655,13 @@ impl Av1App {
                                 .map(|e| self.available_encoders.iter().any(|a| a == e.name))
                                 .collect();
                             egui::ComboBox::from_id_salt("Encoder")
+                                .width(320.0)
                                 .show_index(r, &mut self.encoder_idx, encs.len(), |i| {
+                                    let text = encoder_entry_label(encs[i].label, enc_detected[i]);
                                     if enc_detected[i] {
-                                        RichText::new(encs[i].label)
+                                        RichText::new(text)
                                     } else {
-                                        RichText::new(format!("{}  (not detected)", encs[i].label))
-                                            .color(Color32::from_rgb(140, 140, 140))
+                                        RichText::new(text).color(Color32::from_rgb(140, 140, 140))
                                     }
                                 })
                                 .on_hover_text("Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient. Entries marked '(not detected)' are missing from this ffmpeg build.");
@@ -1781,6 +1855,27 @@ impl Av1App {
                                         .unwrap_or("?")
                                         .to_string(),
                                 ).monospace());
+                                // Per-item target VMAF override: mix e.g. movies at VMAF 95 and
+                                // TV episodes at 90 in the same batch. "Global" follows the
+                                // Target quality setting; the choice is persisted in
+                                // queue_state.json and shown as the item's effective target.
+                                let vmaf_opts = queue_vmaf_options(self.target_quality);
+                                let cur_sel = vmaf_opts.iter().position(|(_, v)| *v == it.target_override).unwrap_or(0);
+                                let mut sel = cur_sel;
+                                egui::ComboBox::from_id_salt(("queue_vmaf", it.input_path.to_string_lossy().to_string()))
+                                    .width(150.0)
+                                    .show_index(h, &mut sel, vmaf_opts.len(), |i| RichText::new(vmaf_opts[i].0.clone()).small())
+                                    .on_hover_text("Per-item target VMAF override for this queued file. 'Global' uses the Target quality setting.");
+                                if sel != cur_sel {
+                                    let new_ovr = vmaf_opts[sel].1;
+                                    let path = it.input_path.clone();
+                                    let mut q = self.queue.lock().unwrap();
+                                    if let Some(it2) = q.iter_mut().find(|x| x.input_path == path) {
+                                        it2.target_override = new_ovr;
+                                    }
+                                    save_queue_state(&q);
+                                    h.ctx().request_repaint();
+                                }
                                 if let Some(msg) = match &it.status {
                                     QueueStatus::Done(m) => Some(m.clone()),
                                     QueueStatus::Failed(m) => Some(m.clone()),
@@ -2181,7 +2276,7 @@ fn run_queue_worker(
             q.iter().position(|it| matches!(it.status, QueueStatus::Pending))
         };
         let Some(idx) = idx else { break };
-        let (input, output) = {
+        let (input, output, item_target) = {
             let mut q = queue.lock().unwrap();
             let it = match q.get_mut(idx) {
                 Some(it) => it,
@@ -2206,11 +2301,13 @@ fn run_queue_worker(
             it.status = QueueStatus::Running;
             let input = it.input_path.to_string_lossy().into_owned();
             let output = it.output_path.to_string_lossy().into_owned();
+            // Per-item target VMAF override wins over the global setting for this job.
+            let item_target = effective_target(it, target_quality as f32);
             save_queue_state(&q);
-            (input, output)
+            (input, output, item_target)
         };
         let res = engine::run_workflow(
-            &input, &output, &encoder_name, target_quality, min_bitrate_fraction, grain, ten_bit, backend,
+            &input, &output, &encoder_name, item_target, min_bitrate_fraction, grain, ten_bit, backend,
             &log, Arc::clone(&progress), workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s,
             audio_codec, audio_bitrate, stereo_3d,
         );
@@ -2358,6 +2455,96 @@ mod tests {
         let content = std::fs::read_to_string(&path).unwrap_or_default();
         assert!(content.contains("hook smoke test payload"), "payload missing from crash.log: {}", content);
         assert!(content.contains("backtrace:"), "backtrace missing from crash.log");
+    }
+
+    #[test]
+    fn queue_vmaf_options_and_effective_target() {
+        let opts = super::queue_vmaf_options(94.0);
+        assert_eq!(opts[0], ("VMAF global (94)".to_string(), None));
+        assert!(opts.iter().any(|(l, v)| l == "VMAF 90" && *v == Some(90.0)), "ladder entry missing");
+        // The value equal to the global target is not duplicated in the ladder.
+        assert!(!opts.iter().any(|(l, _)| l == "VMAF 94"), "global value duplicated: {:?}", opts);
+        // Per-item override wins over the global setting; None follows it.
+        let mut item = super::QueueItem {
+            input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(), rel_subpath: None,
+            status: super::QueueStatus::Pending, quality_mean: None, quality_p5: None,
+            target_override: Some(95.0),
+        };
+        assert_eq!(super::effective_target(&item, 94.0), 95.0);
+        item.target_override = None;
+        assert_eq!(super::effective_target(&item, 94.0), 94.0);
+    }
+
+    #[test]
+    fn queue_state_roundtrip_preserves_target_override() {
+        let items = vec![
+            super::QueueItem {
+                input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(), rel_subpath: None,
+                status: super::QueueStatus::Pending, quality_mean: None, quality_p5: None,
+                target_override: Some(95.0),
+            },
+            super::QueueItem {
+                input_path: "b.mkv".into(), output_path: "b.av1.mkv".into(), rel_subpath: None,
+                status: super::QueueStatus::Pending, quality_mean: None, quality_p5: None,
+                target_override: None,
+            },
+        ];
+        super::save_queue_state(&items);
+        let loaded = super::load_queue_state();
+        assert_eq!(loaded.len(), 2, "both items must persist");
+        assert_eq!(loaded[0].target_override, Some(95.0), "override must survive the roundtrip");
+        assert_eq!(loaded[1].target_override, None, "absent override must stay None");
+        let _ = std::fs::remove_file(crate::embed::exe_dir().join("queue_state.json"));
+    }
+
+    #[test]
+    fn encoder_entry_label_and_audio_preview_formatting() {
+        assert_eq!(super::encoder_entry_label("NVENC (NVIDIA GPU)", true), "NVENC (NVIDIA GPU)");
+        assert_eq!(super::encoder_entry_label("NVENC (NVIDIA GPU)", false), "NVENC (NVIDIA GPU)  (not detected)");
+        let a = crate::external_audio::ExternalAudio {
+            path: std::path::PathBuf::from("Movie.it.AC3"), language: "ita".into(), title: "Italiano".into(),
+        };
+        assert_eq!(super::audio_preview_label(&a), "Italiano (ac3)", "extension must be lowercased");
+    }
+
+    #[test]
+    fn cli_dry_run_flag_parses_and_is_recognized() {
+        assert!(super::is_cli_flag("--dry-run"));
+        let opts = super::parse_cli_args(&[
+            "--cli".to_string(), "--dry-run".to_string(), "-i".to_string(), "x.mkv".to_string(),
+        ]).unwrap();
+        assert!(opts.dry_run);
+        assert_eq!(opts.inputs.len(), 1);
+        let opts2 = super::parse_cli_args(&["--cli".to_string()]).unwrap();
+        assert!(!opts2.dry_run, "flag must default to off");
+    }
+
+    #[test]
+    fn dry_run_plan_reports_settings_probes_and_disk_for_any_input() {
+        let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let app = super::Av1App::new(&ctx);
+        let dir = std::env::temp_dir().join(format!("chunkenc_dryrun_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("Movie.mkv");
+        std::fs::write(&src, b"not really a video").unwrap();
+        // Sidecar files the discovery must pick up.
+        std::fs::write(dir.join("Movie.it.srt"), "1\n00:00:01,000 --> 00:00:02,000\nCiao\n").unwrap();
+        std::fs::write(dir.join("Movie.en.dts"), b"audiodata").unwrap();
+        let out = dir.join("Movie.av1.mkv");
+        let plan = super::dry_run_plan(&app, &src, &out);
+        assert!(plan.contains("=== DRY RUN:"), "header missing: {}", plan);
+        assert!(plan.contains("Output:") && plan.contains(&out.display().to_string()), "output line: {}", plan);
+        assert!(plan.contains("Encoder:"), "encoder line: {}", plan);
+        assert!(plan.contains("Target VMAF:"), "vmaf line: {}", plan);
+        assert!(plan.contains("Audio:"), "audio line: {}", plan);
+        assert!(plan.contains("3D:") && plan.contains("MVC:"), "3D/MVC lines: {}", plan);
+        assert!(plan.contains("Italiano (ita)"), "discovered subtitle not listed: {}", plan);
+        assert!(plan.contains("English (dts)"), "discovered audio not listed: {}", plan);
+        assert!(plan.contains("Disk:"), "disk line: {}", plan);
+        // A junk "video" still produces a complete plan (the probe degrades gracefully).
+        assert!(plan.contains("(probe failed"), "junk source must degrade gracefully: {}", plan);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2769,6 +2956,7 @@ mod tests {
                 status: QueueStatus::Pending,
                 quality_mean: None,
                 quality_p5: None,
+                target_override: None,
             });
         }
         assert!(app.start_queue());
@@ -2825,6 +3013,7 @@ mod tests {
             status: QueueStatus::Pending,
             quality_mean: None,
             quality_p5: None,
+            target_override: None,
         });
         assert!(!app.start_queue(), "all items auto-skipped: the queue must not start");
         let q = app.queue.lock().unwrap();
@@ -2853,6 +3042,7 @@ mod tests {
             status: QueueStatus::Pending,
             quality_mean: None,
             quality_p5: None,
+            target_override: None,
         });
         app.queue.lock().unwrap().push(QueueItem {
             input_path: PathBuf::from(&input),
@@ -2861,6 +3051,7 @@ mod tests {
             status: QueueStatus::Pending,
             quality_mean: None,
             quality_p5: None,
+            target_override: None,
         });
         assert!(app.start_queue());
         // Wait for the worker to finish the full queue (two sequential full encodes).
@@ -3122,6 +3313,7 @@ struct CliOpts {
     inputs: Vec<PathBuf>,
     output: Option<String>,
     resume: bool,
+    dry_run: bool,
     format: Option<String>,
     encoder: Option<String>,
     preset: Option<String>,
@@ -3143,6 +3335,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
         inputs: Vec::new(),
         output: None,
         resume: false,
+        dry_run: false,
         format: None,
         encoder: None,
         preset: None,
@@ -3174,6 +3367,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
                 opts.output = Some(args[i].clone());
             }
             "--resume" => { opts.resume = true; }
+            "--dry-run" => { opts.dry_run = true; }
             "--format" => {
                 i += 1;
                 if i >= args.len() { return Err("missing value for --format".into()); }
@@ -3281,6 +3475,9 @@ Options:
   -o, --output <PATH>      Single output file (for one input), or the batch output
                            directory when the input is a directory or multiple files
   --resume                 Continue the persisted queue (queue_state.json next to the executable)
+  --dry-run                Probe, detect and plan without encoding: prints a per-file summary
+                           (output path, encoder/preset, VMAF, external tracks, disk pre-flight)
+                           and exits 0
   --format <original|mp4|mkv|webm|m4v>  Output container (default: original = keep source extension)
   --encoder <libsvtav1|libaom-av1|av1_nvenc|av1_qsv>   Encoder (default: from settings.json)
    --preset <0..7|Slow|Quality|Balanced|Balanced+|Medium|Fast|Very Fast|Ultra Fast>  Encoder speed tier (default: Balanced+ = 3)
@@ -3367,6 +3564,85 @@ fn fmt_secs(s: f64) -> String {
 }
 
 /// Runs headless CLI mode and returns the process exit code.
+/// Build the human-readable `--dry-run` plan for one input file: source probing, 3D SBS/TAB
+/// and MVC detection, external .srt/audio discovery, encoder availability and the disk
+/// pre-flight — everything the real job would inspect, minus the encoding itself.
+fn dry_run_plan(app: &Av1App, input: &std::path::Path, output: &std::path::Path) -> String {
+    let log = &app.shared_log;
+    let mut s = String::new();
+    s.push_str(&format!("=== DRY RUN: {} ===\n", input.display()));
+    // Resolved output and the settings this job would run with.
+    let enc = crate::config::encoders()[app.encoder_idx];
+    let enc_ok = app.available_encoders.iter().any(|a| a == enc.name);
+    s.push_str(&format!("  Output:             {}\n", output.display()));
+    s.push_str(&format!("  Container:          {}\n", CONTAINERS[app.format_idx]));
+    s.push_str(&format!(
+        "  Encoder:          {}{}{}\n",
+        enc.label,
+        if enc_ok { String::new() } else { "  (NOT DETECTED)".to_string() },
+        if enc_ok { String::new() } else { format!(" -> falls back to '{}'", crate::config::default_encoder(&app.available_encoders)) },
+    ));
+    s.push_str(&format!("  Preset:             {}\n", crate::config::preset_label(app.preset_idx)));
+    s.push_str(&format!("  Target VMAF:        {:.0}\n", app.target_quality));
+    let (ac, ab) = audio_codec_args(app.audio_codec_idx);
+    s.push_str(&format!(
+        "  Audio:              {}\n",
+        if ac == "copy" { "Copy".to_string() } else { format!("Opus {}k", ab / 1000) }
+    ));
+    // Source probe.
+    match crate::ffmpeg::probe_stream_info(&input.to_string_lossy(), log, None, None) {
+        Some(info) => s.push_str(&format!(
+            "  Source:             {}x{} {:.3}fps {} {:.1}s\n",
+            info.width, info.height,
+            info.fps_num as f64 / (info.fps_den as f64).max(1.0),
+            info.codec, info.duration
+        )),
+        None => s.push_str("  Source:             (probe failed — not a readable video?)\n"),
+    }
+    // 3D SBS/TAB + MVC detection (same probes the real job runs).
+    let stereo = stereo3d::probe_stereo3d(&input.to_string_lossy(), log, None, None, stereo3d_setting_of(app.stereo_3d_idx));
+    s.push_str(&format!(
+        "  3D:                 {}\n",
+        if stereo.layout == stereo3d::StereoLayout::None { "2D".to_string() } else { stereo.label() }
+    ));
+    let mvc = crate::mvc::probe_mvc(&input.to_string_lossy(), log, None, None);
+    s.push_str(&format!(
+        "  MVC:                {}\n",
+        if mvc.is_mvc { format!("H.264 MVC ({})", mvc.evidence) } else { "no".to_string() }
+    ));
+    // External subtitles + audio that the final remux would mux.
+    let subs = crate::subtitles::discover_external_subtitles(input);
+    s.push_str(&format!(
+        "  External subtitles: {}\n",
+        if subs.is_empty() { "none".to_string() } else { subs.iter().map(|x| format!("{} ({})", x.title, x.language)).collect::<Vec<_>>().join(", ") }
+    ));
+    let auds = crate::external_audio::discover_external_audio(input);
+    s.push_str(&format!(
+        "  External audio:     {}\n",
+        if auds.is_empty() { "none".to_string() } else { auds.iter().map(audio_preview_label).collect::<Vec<_>>().join(", ") }
+    ));
+    // Disk pre-flight (same estimate the engine applies before starting).
+    let input_size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    match crate::disk::space_info(output) {
+        Some((free, total)) => {
+            let needed = crate::disk::estimate_needed(input_size);
+            let verdict = if crate::disk::low_space(free, total) {
+                "LOW — the job would pause/fail mid-run"
+            } else if free < needed {
+                "INSUFFICIENT for the pre-flight estimate"
+            } else {
+                "OK"
+            };
+            s.push_str(&format!(
+                "  Disk:               {} free of {} — need ~{} — {}\n",
+                crate::disk::human_size(free), crate::disk::human_size(total), crate::disk::human_size(needed), verdict
+            ));
+        }
+        None => s.push_str("  Disk:               (unknown)\n"),
+    }
+    s
+}
+
 fn run_cli(args: &[String]) -> i32 {
     let opts = match parse_cli_args(args) {
         Ok(o) => o,
@@ -3466,6 +3742,15 @@ fn run_cli(args: &[String]) -> i32 {
         println!("[ERROR] no video files to encode (use -i/--input or pass file/directory arguments)");
         return 1;
     }
+    // --dry-run: probe, detect and plan everything (output path, encoder/preset, VMAF,
+    // external tracks, disk pre-flight) without encoding, then exit 0.
+    if opts.dry_run {
+        for (p, rel) in &expanded {
+            let out = queued_output_path(p, rel, CONTAINERS[app.format_idx], app.add_av1_suffix, &app.batch_output_dir);
+            println!("{}", dry_run_plan(&app, p, &out));
+        }
+        return 0;
+    }
     // Without --resume: start with a fresh queue, ignoring the persisted one.
     if !opts.resume {
         *app.queue.lock().unwrap() = Vec::new();
@@ -3485,6 +3770,7 @@ fn run_cli(args: &[String]) -> i32 {
             status: QueueStatus::Pending,
             quality_mean: None,
             quality_p5: None,
+            target_override: None,
         });
         app.persist_queue();
     } else {
@@ -3552,7 +3838,7 @@ fn run_cli(args: &[String]) -> i32 {
 fn is_cli_flag(a: &str) -> bool {
     matches!(
         a,
-        "--cli" | "-h" | "--help" | "-i" | "--input" | "-o" | "--output" | "--resume"
+        "--cli" | "-h" | "--help" | "-i" | "--input" | "-o" | "--output" | "--resume" | "--dry-run"
             | "--format" | "--encoder" | "--preset" | "--target" | "--metric" | "--floor"
             | "--workers" | "--film-grain" | "--8bit" | "--10bit" | "--no-av1-suffix" | "--no-skip-existing"
             | "--seek-lookback" | "--stereo-3d"

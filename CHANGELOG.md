@@ -2,6 +2,22 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.96 (2026-12-10)
+
+### Fixed
+- **Hardware encoder availability detection.** `ffmpeg -encoders` lists every wrapper compiled into the build (`av1_nvenc`, `av1_qsv`, `av1_amf`, `av1_d3d12va`, `av1_mf`, `av1_vulkan`, …) even when the system lacks the matching GPU or driver, so the v0.95 dropdown markers could still show a broken GPU encoder as available. `config::detect_available` now verifies every candidate with a fast **parallel 1-frame null-sink test encode** (`-f lavfi color=black:s=128x128:d=0.04 -frames:v 1 -c:v <id> -f null -`, 3 s timeout): encoders that fail or hang are reported unavailable (logged as `[ENCODERS] … 1-frame probe failed — treated as unavailable`), and the GUI dropdown shows them greyed-out with the `(not detected)` suffix. The dropdown popup is widened (320 px) so the longer labels never clip.
+
+### Added
+- **Per-item target VMAF in the batch queue.** Every queue row now carries a compact VMAF selector: `Global (N)` follows the Target quality setting, or a dedicated value from an 80–99 ladder can be pinned for that file only — movies at VMAF 95 and TV episodes at 90 in the same batch. The override lives on `QueueItem`, persists in `queue_state.json` (`target_quality` key, absent = global), is displayed as the row's effective target, and is what `run_queue_worker` passes to the engine — so the per-file `<name>_report.txt` records the effective target.
+- **CLI `--dry-run` inspection mode.** `chunk-encoder --cli --dry-run -i <file…>` runs the full inspection chain without encoding: ffprobe source probe, 3D SBS/TAB detection, MVC detection, external `.srt`/audio discovery, encoder availability (with the fallback name when the selection is unavailable) and the disk pre-flight — printing a per-file summary block (resolved output path, container, encoder/preset, target VMAF, audio handling, source info, 3D/MVC, external tracks, disk verdict) and exiting `0`. Documented in the CLI help and both manuals.
+- **External audio preview badge in the GUI.** Alongside the existing external `.srt` preview line on the source card, detected external audio files are listed as `N external audio detected: Italiano (ac3), English (dts) — will be muxed into the output` (green), using the same discovery the remux runs.
+
+### Tests
+- New `config` tests: `detect_available` against the bundled build (libsvtav1 detected, no stray names) and `probe_encoder_runs` accepting a working encoder / rejecting a bogus id. New `main` tests: `queue_vmaf_options` ladder + `effective_target` override precedence, `queue_state.json` roundtrip preserving the override, `encoder_entry_label` `(not detected)` formatting, `audio_preview_label` lowercased extensions, `--dry-run` flag parsing/`is_cli_flag`, and an end-to-end `dry_run_plan` on a junk source with sidecar `.srt`/`.dts` files (graceful probe-failure degradation).
+
+### Docs
+- Both user manuals (IT/EN): the encoder availability entry now documents the 1-frame probe, the batch-queue section gains a "Target VMAF per item / Per-item target VMAF" entry, the CLI options list `--dry-run`, and the external-audio entry mentions the source-card preview; PDFs regenerated for v0.96.
+
 ## v0.95 (2026-12-10)
 
 ### Added
