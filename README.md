@@ -1,38 +1,103 @@
-# ChunkEncoder
+<p align="center">
+  <img src="assets/icon.png" alt="ChunkEncoder" width="128">
+</p>
 
-**Closed-loop, per-scene AV1 encoding** — ChunkEncoder splits a video into scene-aware chunks,
-encodes each chunk with real quality feedback (VMAF / XPSNR / SSIM), and converges every chunk
-onto a user-defined quality target. It ships as a native GUI (egui) and as a headless CLI, and
-bundles a custom FFmpeg build so the release is self-contained.
+<h1 align="center">ChunkEncoder</h1>
 
-Current release: **v0.97**.
+<p align="center">
+  <b>Closed-loop, per-scene AV1 encoding</b> — pick your quality target (VMAF / XPSNR / SSIM)<br>
+  and let the encoder converge every scene to it.<br>
+  Native GUI + headless CLI · 3D SBS/TAB · Blu-ray BDMV &amp; MVC · Windows &amp; Linux
+</p>
 
-## Features
+<p align="center">
+  <a href="https://github.com/brainedroma/chunk-encoder/releases/latest"><img src="https://img.shields.io/github/v/release/brainedroma/chunk-encoder?label=release&color=2da44e" alt="Release"></a>
+  <img src="https://img.shields.io/badge/license-MIT-0a7ebb" alt="License">
+  <img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-59636e" alt="Platform">
+  <img src="https://img.shields.io/badge/codecs-AV1%20%C2%B7%20SVT--AV1%20%C2%B7%20VMAF-bc4c99" alt="Codecs">
+</p>
 
-- **Closed-loop per-scene AV1 encoding** — scene detection, per-chunk binary-search encoding
-  against the selected quality metric, warm-starts and instant resume from a persisted queue.
-- **Quality metrics**: VMAF, XPSNR and SSIM, with a target range of 70–99 and an optional
-  minimum-bitrate floor.
-- **Auto film grain** — measured per title and synthesized into the encode (SVT-AV1 film grain).
-- **External tracks auto-muxed** — `.srt`/`.ass`/`.sub` subtitles and additional audio tracks
-  found next to the source are muxed into the output with graceful per-container degradation.
-- **3D support** — Side-by-Side (SBS) and Top-and-Bottom (TAB) stereo packing with
-  `stereo_mode` metadata and correct SAR/DAR propagation.
-- **Blu-ray folder (BDMV) sources** — point ChunkEncoder at a 2D or 3D MVC Blu-ray rip folder;
-  the longest playlist (main movie) is selected automatically (override with `--bd-playlist`),
-  chapters, audio and external subtitles are preserved. 3D MVC discs (SSIF) are decoded through
-  the bundled MVC pipeline into Full-SBS / Full-TAB.
-- **Encoders**: SVT-AV1 (default), libaom, and hardware NVENC / QSV AV1 where available.
-- **GUI + headless CLI** — batch queue with drag-and-drop, resume, and a `--dry-run` mode that
-  probes and plans without encoding.
+---
 
-## Downloads
+## At a glance
 
-Release zips (Windows and Linux, self-contained: app + `bin/ffmpeg` + `bin/ffprobe` + MVC
-decoder + manuals) are attached to the GitHub releases. Unpack and run `chunk-encoder`
-(Windows: `chunk-encoder.exe`).
+![ChunkEncoder main window](assets/screenshot-main.png)
 
-## Building from source
+*The main window — source &amp; output rows (single file, folder batch or **BD Folder…**),
+quality &amp; output panels, batch queue and live console.*
+
+- **Source / Output** — file, folder or Blu-ray folder; external subtitles &amp; audio tracks are discovered and previewed automatically.
+- **Quality** — encoder (SVT-AV1 / AOM / NVENC / QSV), speed tier, target VMAF 70–99 or XPSNR/SSIM, auto film grain, 10-bit, bitrate floor.
+- **Output** — container (original / MKV / MP4 / WebM), auto-naming, per-job log file.
+- **Queue &amp; console** — drag &amp; drop to queue, per-item VMAF override, color-coded live log.
+
+## Why closed-loop?
+
+| Feature | What it does |
+|---|---|
+| 🎯 **Quality you can name** | Scene-aware chunking plus binary-search encoding against VMAF, XPSNR or SSIM: every chunk converges to your target (70–99) instead of guessing one global CRF. |
+| 🎞️ **Auto film grain** | Noise is measured per chunk and synthesized into the SVT-AV1 encode — grain-true output without the bitrate tax of raw grain. |
+| 💬 **Tracks just work** | External `.srt`/`.ass` subtitles and extra audio tracks found next to the source are auto-discovered and muxed in, with graceful per-container fallback. |
+| 🕶️ **3D &amp; Blu-ray** | SBS / TAB stereo packing with correct `stereo_mode` metadata and SAR/DAR. Blu-ray folder (BDMV) sources — 2D and 3D MVC rips decoded through the bundled JM pipeline into Full-SBS / Full-TAB; the longest playlist is auto-selected (override with `--bd-playlist`), chapters &amp; audio preserved. |
+| 🖥️ **GUI + headless CLI** | Same engine everywhere: batch queue with resume &amp; instant restart, `--dry-run` planning, per-item quality overrides, full automation via flags. |
+| 📦 **Self-contained** | Every release ships a custom static FFmpeg (SVT-AV1, libvmaf, libbluray…) and the JM MVC reference decoder. One zip — nothing to install. |
+
+## The queue
+
+![Batch queue with completed and pending items](assets/screenshot-queue.png)
+
+*Completed items keep their size-reduction summary and measured VMAF (mean / p5); pending items
+can carry a **per-item VMAF override**. The queue survives restarts and Ctrl+C — continue with
+`--resume` or the Resume button.*
+
+## Watch it work
+
+```text
+$ chunk-encoder --cli -i movie.mp4 -o movie.av1.mkv --encoder libsvtav1 --preset "Ultra Fast" --target 92
+
+[ENCODERS] Available: SVT-AV1 (libsvtav1), RaV1e (librav1e), AOM AV1 (libaom-av1)
+Detected quality metric: VMAF (libvmaf) — Ready
+[DISK] pre-flight OK: 148.50 GB free on the output filesystem, ~271.5 MB needed
+[SETUP] workers=auto->4 (16 threads, 1080p)
+[PHASE] Analyzing video & detecting scenes
+[PHASE] Encoding & checking scenes
+[SETUP] film-grain auto — measuring noise per chunk
+[PHASE] Pre-extracting 2 reference chunks via fast keyframe seeking...
+[REF] Extracted 2/2 reference chunks
+[CHUNK 0] scene noise=2.509 -> film-grain=22
+[CHUNK 1] scene noise=2.004 -> film-grain=21
+[CHUNK 1] attempt 0 crf=33 mean=97.72 p5=97.35 bits=134k ACCEPTED (within -0.40 mean / -0.20 p5 tolerance)
+[CHUNK 1] promoted 133833 bytes -> .av1_work\chunk_1.mp4
+50% — 1/2 chunks (Last VMAF: 97.72 | Elapsed: 22.1s)
+[CHUNK 0] attempt 0 crf=30 mean=96.19 p5=93.93 bits=4001k ACCEPTED (within -0.40 mean / -0.20 p5 tolerance)
+[CHUNK 0] promoted 4001072 bytes -> .av1_work\chunk_0.mp4
+[PHASE] Joining segments & remuxing — subtitles, audio & chapters preserved
+[PHASE] Measuring final bitrate
+[DONE] 1 succeeded · 0 failed · 0 cancelled
+```
+
+*Real run — two-scene clip, SVT-AV1 "Ultra Fast", target VMAF 92 (excerpt). Each chunk is
+encoded, measured with libvmaf and re-tried until it meets the target.*
+
+## Download & quick start
+
+**[⬇ Download v0.97 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v0.97)** —
+unpack and run: no installer, no dependencies.
+
+```
+chunk-encoder --cli -i video.mp4 -o out.mkv --target 95
+chunk-encoder --cli -i ./movies -o ./av1 --preset fast            # folder batch
+chunk-encoder --cli -i "C:\Movies\Movie_Name" --bd-playlist 888   # Blu-ray folder
+chunk-encoder --cli --dry-run -i ./movies                          # probe & plan only
+chunk-encoder --cli --resume --no-skip-existing
+```
+
+Run `chunk-encoder --cli -h` for the full option list (`--format`, `--metric`, `--floor`,
+`--workers`, `--film-grain`, `--10bit/--8bit`, `--stereo-3d`, `--bd-playlist`, …). Defaults are
+read from `settings.json` next to the executable; the queue persists in `queue_state.json` for
+`--resume`. Exit codes: `0` = all successful, `1` = error or cancellation.
+
+## Build from source
 
 Requires a Rust toolchain with edition 2024 support (rustc 1.100 or newer was used for v0.97).
 
@@ -54,43 +119,18 @@ wsl -d Debian -- bash /path/to/repo/vendor/build_mvc_decoder.sh
 
 See `vendor/README.md` for decoder resolution order and licenses.
 
-## Usage
+## Documentation
 
-### GUI
-
-Run `chunk-encoder` (or `chunk-encoder.exe`). Pick a source file (or **BD Folder...** for a
-Blu-ray rip), choose encoder/preset/quality target, and start. Drag-and-drop files, folders and
-Blu-ray folders onto the window to queue them.
-
-### CLI
-
-```
-chunk-encoder --cli -i video.mp4 -o out.mp4
-chunk-encoder --cli -i ./videos -o ./encoded --encoder libsvtav1 --preset fast --target 90
-chunk-encoder --cli -i "C:\Movies\Movie_Name" --bd-playlist 888 -o out.mkv   # Blu-ray folder
-chunk-encoder --cli --dry-run -i ./videos                                     # probe + plan only
-chunk-encoder --cli --resume --no-skip-existing
-```
-
-Run `chunk-encoder --cli -h` for the full option list (`--format`, `--metric`, `--floor`,
-`--workers`, `--film-grain`, `--10bit/--8bit`, `--stereo-3d`, `--bd-playlist`, …). Defaults are
-read from `settings.json` next to the executable; the queue persists in `queue_state.json` for
-`--resume`. Exit codes: `0` = all successful, `1` = error or cancellation.
-
-## Manuals
-
-Full user manuals (shipped inside every release zip):
-
-- English: [`ChunkEncoder_Manual_v0.97_EN.pdf`](ChunkEncoder_Manual_v0.97_EN.pdf)
-- Italiano: [`ChunkEncoder_Manual_v0.97_IT.pdf`](ChunkEncoder_Manual_v0.97_IT.pdf)
-
-Regenerate them with `python make_manual.py` (version is read from `Cargo.toml`).
+- 📖 **Manual** — [English](ChunkEncoder_Manual_v0.97_EN.pdf) · [Italiano](ChunkEncoder_Manual_v0.97_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
+- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v0.97
+- ⚖️ **[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)** — bundled FFmpeg (GPL v3, separate program), JM MVC decoder, Rust crates
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
 | `src/` | Rust sources: `main.rs` (GUI + CLI), `engine.rs` (workflow orchestration), `chunk_encode.rs` (closed-loop chunk pipeline), `bluray.rs` (BDMV/MPLS), `mvc.rs` / `stereo3d.rs` (3D), `ffmpeg.rs`, `quality.rs`, `analyze.rs`, `report.rs`, … |
+| `assets/` | README images (icon, screenshots) |
 | `vendor/` | Bundled runtime binaries and the JM decoder builder (see `vendor/README.md`) |
 | `make_manual.py` | Generates the versioned PDF manuals (IT + EN) |
 | `bench_charts.py` | Regenerates the benchmark charts used in the manuals |
