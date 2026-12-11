@@ -599,9 +599,17 @@ fn log_line_color(msg: &str, level: LogLevel, dark: bool) -> Color32 {
             Color32::from_rgb(55, 65, 81)
         };
     }
+    // The "[ENCODERS] Available: ..." summary is logged at Info level by config::detect_available;
+    // render it in the green Success color so the positive result reads clearly.
+    if lower.starts_with("[encoders] available") {
+        return if dark {
+            Color32::from_rgb(90, 220, 120)
+        } else {
+            Color32::from_rgb(16, 135, 65)
+        };
+    }
     // The single muted "[ENCODERS] Not available on this system" summary line renders in neutral
-    // gray (informational, not a warning); the matching "Available" summary uses the green
-    // Success level, so this rule only catches the muted line.
+    // gray (informational, not a warning); the matching "Available" summary is handled above.
     if lower.starts_with("[encoders] not available") {
         return if dark {
             Color32::from_rgb(130, 140, 150)
@@ -1603,18 +1611,25 @@ impl Av1App {
             s.style_mut().spacing.item_spacing.y = 2.0;
             let avail = s.available_width();
             let label_col_w = 84.0;
-            let cb_col_w = 110.0;
+            // Shared width budget for the trailing control column on the Source/Output rows:
+            // Browse (browse_w) + second control (second_w) + item spacing ≈ right_col_w, so the
+            // text inputs stretch to fill the window with no dead space on the right edge.
+            let right_col_w = 176.0;
+            let browse_w = 82.0;
+            let second_w = 88.0;
             let cb_box_h = 28.0;
-            let input_w = (avail - label_col_w - cb_col_w - 185.0).max(120.0);
+            let input_w = (avail - label_col_w - right_col_w - 18.0).max(120.0);
             s.horizontal(|h| {
                 h.with_layout(egui::Layout::left_to_right(Align::Center), |inner| {
                     inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("Source file").halign(Align::Min))
                         .on_hover_text("Single-file mode: the source file (or a Blu-ray folder) to encode. Output is written to the path below (or auto-named next to the source when Auto-name is on).");
                     inner.add(egui::TextEdit::singleline(&mut self.source_path)
                         .desired_width(input_w));
-                    let browse_resp = inner.button("Browse...").on_hover_text("Pick the source file in a file dialog.");
+                    let browse_resp = inner.add(egui::Button::new("Browse...").min_size(egui::Vec2::new(browse_w, cb_box_h)))
+                        .on_hover_text("Pick the source file in a file dialog.");
                     if browse_resp.clicked() { self.choose_source(inner.ctx()); }
-                    let bd_resp = inner.button("BD Folder...").on_hover_text("Pick a Blu-ray folder (a directory containing BDMV/index.bdmv). The longest playlist (main movie) is selected automatically; 3D MVC discs route through the MVC pipeline.");
+                    let bd_resp = inner.add(egui::Button::new("BD Folder...").min_size(egui::Vec2::new(second_w, cb_box_h)))
+                        .on_hover_text("Pick a Blu-ray folder (a directory containing BDMV/index.bdmv). The longest playlist (main movie) is selected automatically; 3D MVC discs route through the MVC pipeline.");
                     if bd_resp.clicked() { self.choose_bd_folder(inner.ctx()); }
                 });
             });
@@ -1657,9 +1672,10 @@ impl Av1App {
                         .on_hover_text("Where to write the encoded output. Keep it auto-named to derive the path from the source filename and format.");
                     inner.add(egui::TextEdit::singleline(&mut self.output_path)
                         .desired_width(input_w));
-                    let browse_resp = inner.button("Browse...").on_hover_text("Pick the output path in a file dialog.");
+                    let browse_resp = inner.add(egui::Button::new("Browse...").min_size(egui::Vec2::new(browse_w, cb_box_h)))
+                        .on_hover_text("Pick the output path in a file dialog.");
                     if browse_resp.clicked() { self.choose_output(inner.ctx()); }
-                    let auto_name_resp = inner.add_sized(egui::Vec2::new(cb_col_w, cb_box_h), egui::Checkbox::new(&mut self.output_is_auto, "Auto-name"))
+                    let auto_name_resp = inner.add_sized(egui::Vec2::new(second_w, cb_box_h), egui::Checkbox::new(&mut self.output_is_auto, "Auto-name"))
                         .on_hover_text("When on, the output path is derived automatically from the source filename and the selected format (e.g. video.av1.mkv). When off, edit the path manually.");
                     if auto_name_resp.clicked() {
                         // Default to "Original" so each output keeps the source's own container,
@@ -2718,11 +2734,14 @@ mod tests {
         );
         assert_eq!(miss_dark, Color32::from_rgb(130, 140, 150));
         assert_eq!(miss_light, Color32::from_rgb(107, 114, 128));
-        // The matching "Available" summary uses the green success level in both themes.
-        let ok_dark = super::log_line_color("[ENCODERS] Available: SVT-AV1 (libsvtav1)", super::LogLevel::Success, true);
-        let ok_light = super::log_line_color("[ENCODERS] Available: SVT-AV1 (libsvtav1)", super::LogLevel::Success, false);
-        assert_eq!(ok_dark, Color32::from_rgb(90, 220, 120));
-        assert_eq!(ok_light, Color32::from_rgb(16, 135, 65));
+        // The matching "Available" summary is logged at Info level by config::detect_available,
+        // but renders in the green success color in both themes (explicit branch in log_line_color).
+        for level in [super::LogLevel::Info, super::LogLevel::Success] {
+            let ok_dark = super::log_line_color("[ENCODERS] Available: SVT-AV1 (libsvtav1)", level, true);
+            let ok_light = super::log_line_color("[ENCODERS] Available: SVT-AV1 (libsvtav1)", level, false);
+            assert_eq!(ok_dark, Color32::from_rgb(90, 220, 120));
+            assert_eq!(ok_light, Color32::from_rgb(16, 135, 65));
+        }
     }
 
     #[test]
@@ -4344,7 +4363,7 @@ fn main() -> eframe::Result {
     }
     let mut native_options = eframe::NativeOptions::default();
     native_options.viewport =
-        native_options.viewport.with_inner_size([1330.0, 620.0]).with_min_inner_size([1310.0, 560.0]);
+        native_options.viewport.with_inner_size([1330.0, 620.0]).with_min_inner_size([1260.0, 560.0]);
     if let Some(icon) = window_icon() {
         native_options.viewport = native_options.viewport.with_icon(icon);
     }
