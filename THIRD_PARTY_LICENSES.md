@@ -10,6 +10,9 @@ The release packages ship a custom **statically linked FFmpeg build** as
 ChunkEncoder invokes it as a **separate program** (subprocess); it does not link against FFmpeg,
 so the MIT license of ChunkEncoder's own code is unaffected (mere aggregation).
 
+The v0.97 release bundles FFmpeg `N-129876-gaf226e2171` (master-branch auto-build of
+2026-12-11); `bin/ffmpeg.exe -version` prints the exact build of any packaged copy.
+
 The bundled build is configured with `--enable-gpl --enable-version3`, which makes the
 distribution of that build subject to the **GNU General Public License, version 3 or later**
 (the `LICENSE.txt` shipped with the FFmpeg source/distribution tree). Notable enabled

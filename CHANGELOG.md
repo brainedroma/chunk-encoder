@@ -11,6 +11,9 @@ All entries below are reconstructed from git history (one release per commit, ta
 - **CLI: BD directories + `--bd-playlist <N|auto>`.** A directory input that is a BD folder is encoded as a single Blu-ray title (no recursive `.m2ts` scan); `--bd-playlist` pins the playlist number (or `auto` for the default longest). `--dry-run` reports the BD root (2D/3D), the full playlist table with the resolved selection, the stream probe through the `bluray:` URL, external tracks and a disk estimate based on the playlist's clip sizes.
 - **Short-playlist fallback.** Playlists below libbluray's 180 s title floor (bonus features, trailers) are extracted directly from their `BDMV/STREAM/*.m2ts` clips (`-ss <in> -t <dur>` per PlayItem + concat demuxer), so every playlist on the disc is encodable.
 
+### Changed
+- **Bundled FFmpeg build refreshed to `N-129876-gaf226e2171` (2026-12-11 auto-build)**, replacing `N-129000-g64f6bcffaf` (2026-11-17). The new static GPL build (same component set: SVT-AV1, libvmaf, libbluray, x264/x265, dav1d, libaom, …) was validated with the full test suite (141 tests: probing, scene analysis, closed-loop SVT-AV1+VMAF encodes, `bluray:` BD extraction, remux) and an end-to-end CLI encode before bundling.
+
 ### Fixed
 - **`probe_stream_info` never reported audio/subtitle codecs.** The ffprobe invocation requested `stream=codec_name,width,height,…` without `codec_type`, so the JSON carried no type field and `audio_codecs`/`subtitle_codecs` were always empty — the MP4/M4V compatibility warning could never fire from a real probe. `codec_type` is now requested, making the source-card warning and the engine's MP4 check work as designed.
 
