@@ -82,7 +82,6 @@ additional license is required from ChunkEncoder itself.
 
 ## 6. Project assets
 
-The ChunkEncoder icons and artwork (`icon.ico`, `ChunkEncoder-icon*.png`,
-`ChunkEncoder-beaver-transparent.png`) are project assets distributed with the application.
-The user manuals (`ChunkEncoder_Manual_v*_IT.pdf` / `_EN.pdf`) and `CHANGELOG.md` are part of
-this repository.
+The ChunkEncoder icon (`icon.ico`, embedded as the application/window icon via `icon.rc`) is a
+project asset distributed with the application. The user manuals
+(`ChunkEncoder_Manual_v*_IT.pdf` / `_EN.pdf`) and `CHANGELOG.md` are part of this repository.
