@@ -112,7 +112,7 @@ pub fn discover_external_audio(source_path: &Path) -> Vec<ExternalAudio> {
             out.push(ExternalAudio { path: entry.path(), language, title });
         }
     }
-    out.sort_by(|a, b| a.file_name_lower().cmp(&b.file_name_lower()));
+    out.sort_by_key(|a| a.file_name_lower());
     out
 }
 

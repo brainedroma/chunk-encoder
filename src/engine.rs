@@ -302,8 +302,8 @@ pub fn run_workflow(
     // cannot store natively, warn that those streams may be converted or dropped on remux.
     {
         let out_ext = std::path::Path::new(output).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
-        if out_ext == "mp4" || out_ext == "m4v" {
-            if let Some(src) = &src {
+        if (out_ext == "mp4" || out_ext == "m4v")
+            && let Some(src) = &src {
                 let flagged = ffmpeg::mp4_incompatible_codecs(&src.audio_codecs, &src.subtitle_codecs);
                 if !flagged.is_empty() {
                     crate::ffmpeg::log_warning(log, format!(
@@ -312,7 +312,6 @@ pub fn run_workflow(
                     ));
                 }
             }
-        }
     }
 
     // 2. Resolve + validate encoder against this ffmpeg build.
@@ -331,14 +330,14 @@ pub fn run_workflow(
     };
 
     let preset_args = crate::config::preset_args(&encoder, preset_idx);
-    crate::ffmpeg::log_push(log, format!("[PHASE] Analyzing video & detecting scenes"));
+    crate::ffmpeg::log_push(log, "[PHASE] Analyzing video & detecting scenes".to_string());
     { let mut p = progress.lock().unwrap(); p.current_phase = "Analyzing video & detecting scenes".into(); }
     // 3. Scene pre-analysis.
     let analysis = match chunk_encode::analyze(input, log, cancelled, registry) {
         Ok(a) => a,
         Err(e) => {
             crate::ffmpeg::log_push(log, format!("[ANALYZE] error: {}", e));
-            ChunkAnalysis { n_frames: 0, duration: src.as_ref().and_then(|s| Some(s.duration)).unwrap_or(0.0), scenes: vec![] }
+            ChunkAnalysis { n_frames: 0, duration: src.as_ref().map(|s| s.duration).unwrap_or(0.0), scenes: vec![] }
         },
     };
 
@@ -382,7 +381,7 @@ pub fn run_workflow(
                 Err(e) => crate::ffmpeg::log_push(log, format!("[VERIFY] whole-file check failed: {}", e)),
             }
         } else {
-            crate::ffmpeg::log_push(log, format!("[VERIFY] whole-file encode failed"));
+            crate::ffmpeg::log_push(log, "[VERIFY] whole-file encode failed".to_string());
         }
           { let mut p = progress.lock().unwrap(); p.advance(); }
          passes.push(PassRecord { pass: 1, crf, score_mean: quality.mean, score_p5: quality.percentile5, accepted: ok });
@@ -443,25 +442,23 @@ pub fn run_workflow(
     let output_exists = std::fs::metadata(output).is_ok();
     let success = ok_passes > 0 && output_exists;
     // The MVC stacking workdir is a build artifact: drop it once the output is complete.
-    if success && video_input != input {
-        if let Some(p) = std::path::Path::new(&video_input).parent() {
+    if success && video_input != input
+        && let Some(p) = std::path::Path::new(&video_input).parent() {
             let _ = std::fs::remove_dir_all(p);
         }
-    }
     // The Blu-ray working MKV + chapters file are build artifacts too: drop them on success
     // (they stay behind on failure for debugging, like the MVC workdir).
-    if success {
-        if let Some(e) = &bd_extracted {
+    if success
+        && let Some(e) = &bd_extracted {
             let _ = std::fs::remove_file(&e.work);
             if let Some(c) = &e.chapters {
                 let _ = std::fs::remove_file(c);
             }
         }
-    }
     if !success {
         // A mid-run Cancel produces no final output by design: pin the bar at the fraction reached
         // and report cancellation instead of a hard error or a jump to 100%.
-        let was_cancelled = cancelled.map_or(false, |c| c.load(std::sync::atomic::Ordering::Relaxed));
+        let was_cancelled = cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
         if was_cancelled {
             let mut p = progress.lock().unwrap();
             p.cancel();

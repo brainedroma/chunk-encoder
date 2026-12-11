@@ -2,6 +2,13 @@
 name = "chunk-encoder"
 version = "0.97.0"
 edition = "2024"
+description = "Closed-loop per-scene AV1 encoder with VMAF/XPSNR/SSIM quality targeting, auto film grain, external subtitle/audio muxing, 3D SBS/TAB and Blu-ray BDMV/MVC support — GUI and headless CLI."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/YOUR-USERNAME/chunk-encoder"
+authors = ["ChunkEncoder contributors"]
+keywords = ["av1", "video", "encoder", "ffmpeg", "bluray"]
+categories = ["multimedia::video", "command-line-utilities"]
 
 [dependencies]
 eframe = { version = "0.37", features = ["glow"] }

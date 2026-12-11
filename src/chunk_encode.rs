@@ -327,7 +327,7 @@ pub fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<
     let args: Vec<String> = vec![
         ff.to_string_lossy().into(),
         "-v".into(), "error".into(),
-        "-i".into(), base.into(),
+        "-i".into(), base,
         "-select_streams".into(), "v:0".into(),
         "-show_entries".into(), "frame=pts_time,pict_type,pkt_size,tags:frame_tags".into(),
         "-of".into(), "json".into(),
@@ -419,8 +419,8 @@ fn run_scdet_pass(
         ff.to_string_lossy().into(),
         "-hide_banner".into(),
         "-v".into(), "info".into(),
-        "-i".into(), base.into(),
-        "-vf".into(), format!("scdet=threshold={threshold}").into(),
+        "-i".into(), base,
+        "-vf".into(), format!("scdet=threshold={threshold}"),
         "-an".into(),
         "-f".into(), "null".into(),
         "-".into(),
@@ -432,10 +432,7 @@ fn run_scdet_pass(
         if !line.contains("[Parsed_scdet") { continue; }
         let t = num_after(line, "lavfi.scd.time:");
         let s = num_after(line, "lavfi.scd.score:");
-        match (t, s) {
-            (Some(t), Some(s)) => events.push((t, s)),
-            _ => {}
-        }
+        if let (Some(t), Some(s)) = (t, s) { events.push((t, s)) }
     }
     // Align each event to the nearest frame by pts and store its score (only when the pass succeeded).
     let n_events = events.len();
@@ -702,19 +699,19 @@ pub fn quality_to_crf(q: f64) -> u32 {
 
 fn encoder_flags(encoder: &str, crf: u32) -> Vec<String> {
     match encoder {
-        "libsvtav1" => vec!["-crf".into(), format!("{crf}").into()],
-        "librav1e" => vec!["-crf".into(), format!("{crf}").into()],
-        "libaom-av1" => vec!["-crf".into(), format!("{crf}").into(), "-b:v".into(), "0".into()],
+        "libsvtav1" => vec!["-crf".into(), format!("{crf}")],
+        "librav1e" => vec!["-crf".into(), format!("{crf}")],
+        "libaom-av1" => vec!["-crf".into(), format!("{crf}"), "-b:v".into(), "0".into()],
         "av1_nvenc" => vec![
-            "-rc".into(), "vbr".into(), "-cq".into(), format!("{crf}").into(), "-b:v".into(), "0".into(),
+            "-rc".into(), "vbr".into(), "-cq".into(), format!("{crf}"), "-b:v".into(), "0".into(),
         ],
-        "av1_qsv" => vec!["-global_quality".into(), format!("{crf}").into()],
+        "av1_qsv" => vec!["-global_quality".into(), format!("{crf}")],
         "av1_amf" => vec![
-            "-qp_i".into(), format!("{crf}").into(),
-            "-qp_p".into(), format!("{crf}").into(),
-            "-qp_b".into(), format!("{crf}").into(),
+            "-qp_i".into(), format!("{crf}"),
+            "-qp_p".into(), format!("{crf}"),
+            "-qp_b".into(), format!("{crf}"),
         ],
-        _ => vec!["-crf".into(), format!("{crf}").into()],
+        _ => vec!["-crf".into(), format!("{crf}")],
     }
 }
 
@@ -830,14 +827,13 @@ fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_sta
     let mut pending: Vec<usize> = Vec::new();
     for idx in 0..ranges.len() {
         // Stop claiming new extractions once cancellation is requested.
-        if let Some(c) = cancelled {
-            if c.load(Ordering::Relaxed) { break; }
-        }
+        if let Some(c) = cancelled
+            && c.load(Ordering::Relaxed) { break; }
         let r = &ranges[idx];
         let expected_frames = r.end_idx.saturating_sub(r.start_idx);
         // A chunk is trusted when it is recorded in state.json with a matching on-disk file, so its
         // reference is never needed (the resume path skips verification entirely).
-        let trusted = job_state.lock().unwrap().completed_chunks.get(&idx).map_or(false, |rec| {
+        let trusted = job_state.lock().unwrap().completed_chunks.get(&idx).is_some_and(|rec| {
             rec.frames == expected_frames && rec.mean_score > 0.0
                 && fs::metadata(wd.join(format!("chunk_{idx}.mp4"))).map(|m| m.len()).unwrap_or(0) == rec.file_size
         });
@@ -852,9 +848,8 @@ fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_sta
     let mut extracted = 0usize;
     for &idx in &pending {
         // Stop claiming new extractions once cancellation is requested.
-        if let Some(c) = cancelled {
-            if c.load(Ordering::Relaxed) { break; }
-        }
+        if let Some(c) = cancelled
+            && c.load(Ordering::Relaxed) { break; }
         let r = &ranges[idx];
         let ref_path = wd.join(format!("ref_{idx}.mp4"));
         let args = reference_extraction_args(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), lookback_s, threads_per_worker, &ref_path);
@@ -957,12 +952,10 @@ pub fn physical_core_count() -> usize {
             if let Ok(out) = std::process::Command::new("powershell")
                 .args(["-NoProfile", "-Command", "& (Get-CimInstance Win32_Processor | Select -ExpandProperty NumberOfCores)"])
                 .output()
-            {
-                if let Ok(s) = String::from_utf8(out.stdout) {
+                && let Ok(s) = String::from_utf8(out.stdout) {
                     let n: usize = s.lines().filter_map(|l| l.trim().parse::<usize>().ok()).sum();
                     if n > 0 { return n; }
                 }
-            }
         }
         let fallback = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         (fallback / 2).max(1)
@@ -1007,7 +1000,7 @@ pub fn resolution_label(height: u32) -> String {
 /// `-svtav1-params` entry is present its value is extended with `:lp=...` (unless already set);
 /// otherwise a fresh `-svtav1-params lp=...` pair is appended.
 fn svtav1_params(preset_args: &[String], threads: usize, hdr: &crate::ffmpeg::HdrMetadata, grain_level: u32, grain_enabled: bool) -> Vec<String> {
-    let mut out: Vec<String> = preset_args.iter().cloned().collect();
+    let mut out: Vec<String> = preset_args.to_vec();
     let hdr_flags: Vec<String> = hdr.svtav1_flags();
     match out.iter().position(|a| a == "-svtav1-params") {
         Some(i) => {
@@ -1295,11 +1288,10 @@ fn parse_ssim_noise_metrics(text: &str) -> Vec<f64> {
     let mut out = Vec::new();
     for line in text.lines() {
         let up = line.to_uppercase();
-        if let Some(pos) = up.find("ALL:") {
-            if let Some(v) = parse_leading_number(&line[pos + 4..]) {
+        if let Some(pos) = up.find("ALL:")
+            && let Some(v) = parse_leading_number(&line[pos + 4..]) {
                 out.push((1.0 - v).clamp(0.0, 1.0) * 100.0);
             }
-        }
     }
     out
 }
@@ -1355,13 +1347,13 @@ fn percentile_25(vals: &[f64]) -> f64 {
     let loaded = fs::read_to_string(&state_path)
         .ok()
         .and_then(|s| serde_json::from_str::<JobState>(&s).ok());
-    let matched = loaded.as_ref().map_or(false, |l| l.matches_job_params(&current_state));
+    let matched = loaded.as_ref().is_some_and(|l| l.matches_job_params(&current_state));
     if matched {
         if let Some(loaded) = loaded {
             crate::ffmpeg::log_push(log, "[RESUME] state.json matches — keeping cached chunks".into());
             // Import the verified-chunk ledger from the previous run so this resume can skip both
             // reference extraction and verification for those chunks (zero recompute).
-            current_state.completed_chunks.extend(loaded.completed_chunks.into_iter());
+            current_state.completed_chunks.extend(loaded.completed_chunks);
             clean_orphan_files(&wd);
         }
     } else {
@@ -1442,7 +1434,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         break;
                     }
                     // Stop starting new chunks once cancelled.
-                    if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { break; } }
+                    if let Some(c) = cancelled && c.load(Ordering::Relaxed) { break; }
                     // In-job disk monitor: the work dir keeps growing with references and chunk
                     // files, so pause before starting a new chunk while the output filesystem is
                     // low on space instead of letting ffmpeg fail with "No space left on device".
@@ -1521,8 +1513,8 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     if best_enc.is_none() {
                         // Frame-count integrity: only reuse the cached chunk when its decoded
                         // frame/packet count exactly matches the expected scene length.
-                        if let Ok(m) = fs::metadata(&canonical) {
-                            if m.len() > 1024 {
+                        if let Ok(m) = fs::metadata(&canonical)
+                            && m.len() > 1024 {
                                 match probe_chunk_frame_count(&canonical, log) {
                                     Some(actual) if expected_frames > 0 && actual == expected_frames => {
                                         best_enc = Some(canonical.clone());
@@ -1558,7 +1550,6 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                     }
                                 }
                             }
-                        }
                     }
 
                     let will_encode = best_enc.is_none();
@@ -1577,13 +1568,12 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         // with this chunk's relative scene-complexity offset vs. the base CRF.
                         let base_crf = quality_to_crf(target_quality) as f64;
                         let tol = warm_tolerance(target_quality);
-                        if crf_history.len() >= 2 {
-                            if let Some(rolling_avg) = crf_history.rolling_mean() {
+                        if crf_history.len() >= 2
+                            && let Some(rolling_avg) = crf_history.rolling_mean() {
                                 let warm_crf = warm_start_crf(rolling_avg, r.crf, base_crf);
                                 crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] warm-start crf={warm_crf:.1} (base={base_crf:.1}, rolling_avg={rolling_avg:.1})"));
                                 cur_crf = warm_crf;
                             }
-                        }
                         // High-grain warm-start: when heavy analog film grain coincides with a high
                         // perceptual target, start the closed loop closer to lossless (lower CRF) so it
                         // needs fewer retries. Clamped to the CRF 14 floor; a no-op below threshold.
@@ -1595,16 +1585,16 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         
                          for a in 0..=MAX_RETRIES {
                             // Cancel check at the top of every retry iteration.
-                            if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { cancelled_mid = true; break; } }
+                            if let Some(c) = cancelled && c.load(Ordering::Relaxed) { cancelled_mid = true; break; }
                           progress.lock().unwrap().set_current_attempt(a as u32 + 1);
                          let enc_path = wd.join(format!("chunk_{idx}_{a}.mp4"));
                             last_enc = Some(enc_path.clone());
                           // Encode from the pre-extracted lossless reference: no re-trim and no full-source decode.
                           attempts += 1;
-                           let ok = encode_one(&ref_path.to_string_lossy(), encoder, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, &hdr, &preset_args, threads_per_worker, grain, film_grain_mode.is_on());
+                           let ok = encode_one(&ref_path.to_string_lossy(), encoder, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, hdr, preset_args, threads_per_worker, grain, film_grain_mode.is_on());
                                 // (attempt progress is recorded via log_push/log_retry below)
                             // Cancel check right after encoding.
-                            if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { cancelled_mid = true; break; } }
+                            if let Some(c) = cancelled && c.load(Ordering::Relaxed) { cancelled_mid = true; break; }
                         if !ok {
                             break;
                         }
@@ -1713,17 +1703,16 @@ Ok(sc) => {
                         // Remove the reference clip once the chunk is finalized.
                         let _ = fs::remove_file(&ref_path);
                         // Immediately persist freshly-encoded chunks so a resumed run can skip recompute.
-                        if will_encode {
-                            if let Ok(mm) = fs::metadata(&canonical) {
+                        if will_encode
+                            && let Ok(mm) = fs::metadata(&canonical) {
                                 let mean = best_score.as_ref().map(|s| s.mean).unwrap_or(0.0);
                                 let p5 = best_score.as_ref().map(|s| s.p5).unwrap_or(0.0);
                                 record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, best_crf, grain);
                             }
-                        }
                     }
                     // Warn when we had to settle for best-effort without fully meeting quality + bitrate floor.
-                    if let Some(pe) = &best_enc {
-                        if !did_accept {
+                    if let Some(pe) = &best_enc
+                        && !did_accept {
                             let dur = r.duration_s.max(0.001);
                             let bytes = fs::metadata(pe).map(|mm| mm.len()).unwrap_or(0);
                             let kbps = (bytes as f64 * 8.0) / (dur * 1000.0);
@@ -1733,7 +1722,6 @@ Ok(sc) => {
                                 "[CHUNK {idx}] max retries exhausted — accepted best-effort crf={best_crf:.0} mean={mean:.2} p5={p5:.2} bits={kbps:.0}k (target {:.0}, floor {:.0}k)",
                                 target_quality, min_kbps));
                         }
-                    }
                     { let mut p = progress.lock().unwrap(); p.advance(); }
                     scores.lock().unwrap()[idx] = best_score;
                     // Canonical holds the chunk after promotion (or was reused from cache); point the
@@ -1757,19 +1745,18 @@ Ok(sc) => {
 
     let mut all_ok = true;
     for i in 0..n {
-        if !final_paths.lock().unwrap()[i].as_ref().map_or(true, |p| fs::exists(p).unwrap_or(false)) {
+        if !final_paths.lock().unwrap()[i].as_ref().is_none_or(|p| fs::exists(p).unwrap_or(false)) {
             all_ok = false;
         }
     }
     let _ok_flags_ok = all_ok;
 
-    if let Some(c) = cancelled {
-        if c.load(Ordering::Relaxed) {
-            crate::ffmpeg::log_push(log, format!("[PHASE] Cancelled — skipping join & remux"));
+    if let Some(c) = cancelled
+        && c.load(Ordering::Relaxed) {
+            crate::ffmpeg::log_push(log, "[PHASE] Cancelled — skipping join & remux".to_string());
             return ChunkRunResult { ok: false, scores: scores.lock().unwrap().clone(), chunks: chunk_outcomes.lock().unwrap().clone() };
         }
-    }
-    crate::ffmpeg::log_push(log, format!("[PHASE] Joining segments & remuxing"));
+    crate::ffmpeg::log_push(log, "[PHASE] Joining segments & remuxing".to_string());
     { let mut p = progress.lock().unwrap(); p.current_phase = "Joining segments & remuxing".into(); }
     // Build the concat-demuxer list from each chunk's BEST-scoring attempt path.
     let mut lines: Vec<String> = Vec::new();
@@ -2007,8 +1994,8 @@ fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &st
     // otherwise try to copy raw SRT, an explicit per-stream SRT encode). Output stream 0 is the
     // mapped video; embedded audio, then the external audio tracks, then the embedded subtitles
     // follow, so the first external subtitle lands at output index 1 + audio + ext_audio + embedded_count.
-    if ext_inputs && !ext_subs.is_empty() {
-        if let Some(codec) = crate::subtitles::subtitle_codec_for_container(ext) {
+    if ext_inputs && !ext_subs.is_empty()
+        && let Some(codec) = crate::subtitles::subtitle_codec_for_container(ext) {
             let out_base = src_stream_counts.map(|(a, s)| 1 + a + ext_audios.len() + s).unwrap_or(0);
             // Per-stream codec selection for MKV (SubRip) and WebM (SRT -> WebVTT): the global
             // `-c copy` must not carry the raw SRT into those containers unchanged.
@@ -2016,7 +2003,6 @@ fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &st
                 ext_subs, out_base, codec, matches!(ext, "mkv" | "webm"), src_stream_counts.map(|(_, s)| s),
             ));
         }
-    }
     // External audio metadata + container/codec-aware transcoding (MP4: AAC for the codecs it
     // cannot store; WebM: libopus; MKV/Opus modes: nothing beyond the global audio handling).
     if ext_inputs && !ext_audios.is_empty() {
@@ -2167,7 +2153,7 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
     for (ci, maps) in candidates.iter().enumerate() {
         let ext_inputs = ci == 0 && (!ext_subs.is_empty() || !all_ext_audio.is_empty());
         let args = remux_args(&ff, combined, input, maps, &ext, hdr, output, audio_codec, audio_bitrate, &ext_subs, src_stream_counts, ext_inputs, stereo, &all_ext_audio, &ext_audio_copy_safe);
-        if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { return false; } }
+        if let Some(c) = cancelled && c.load(Ordering::Relaxed) { return false; }
         let (ok, _stdout, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
         if ok && file_non_empty(output) {
             return true;
@@ -2229,7 +2215,7 @@ pub fn encode_whole_file(input: &str, audio_src: &str, output: &str, encoder: &s
         a.push(if ten_bit || hdr.force_ten_bit() { "yuv420p10le".to_string() } else { "yuv420p".to_string() });
         a.push("-an".into());
         a.push(combined.display().to_string());
-        if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { return false; } }
+        if let Some(c) = cancelled && c.load(Ordering::Relaxed) { return false; }
         if !crate::ffmpeg::run_cmd_cancelled(&a, log, cancelled, registry, None).0 || !file_non_empty(&combined) {
             return false;
         }
@@ -2683,7 +2669,7 @@ use std::sync::{Arc, Mutex};
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let refp = wd.join(format!("ref_{i}.mp4"));
             assert!(super::extract_reference(&input, r.start_s, r.end_idx.saturating_sub(r.start_idx), refp.clone(), &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S), "pre-reference failed for chunk {i}");
-            assert!(super::encode_one(&refp.to_string_lossy(), "libsvtav1", initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false), "pre-encode failed for chunk {i}");
+            assert!(super::encode_one(&refp.to_string_lossy(), "libsvtav1", initial_crf, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false), "pre-encode failed for chunk {i}");
             assert!(std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0) > 1024, "cached chunk too small");
         }
         // Write the matching job-state fingerprint so the resume run keeps (rather than clears) the cache.
@@ -2774,7 +2760,7 @@ use std::sync::{Arc, Mutex};
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let refp = wd.join(format!("ref_{i}.mp4"));
             assert!(super::extract_reference(&input, r.start_s, r.end_idx.saturating_sub(r.start_idx), refp.clone(), &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S), "pre-reference failed for chunk {i}");
-            assert!(super::encode_one(&refp.to_string_lossy(), "libsvtav1", initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false), "pre-encode failed for chunk {i}");
+            assert!(super::encode_one(&refp.to_string_lossy(), "libsvtav1", initial_crf, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false), "pre-encode failed for chunk {i}");
             assert!(std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0) > 1024, "cached chunk too small");
         }
         let mut state = super::current_job_state(&input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
@@ -2897,7 +2883,7 @@ use std::sync::{Arc, Mutex};
             let canonical = wd.join(format!("chunk_{i}.mp4"));
             let refp = wd.join(format!("ref_{i}.mp4"));
             assert!(super::extract_reference(&input, r.start_s, r.end_idx.saturating_sub(r.start_idx), refp.clone(), &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S), "pre-reference failed for chunk {i}");
-            assert!(super::encode_one(&refp.to_string_lossy(), "libsvtav1", initial_crf as u32, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false), "pre-encode failed for chunk {i}");
+            assert!(super::encode_one(&refp.to_string_lossy(), "libsvtav1", initial_crf, canonical.clone(), &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 1, 0, false), "pre-encode failed for chunk {i}");
             assert!(std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0) > 1024, "cached chunk too small");
         }
         let mut state = super::current_job_state(&input, "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false);
@@ -2956,7 +2942,7 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::estimate_svtav1_grain(100.0), 35);
 
         // Percentile behavior.
-        assert!((super::percentile_25(&vec![0.0, 0.2, 0.4, 0.6, 0.8]) - 0.2).abs() < 1e-9);
+        assert!((super::percentile_25(&[0.0, 0.2, 0.4, 0.6, 0.8]) - 0.2).abs() < 1e-9);
         assert_eq!(super::percentile_25(&[]), 0.0);
     }
 

@@ -184,6 +184,14 @@ foreach ($m in @($ManualIt, $ManualEn)) {
 }
 Copy-Item (Join-Path $Root "CHANGELOG.md") (Join-Path $WinStage "CHANGELOG.md") -Force
 Copy-Item (Join-Path $Root "CHANGELOG.md") (Join-Path $LinuxStage "CHANGELOG.md") -Force
+# Ship the project license, third-party attributions and the README inside every release zip.
+foreach ($doc in @("LICENSE", "THIRD_PARTY_LICENSES.md", "README.md")) {
+    $docSrc = Join-Path $Root $doc
+    if (Test-Path $docSrc) {
+        Copy-Item $docSrc (Join-Path $WinStage $doc) -Force
+        Copy-Item $docSrc (Join-Path $LinuxStage $doc) -Force
+    }
+}
 
 Write-Host "=== [4/5] Verifying staging ..."
 if ((Get-Item (Join-Path $WinStage "chunk-encoder.exe")).Length -le 0) { throw "Windows executable is empty" }

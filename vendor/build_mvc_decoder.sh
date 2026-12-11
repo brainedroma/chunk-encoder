@@ -1,8 +1,9 @@
 #!/bin/bash
 # Build the JM reference MVC decoder (ldecod) for Linux (native) and Windows (mingw-w64 cross).
-# Run from Windows:  wsl -d Debian -- bash /mnt/g/Strata/chunkencoder/vendor/build_mvc_decoder.sh
+# Run from Windows:  wsl -d Debian -- bash /path/to/repo/vendor/build_mvc_decoder.sh
 set -x
-REPO=/mnt/g/Strata/chunkencoder
+# Repo root = the parent of this script's directory (works wherever the repo is cloned).
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
 SRC=$HOME/jm-src
 rm -rf "$SRC" "$HOME/jm-build"
 mkdir -p "$SRC" "$HOME/jm-build"

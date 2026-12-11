@@ -38,7 +38,7 @@ pub struct LogStore {
 impl LogStore {
     pub fn push(&mut self, level: LogLevel, msg: &str) {
         if self.entries.len() > 500 {
-            let mut drop = (self.entries.len() as usize - 500).max(1);
+            let mut drop = (self.entries.len() - 500).max(1);
             while drop > 0 && !self.entries.is_empty() {
                 self.entries.pop_front();
                 drop -= 1;
@@ -109,11 +109,10 @@ pub fn job_log_path(output_path: &std::path::Path) -> std::path::PathBuf {
 /// batch queue writes each job's own lines to its own log exactly once.
 pub fn save_job_log(log: &CmdLog, output_path: &str) {
     let path = job_log_path(std::path::Path::new(output_path));
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty() {
             let _ = std::fs::create_dir_all(parent);
         }
-    }
     let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         Ok(f) => f,
         Err(_) => return,
@@ -420,26 +419,23 @@ pub fn probe_hdr(input: &str, log: &CmdLog, cancelled: Option<&AtomicBool>, regi
         Err(_) => return HdrMetadata::default(),
     };
     let mut meta = HdrMetadata::default();
-    if let Some(arr) = json["streams"].as_array() {
-        if let Some(stream) = arr.first() {
+    if let Some(arr) = json["streams"].as_array()
+        && let Some(stream) = arr.first() {
             meta.color_primaries = stream.get("color_primaries").and_then(|v| v.as_str()).map(|s| s.to_string());
             meta.color_transfer = stream.get("color_transfer").and_then(|v| v.as_str()).map(|s| s.to_string());
             meta.color_space = stream.get("color_space").and_then(|v| v.as_str()).map(|s| s.to_string());
             meta.color_range = stream.get("color_range").and_then(|v| v.as_str()).map(|s| s.to_string());
             for entry in find_side_data_entries(&json) {
-                if let Some(md) = parse_mastering_display(entry) {
-                    if meta.mastering_display.is_none() {
+                if let Some(md) = parse_mastering_display(entry)
+                    && meta.mastering_display.is_none() {
                         meta.mastering_display = Some(md);
                     }
-                }
-                if let Some(cl) = parse_content_light(entry) {
-                    if meta.content_light.is_none() {
+                if let Some(cl) = parse_content_light(entry)
+                    && meta.content_light.is_none() {
                         meta.content_light = Some(cl);
                     }
-                }
             }
         }
-    }
     meta
 }
 
@@ -609,7 +605,7 @@ pub fn spawn_cmd(args: &[String], cwd: Option<&std::path::Path>) -> Result<std::
 /// `cwd` sets the working directory of the child process (relative output paths resolve against it).
 pub fn run_cmd_cancelled(args: &[String], log: &CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&ProcessRegistry>, cwd: Option<&std::path::Path>) -> (bool, String, String) {
     log_push(log, format!("{} ", args.join(" ")));
-    let mut child_opt = match spawn_cmd(&args, cwd)
+    let mut child_opt = match spawn_cmd(args, cwd)
     {
         Ok(c) => c,
         Err(e) => return (false, String::new(), e.to_string()),
@@ -637,8 +633,8 @@ pub fn run_cmd_cancelled(args: &[String], log: &CmdLog, cancelled: Option<&Atomi
     // consistent with the process that is actually running. The reader threads above unblock once the
     // child exits and its pipes close; joining them here collects any buffered output.
     loop {
-        if let Some(canc) = cancelled {
-            if canc.load(Ordering::Relaxed) {
+        if let Some(canc) = cancelled
+            && canc.load(Ordering::Relaxed) {
                 kill_pid(pid);
                 let _ = child_opt.wait();
                 let out = drain_output(stdout_thread);
@@ -646,7 +642,6 @@ pub fn run_cmd_cancelled(args: &[String], log: &CmdLog, cancelled: Option<&Atomi
                 if let Some(reg) = registry { reg.lock().unwrap().retain(|t| t.pid != pid); }
                 return (false, String::from_utf8_lossy(&out).to_string(), "cancelled".into());
             }
-        }
         match child_opt.try_wait() {
             Ok(Some(status)) => {
                 let out = drain_output(stdout_thread);

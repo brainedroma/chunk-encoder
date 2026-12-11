@@ -411,19 +411,19 @@ fn save_settings(p: &SavedPrefs) {
         "workers": p.workers,
         "metric_idx": p.metric_idx,
         "target_quality": p.target_quality,
-        "film_grain_mode": serde_json::to_value(&p.film_grain_mode).unwrap_or(serde_json::Value::Null),
+        "film_grain_mode": serde_json::to_value(p.film_grain_mode).unwrap_or(serde_json::Value::Null),
         "film_grain_level": p.film_grain_level,
         "ten_bit": p.ten_bit,
         "floor_enabled": p.floor_enabled,
         "floor_pct": p.floor_pct,
-        "theme": serde_json::to_value(&p.theme_mode).unwrap_or(serde_json::Value::String("auto".into())),
+        "theme": serde_json::to_value(p.theme_mode).unwrap_or(serde_json::Value::String("auto".into())),
         "batch_output_dir": p.batch_output_dir,
         "add_av1_suffix": p.add_av1_suffix,
         "skip_existing": p.skip_existing,
         "save_log": p.save_log,
         "hide_ffmpeg_cmds": p.hide_ffmpeg_cmds,
         "audio_codec_idx": p.audio_codec_idx,
-        "stereo_3d_mode": serde_json::to_value(&p.stereo_3d).unwrap_or(serde_json::Value::String("auto".into())),
+        "stereo_3d_mode": serde_json::to_value(p.stereo_3d).unwrap_or(serde_json::Value::String("auto".into())),
     });
     let _ = write_text_atomic(&path, &serde_json::to_string_pretty(&json).unwrap_or_default());
 }
@@ -1511,11 +1511,10 @@ impl Av1App {
                 // The bluray: protocol stream reports an unreliable duration (the demuxer only
                 // sees the opening packets); replace it with the MPLS playlist duration
                 // (auto = the longest playlist) so the source-info badge stays truthful.
-                if bd_root.is_some() {
-                    if let (Some(info), Some(pl)) = (self.source_info.as_mut(), crate::bluray::select_playlist(&self.bd_playlists, None)) {
+                if bd_root.is_some()
+                    && let (Some(info), Some(pl)) = (self.source_info.as_mut(), crate::bluray::select_playlist(&self.bd_playlists, None)) {
                         info.duration = pl.duration_secs;
                     }
-                }
                 // Preview of the external .srt subtitles and audio files discovered next to
                 // the source (the same discovery the final remux uses), shown on the source
                 // card before launching. Blu-ray folders search inside the root folder and
@@ -2141,10 +2140,7 @@ impl Av1App {
     fn draw_progress_bar(&mut self, s: &mut Ui) {
         // Read live progress without blocking: fall back to the last cached snapshot when the
         // worker thread briefly holds the progress mutex so the UI stays responsive at 100% CPU.
-        match self.progress.try_lock() {
-            Ok(guard) => { self.progress_snapshot = (*guard).clone(); }
-            Err(_) => {}
-        }
+        if let Ok(guard) = self.progress.try_lock() { self.progress_snapshot = (*guard).clone(); }
         let p = &self.progress_snapshot;
         let (frac, total, completed, finished, phase, last_score, current_file, total_files, queue_eta_secs) =
             (p.fraction(), p.total_chunks, p.completed, p.finished, p.current_phase.clone(), p.last_score, p.current_file, p.total_files, p.queue_eta_secs);
@@ -2671,1018 +2667,6 @@ fn install_panic_hook() {
 /// Format the per-file quality summary shown on completed queue rows: `<metric>=<mean> p5=<p5>`.
 fn quality_summary(metric_label: &str, mean: f64, p5: f64) -> String {
     format!("{}={:.2} p5={:.2}", metric_label, mean, p5)
-}
-
-#[cfg(test)]
-mod tests {
-
-    #[test]
-    fn encoder_combo_is_strictly_135px_and_audio_fits_the_card() {
-        // Reproduce the real OUTPUT & PERFORMANCE row with the real constants: the closed
-        // Encoder button must be exactly 135 pt — wide enough for the shortened
-        // "SVT-AV1 (SW)" label with no truncation — so the Audio column never overflows
-        // the card, even with the longest "(not detected)" label selected.
-        let ctx = egui::Context::default();
-        let mut idx = 6usize; // D3D12VA (GPU) — the longest catalogue label, not detected
-        let mut audio_idx = 0usize;
-        let mut btn_w = f32::NAN;
-        let mut audio_right = f32::NAN;
-        // The first grid frame is a hidden sizing pass; assert on the settled second frame.
-        for _ in 0..2 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let card_inner = 640.0f32; // realistic OUTPUT card inner width at min window
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(card_inner, 60.0))),
-                );
-                egui::Grid::new("enc_width_grid").num_columns(3).spacing(egui::vec2(GRID_GAP_MIN, 6.0)).min_row_height(26.0).show(&mut child, |g| {
-                    g.horizontal(|r| {
-                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Encoder"));
-                        let resp = egui::ComboBox::from_id_salt("enc_width_test")
-                            .width(135.0)
-                            .wrap_mode(egui::TextWrapMode::Truncate)
-                            .show_index(r, &mut idx, 10, |i| {
-                                egui::RichText::new(super::encoder_entry_label("D3D12VA (GPU)", i != 3))
-                            });
-                        btn_w = resp.rect.width();
-                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Audio"));
-                        let aresp = egui::ComboBox::from_id_salt("enc_width_audio")
-                            .show_index(r, &mut audio_idx, 3, |i| egui::RichText::new(super::AUDIO_CODEC_OPTIONS[i]));
-                        audio_right = aresp.rect.max.x;
-                    });
-                    g.end_row();
-                });
-            });
-        }
-        assert!((btn_w - 135.0).abs() < 0.75, "closed Encoder button must be strictly 135 px, got {}", btn_w);
-        assert!(audio_right <= 640.0, "Audio column overflows the card: right={}", audio_right);
-    }
-
-    #[test]
-    fn encoder_summary_lines_render_green_and_muted_gray() {
-        // The single "[ENCODERS] Not available on this system" summary line is informational:
-        // muted neutral gray in both themes, never the orange warning color.
-        let miss_dark = super::log_line_color(
-            "[ENCODERS] Not available on this system: NVENC, QSV",
-            super::LogLevel::Info,
-            true,
-        );
-        let miss_light = super::log_line_color(
-            "[ENCODERS] Not available on this system: NVENC, QSV",
-            super::LogLevel::Info,
-            false,
-        );
-        assert_eq!(miss_dark, Color32::from_rgb(130, 140, 150));
-        assert_eq!(miss_light, Color32::from_rgb(107, 114, 128));
-        // The matching "Available" summary is logged at Info level by config::detect_available,
-        // but renders in the green success color in both themes (explicit branch in log_line_color).
-        for level in [super::LogLevel::Info, super::LogLevel::Success] {
-            let ok_dark = super::log_line_color("[ENCODERS] Available: SVT-AV1 (libsvtav1)", level, true);
-            let ok_light = super::log_line_color("[ENCODERS] Available: SVT-AV1 (libsvtav1)", level, false);
-            assert_eq!(ok_dark, Color32::from_rgb(90, 220, 120));
-            assert_eq!(ok_light, Color32::from_rgb(16, 135, 65));
-        }
-    }
-
-    #[test]
-    fn crash_entry_contains_payload_location_and_timestamp() {
-        let entry = super::crash_entry("boom", None, "worker", 1_796_590_000);
-        assert!(entry.contains("1796590000"), "timestamp missing: {}", entry);
-        assert!(entry.contains("PANIC: boom"), "payload missing: {}", entry);
-        assert!(entry.contains("location: unknown"), "location placeholder missing: {}", entry);
-        assert!(entry.contains("thread: \"worker\""), "thread name missing: {}", entry);
-    }
-
-    #[test]
-    fn panic_hook_writes_crash_log_with_backtrace_next_to_exe() {
-        // End-to-end: install the hook, panic inside catch_unwind, verify crash.log.
-        let exe = std::env::current_exe().expect("current exe");
-        let dir = exe.parent().expect("exe parent").to_path_buf();
-        let path = dir.join("crash.log");
-        let _ = std::fs::remove_file(&path);
-        let prev = std::panic::take_hook();
-        super::install_panic_hook();
-        let _ = std::panic::catch_unwind(|| panic!("hook smoke test payload"));
-        std::panic::set_hook(prev);
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        assert!(content.contains("hook smoke test payload"), "payload missing from crash.log: {}", content);
-        assert!(content.contains("backtrace:"), "backtrace missing from crash.log");
-    }
-
-    #[test]
-    fn queue_vmaf_options_and_effective_target() {
-        let opts = super::queue_vmaf_options(94.0);
-        assert_eq!(opts[0], ("VMAF global (94)".to_string(), None));
-        assert!(opts.iter().any(|(l, v)| l == "VMAF 90" && *v == Some(90.0)), "ladder entry missing");
-        // The value equal to the global target is not duplicated in the ladder.
-        assert!(!opts.iter().any(|(l, _)| l == "VMAF 94"), "global value duplicated: {:?}", opts);
-        // Per-item override wins over the global setting; None follows it.
-        let mut item = super::QueueItem {
-            input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(), rel_subpath: None,
-            status: super::QueueStatus::Pending, quality_mean: None, quality_p5: None,
-            target_override: Some(95.0),
-        };
-        assert_eq!(super::effective_target(&item, 94.0), 95.0);
-        item.target_override = None;
-        assert_eq!(super::effective_target(&item, 94.0), 94.0);
-    }
-
-    #[test]
-    fn queue_state_roundtrip_preserves_target_override() {
-        let items = vec![
-            super::QueueItem {
-                input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(), rel_subpath: None,
-                status: super::QueueStatus::Pending, quality_mean: None, quality_p5: None,
-                target_override: Some(95.0),
-            },
-            super::QueueItem {
-                input_path: "b.mkv".into(), output_path: "b.av1.mkv".into(), rel_subpath: None,
-                status: super::QueueStatus::Pending, quality_mean: None, quality_p5: None,
-                target_override: None,
-            },
-        ];
-        super::save_queue_state(&items);
-        let loaded = super::load_queue_state();
-        assert_eq!(loaded.len(), 2, "both items must persist");
-        assert_eq!(loaded[0].target_override, Some(95.0), "override must survive the roundtrip");
-        assert_eq!(loaded[1].target_override, None, "absent override must stay None");
-        let _ = std::fs::remove_file(crate::embed::exe_dir().join("queue_state.json"));
-    }
-
-    #[test]
-    fn encoder_entry_label_and_audio_preview_formatting() {
-        assert_eq!(super::encoder_entry_label("NVENC (NVIDIA GPU)", true), "NVENC (NVIDIA GPU)");
-        assert_eq!(super::encoder_entry_label("NVENC (NVIDIA GPU)", false), "NVENC (NVIDIA GPU)  (not detected)");
-        let a = crate::external_audio::ExternalAudio {
-            path: std::path::PathBuf::from("Movie.it.AC3"), language: "ita".into(), title: "Italiano".into(),
-        };
-        assert_eq!(super::audio_preview_label(&a), "Italiano (ac3)", "extension must be lowercased");
-    }
-
-    #[test]
-    fn cli_dry_run_flag_parses_and_is_recognized() {
-        assert!(super::is_cli_flag("--dry-run"));
-        let opts = super::parse_cli_args(&[
-            "--cli".to_string(), "--dry-run".to_string(), "-i".to_string(), "x.mkv".to_string(),
-        ]).unwrap();
-        assert!(opts.dry_run);
-        assert_eq!(opts.inputs.len(), 1);
-        let opts2 = super::parse_cli_args(&["--cli".to_string()]).unwrap();
-        assert!(!opts2.dry_run, "flag must default to off");
-    }
-
-    #[test]
-    fn dry_run_plan_reports_settings_probes_and_disk_for_any_input() {
-        let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let app = super::Av1App::new(&ctx);
-        let dir = std::env::temp_dir().join(format!("chunkenc_dryrun_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("Movie.mkv");
-        std::fs::write(&src, b"not really a video").unwrap();
-        // Sidecar files the discovery must pick up.
-        std::fs::write(dir.join("Movie.it.srt"), "1\n00:00:01,000 --> 00:00:02,000\nCiao\n").unwrap();
-        std::fs::write(dir.join("Movie.en.dts"), b"audiodata").unwrap();
-        let out = dir.join("Movie.av1.mkv");
-        let plan = super::dry_run_plan(&app, &src, &out);
-        assert!(plan.contains("=== DRY RUN:"), "header missing: {}", plan);
-        assert!(plan.contains("Output:") && plan.contains(&out.display().to_string()), "output line: {}", plan);
-        assert!(plan.contains("Encoder:"), "encoder line: {}", plan);
-        assert!(plan.contains("Target VMAF:"), "vmaf line: {}", plan);
-        assert!(plan.contains("Audio:"), "audio line: {}", plan);
-        assert!(plan.contains("3D:") && plan.contains("MVC:"), "3D/MVC lines: {}", plan);
-        assert!(plan.contains("Italiano (ita)"), "discovered subtitle not listed: {}", plan);
-        assert!(plan.contains("English (dts)"), "discovered audio not listed: {}", plan);
-        assert!(plan.contains("Disk:"), "disk line: {}", plan);
-        // A junk "video" still produces a complete plan (the probe degrades gracefully).
-        assert!(plan.contains("(probe failed"), "junk source must degrade gracefully: {}", plan);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn fmt_duration_switches_to_days_beyond_24h() {
-        assert_eq!(super::fmt_duration(0.0), "00:00");
-        assert_eq!(super::fmt_duration(65.0), "01:05");
-        assert_eq!(super::fmt_duration(3600.0), "01:00:00");
-        assert_eq!(super::fmt_duration(86399.0), "23:59:59");
-        // 1143h43m39s -> 47 days + remainder, not an unreadable 6-digit hour field.
-        assert_eq!(super::fmt_duration(47.0 * 86400.0 + 23.0 * 3600.0 + 43.0 * 60.0 + 39.0), "47d 23:43:39");
-    }
-
-    #[test]
-    fn quality_grid_sliders_aligned_and_10bit_right_of_target() {
-        // The Target slider and the Min bitrate slider live in column 2 behind fixed-width cells
-        // (TARGET_CELL_W), so they must start at the same x; 10-bit sits in column 3, right of
-        // the Target cell, without overflowing the panel.
-        let mut target = 94.0f32;
-        let mut floor = 60.0f32;
-        let mut ten = false;
-        let mut minb = false;
-        let mut metric_idx = 0usize;
-        let mut x_target = f32::NAN;
-        let mut x_floor = f32::NAN;
-        let mut x_10bit = f32::NAN;
-        let mut right_target = f32::NAN;
-        let mut y_metric = f32::NAN;
-        let mut y_10bit = f32::NAN;
-        // The first grid frame is a hidden sizing pass, so run two frames and assert on the
-        // second one's settled layout.
-        let ctx = egui::Context::default();
-        for _ in 0..2 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 200.0))),
-                );
-                child.spacing_mut().slider_width = SLIDER_W;
-                egui::Grid::new("test_quality_grid").num_columns(3).spacing(egui::vec2(GRID_GAP_MIN, 6.0)).min_row_height(26.0).show(&mut child, |g| {
-                    g.horizontal(|r| {
-                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                        r.add_sized(egui::Vec2::new(QUALITY_LABEL_W, 26.0), egui::Label::new("Metric"));
-                        let resp = egui::ComboBox::from_id_salt("test_metric")
-                            .show_index(r, &mut metric_idx, METRIC_LABELS.len(), |i| egui::RichText::new(METRIC_LABELS[i]));
-                        y_metric = resp.rect.center().y;
-                    });
-                    g.horizontal(|r| {
-                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                        r.add_sized(egui::Vec2::new(TARGET_CELL_W, 26.0), egui::Label::new("Target"));
-                        let s = r.add(egui::Slider::new(&mut target, 70.0..=99.0).fixed_decimals(1));
-                        x_target = s.rect.min.x;
-                        right_target = s.rect.max.x;
-                        r.label(egui::RichText::new("High"));
-                    });
-                    g.horizontal(|r| {
-                        r.with_layout(egui::Layout::left_to_right(egui::Align::Center), |w| {
-                            w.set_min_height(26.0);
-                            let resp = w.add(egui::Checkbox::new(&mut ten, "10-bit"));
-                            x_10bit = resp.rect.min.x;
-                            y_10bit = resp.rect.center().y;
-                        });
-                    });
-                    g.end_row();
-                    g.horizontal(|r| {
-                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                        r.add_sized(egui::Vec2::new(QUALITY_LABEL_W, 26.0), egui::Label::new("Film grain"));
-                    });
-                    g.horizontal(|r| {
-                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                        r.add_sized(egui::Vec2::new(TARGET_CELL_W, 26.0), egui::Checkbox::new(&mut minb, "Min bitrate"));
-                        let s = r.add(egui::Slider::new(&mut floor, 10.0..=100.0));
-                        x_floor = s.rect.min.x;
-                    });
-                    g.end_row();
-                });
-            });
-        }
-        assert!((x_target - x_floor).abs() <= 1.0, "Target slider x={x_target} vs Min bitrate slider x={x_floor}");
-        assert!(x_10bit > right_target, "10-bit (x={x_10bit}) must sit right of the Target slider (ends {right_target})");
-        assert!((y_metric - y_10bit).abs() <= 1.0, "10-bit centre y={y_10bit} vs Metric cell centre y={y_metric}");
-    }
-
-    #[test]
-    fn panels_fit_at_min_window_width() {
-        // At the 1260px minimum window width both grids must fit inside their half-width cards
-        // even at the minimum column gap: the dynamic gap formula only ever adds space.
-        let avail = 1260.0 - 16.0; // CentralPanel default margins
-        let inner = ((avail - 8.0 - PANEL_GAP) / 2.0) - 2.0 * (CARD_MARGIN + 1.0); // borders + inner margins per side
-        let col_gap = ((inner - QUALITY_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
-        assert!(QUALITY_MIN_W + 2.0 * col_gap <= inner, "quality grid overflows: {} + 2*{col_gap} > {inner}", QUALITY_MIN_W);
-        let col_gap_o = ((inner - OUTPUT_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
-        assert!(OUTPUT_MIN_W + 2.0 * col_gap_o <= inner, "output grid overflows: {} + 2*{col_gap_o} > {inner}", OUTPUT_MIN_W);
-    }
-
-    #[test]
-    fn quality_card_left_edge_matches_full_width_row() {
-        // The QUALITY card must start at the very left of the content row (no leading pad), so
-        // it shares the same outer edge as the Source/Output rows and the Queue card.
-        let mut x_row = f32::NAN;
-        let mut x_card = f32::NAN;
-        egui::__run_test_ui(|ui| {
-            let mut child = ui.new_child(
-                egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1104.0, 120.0))),
-            );
-            let avail = child.available_width();
-            let card_w = (avail - 8.0 - PANEL_GAP) / 2.0;
-            child.horizontal(|h| {
-                x_row = h.cursor().min.x;
-                let r1 = egui::Frame::default().show(h, |fq| { fq.set_width(card_w - 2.0 * (CARD_MARGIN + 1.0)); });
-                x_card = r1.response.rect.min.x;
-            });
-        });
-        assert!((x_card - x_row).abs() <= 1.0, "card left edge {x_card} vs row left edge {x_row}");
-    }
-
-    use super::*;
-
-    fn fixture_input() -> String {
-        crate::test_utils::test_video().to_string_lossy().into_owned()
-    }
-
-    fn fixture_output(stem: &str) -> PathBuf {
-        crate::test_utils::temp_output(stem)
-    }
-
-    #[test]
-    fn theme_mode_serializes_lowercase_and_roundtrips() {
-        // Serialization uses lowercase names regardless of the variant.
-        assert_eq!(serde_json::to_string(&ThemeMode::Auto).unwrap(), "\"auto\"");
-        assert_eq!(serde_json::to_string(&ThemeMode::Dark).unwrap(), "\"dark\"");
-        assert_eq!(serde_json::to_string(&ThemeMode::Light).unwrap(), "\"light\"");
-
-        // Deserialization round-trips every variant.
-        assert_eq!(serde_json::from_str::<ThemeMode>("\"auto\"").unwrap(), ThemeMode::Auto);
-        assert_eq!(serde_json::from_str::<ThemeMode>("\"dark\"").unwrap(), ThemeMode::Dark);
-        assert_eq!(serde_json::from_str::<ThemeMode>("\"light\"").unwrap(), ThemeMode::Light);
-
-        // The default mode is Auto (follows the OS preference when nothing is saved).
-        assert_eq!(ThemeMode::default(), ThemeMode::Auto);
-    }
-
-    #[test]
-    fn estimated_queue_eta_stays_positive_for_first_active_file() {
-        use crate::ffmpeg::estimated_queue_eta;
-        // With pending items behind a running file the estimate must be non-zero and strictly
-        // larger than the active file's own remaining ETA.
-        let eta = estimated_queue_eta(60.0, 120.0, 2);
-        assert!(eta > 120.0, "estimate should exceed the active file's own ETA: {}", eta);
-        assert_eq!(eta, 480.0);
-
-        // No pending items left -> the estimate collapses to the active file's own ETA.
-        assert_eq!(estimated_queue_eta(60.0, 120.0, 0), 120.0);
-        // Zero elapsed + zero file ETA yields a zero estimate (nothing left to project).
-        assert_eq!(estimated_queue_eta(0.0, 0.0, 5), 0.0);
-    }
-
-    #[test]
-    fn quality_summary_formats_vmaf_and_p5() {
-        assert_eq!(quality_summary("VMAF", 96.10, 93.85), "VMAF=96.10 p5=93.85");
-        assert_eq!(quality_summary("XPSNR", 75.0, 61.25), "XPSNR=75.00 p5=61.25");
-    }
-
-    #[test]
-    fn parse_preset_arg_accepts_labels_numbers_and_balanced_plus_aliases() {
-        // The new default tier is reachable by label (any case) and by both aliases.
-        assert_eq!(parse_preset_arg("balanced+"), Some(3));
-        assert_eq!(parse_preset_arg("Balanced+"), Some(3));
-        assert_eq!(parse_preset_arg("BALANCED+"), Some(3));
-        assert_eq!(parse_preset_arg("balanced_plus"), Some(3));
-        assert_eq!(parse_preset_arg("Balanced_Plus"), Some(3));
-        // Numeric tiers, clamped to 0..=7.
-        assert_eq!(parse_preset_arg("3"), Some(3));
-        assert_eq!(parse_preset_arg("0"), Some(0));
-        assert_eq!(parse_preset_arg("7"), Some(7));
-        assert_eq!(parse_preset_arg("99"), Some(7));
-        // Labels are case-insensitive.
-        assert_eq!(parse_preset_arg("slow"), Some(0));
-        assert_eq!(parse_preset_arg("very fast"), Some(6));
-        assert_eq!(parse_preset_arg("ULTRA FAST"), Some(7));
-        // Unknown values are rejected.
-        assert_eq!(parse_preset_arg("bogus"), None);
-        assert_eq!(parse_preset_arg("-1"), None);
-    }
-
-    #[test]
-    fn settings_round_trip_preserves_values() {
-        // Round-trip: save, then read back exactly what was written.
-        let p = SavedPrefs {
-            format_idx: 3,
-            encoder_idx: 1,
-            preset_idx: 0,
-            workers: 4,
-            metric_idx: 2,
-            target_quality: 88.5,
-            film_grain_mode: FilmGrainMode::Fixed(12),
-            film_grain_level: 12,
-            ten_bit: false,
-            floor_enabled: true,
-            floor_pct: 42.0,
-            theme_mode: ThemeMode::Dark,
-            batch_output_dir: String::new(),
-            add_av1_suffix: true,
-            skip_existing: false,
-            save_log: true,
-            hide_ffmpeg_cmds: true,
-            audio_codec_idx: 2,
-            stereo_3d: stereo3d::Stereo3dSetting::Sbs,
-        };
-        save_settings(&p);
-        let loaded = load_settings().expect("settings.json not written");
-        assert_eq!(loaded, p);
-
-        // Out-of-range / non-standard values are normalized on load instead of panicking the UI.
-        let path = embed::exe_dir().join("settings.json");
-        let _ = std::fs::write(&path, "{\"format_idx\": 99, \"workers\": 17, \"target_quality\": 120.0}");
-        let loaded = load_settings().expect("should parse");
-        assert_eq!(loaded.format_idx, CONTAINERS.len() - 1);
-        assert_eq!(loaded.workers, 0, "unknown worker count falls back to Auto");
-        assert_eq!(loaded.target_quality, 99.0);
-        assert_eq!(loaded.encoder_idx, 0);
-
-        // Legacy fallback: an old settings.json with only the boolean flag maps to Auto.
-        let _ = std::fs::write(&path, "{\"enable_film_grain\": true}");
-        let loaded = load_settings().expect("should parse");
-        assert_eq!(loaded.film_grain_mode, FilmGrainMode::Auto);
-        assert_eq!(loaded.film_grain_level, 8);
-
-        // Legacy settings.json with the old "keep_av1_suffix" key still loads (as "add_av1_suffix").
-        let _ = std::fs::write(&path, "{\"keep_av1_suffix\": true}");
-        let loaded = load_settings().expect("should parse");
-        assert!(loaded.add_av1_suffix, "legacy keep_av1_suffix key must be honored");
-
-        // The 3D mode setting round-trips through "stereo_3d_mode"; unknown values fall back to Auto.
-        let _ = std::fs::write(&path, "{\"stereo_3d_mode\": \"tab\"}");
-        let loaded = load_settings().expect("should parse");
-        assert_eq!(loaded.stereo_3d, stereo3d::Stereo3dSetting::Tab);
-        let _ = std::fs::write(&path, "{\"stereo_3d_mode\": \"bogus\"}");
-        let loaded = load_settings().expect("should parse");
-        assert_eq!(loaded.stereo_3d, stereo3d::Stereo3dSetting::Auto);
-        let _ = std::fs::write(&path, "{}");
-        let loaded = load_settings().expect("should parse");
-        assert_eq!(loaded.stereo_3d, stereo3d::Stereo3dSetting::Auto);
-
-        // Garbage JSON degrades to None (defaults used).
-        let _ = std::fs::write(&path, "not json");
-        assert!(load_settings().is_none());
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn cli_stereo_3d_flag_parses_and_rejects() {
-        let ok = parse_cli_args(&["--stereo-3d".to_string(), "sbs".to_string()]).expect("parse failed");
-        assert_eq!(ok.stereo_3d.as_deref(), Some("sbs"));
-        let ok = parse_cli_args(&["--stereo-3d".to_string(), "TAB".to_string()]).expect("parse failed");
-        assert_eq!(ok.stereo_3d.as_deref(), Some("TAB"));
-        // The flag is recognized as a CLI flag so GUI initialization is bypassed.
-        assert!(is_cli_flag("--stereo-3d"));
-        // A missing value is an error.
-        assert!(parse_cli_args(&["--stereo-3d".to_string()]).is_err());
-        // The module-level parser accepts every documented value and rejects junk.
-        assert_eq!(stereo3d::parse_stereo3d_arg("auto"), Some(stereo3d::Stereo3dSetting::Auto));
-        assert_eq!(stereo3d::parse_stereo3d_arg("off"), Some(stereo3d::Stereo3dSetting::Off));
-        assert_eq!(stereo3d::parse_stereo3d_arg("sbs"), Some(stereo3d::Stereo3dSetting::Sbs));
-        assert_eq!(stereo3d::parse_stereo3d_arg("tab"), Some(stereo3d::Stereo3dSetting::Tab));
-        assert_eq!(stereo3d::parse_stereo3d_arg("nonsense"), None);
-    }
-
-    #[test]
-    fn job_log_path_resolves_next_to_output() {
-        // The job log must live next to the output file with the same stem.
-        assert_eq!(
-            crate::ffmpeg::job_log_path(std::path::Path::new(r"G:\av1test\output\Episode.mkv")),
-            std::path::PathBuf::from(r"G:\av1test\output\Episode.mkv.log")
-        );
-        // A bare filename resolves relative to the CWD.
-        assert_eq!(
-            crate::ffmpeg::job_log_path(std::path::Path::new("Episode.mkv")),
-            std::path::PathBuf::from("Episode.mkv.log")
-        );
-    }
-
-    #[test]
-    fn ffmpeg_command_line_filter() {
-        // Raw command invocations: the first token is the executable path (Windows or POSIX form).
-        assert!(crate::ffmpeg::is_ffmpeg_command_line(
-            r"C:\Users\brained\AppData\Local\Temp\chunk_encoder\ffmpeg.exe -hide_banner -loglevel error -y -i in.mp4"
-        ));
-        assert!(crate::ffmpeg::is_ffmpeg_command_line(
-            r"/usr/bin/ffmpeg -i in.mp4 -c:v libsvtav1 out.mp4"
-        ));
-        assert!(crate::ffmpeg::is_ffmpeg_command_line(
-            r"/path/to/ffprobe -v error -show_entries format=duration in.mp4"
-        ));
-        // Status lines start with their tag, even when they mention ffmpeg mid-string.
-        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
-            "[CHUNK 3] warm-start crf=28.5 (base=27.0, rolling_avg=29.0)"
-        ));
-        assert!(!crate::ffmpeg::is_ffmpeg_command_line("[CONCAT] ffmpeg failed: exit code 1"));
-        // A bare executable name as first token (ffmpeg resolved via PATH) is a command line too.
-        assert!(crate::ffmpeg::is_ffmpeg_command_line("ffmpeg -hide_banner -y -i in.mp4 out.mp4"));
-        // A different executable that merely contains the name is not a command line.
-        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
-            r"C:\Users\x\temp\myffmpeg.exe -hide_banner -y -i in.mp4"
-        ));
-        assert!(!crate::ffmpeg::is_ffmpeg_command_line(""));
-        // [REF]/[PHASE] status lines must stay visible even with the Hide FFmpeg cmds filter on.
-        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
-            "[REF] Extracted 5/5 reference chunks"
-        ));
-        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
-            "[PHASE] Pre-extracting 120 reference chunks in a single pass..."
-        ));
-    }
-
-    #[test]
-    fn clear_all_resets_output_dir() {
-        let mut app = test_app();
-        app.batch_output_dir = Some(PathBuf::from("out"));
-        app.clear_queue(false);
-        assert!(app.batch_output_dir.is_none(), "Clear All must reset the batch output directory");
-    }
-
-    #[test]
-    fn save_job_log_appends_and_dedupes() {
-        let base = std::env::temp_dir().join(format!("chunk_encoder_log_test_{}", std::process::id()));
-        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
-        std::fs::create_dir_all(&base).unwrap();
-        let output = base.join("Episode.mkv");
-        let log_path = crate::ffmpeg::job_log_path(std::path::Path::new(output.to_str().unwrap()));
-        assert_eq!(log_path, base.join("Episode.mkv.log"));
-        let log: crate::ffmpeg::CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
-        // First save writes every entry.
-        {
-            let mut s = log.lock().unwrap();
-            s.push(LogLevel::Info, "[SETUP] workers=2");
-            s.push(LogLevel::Info, "C:\\Users\\brained\\AppData\\Local\\Temp\\chunk_encoder\\ffmpeg.exe -hide_banner -y -i in.mp4 out.mp4");
-            s.push(LogLevel::Error, "[CHUNK 0] failed");
-        }
-        crate::ffmpeg::save_job_log(&log, output.to_str().unwrap());
-        let content = std::fs::read_to_string(&log_path).unwrap();
-        assert!(content.contains("[SETUP] workers=2"), "first entry missing");
-        assert!(content.contains("-i in.mp4 out.mp4"), "command line missing");
-        assert!(content.contains("[CHUNK 0] failed"), "error entry missing");
-        // Second save appends only new entries (no duplicates).
-        {
-            let mut s = log.lock().unwrap();
-            s.push(LogLevel::Success, "[DONE] Finished");
-        }
-        crate::ffmpeg::save_job_log(&log, output.to_str().unwrap());
-        let content = std::fs::read_to_string(&log_path).unwrap();
-        assert_eq!(content.lines().count(), 4, "expected exactly 4 lines, got {}", content.lines().count());
-        assert!(content.contains("[DONE] Finished"), "appended entry missing");
-        // Clearing the store does not reset the written id: a third save writes nothing new.
-        crate::ffmpeg::clear_log(&log);
-        crate::ffmpeg::save_job_log(&log, output.to_str().unwrap());
-        let content = std::fs::read_to_string(&log_path).unwrap();
-        assert_eq!(content.lines().count(), 4, "no duplicate lines after clear");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    fn test_app() -> Av1App {
-        let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let app = Av1App::new(&ctx);
-        // Start with an empty queue regardless of any state persisted by other tests.
-        let _ = std::fs::remove_file(embed::exe_dir().join("queue_state.json"));
-        *app.queue.lock().unwrap() = Vec::new();
-        app
-    }
-
-    #[test]
-    fn queue_append_filters_video_extensions_and_dedupes() {
-        let mut app = test_app();
-        let p_mp4 = fixture_output("tA.mp4");
-        let p_txt = fixture_output("tB.txt"); // non-video extension, filtered out
-        let p_mkv = fixture_output("tC.MKV"); // uppercase extension must still match
-        app.append_to_queue(&[(p_mp4.clone(), None), (p_txt, None), (p_mkv, None)]);
-        {
-            let q = app.queue.lock().unwrap();
-            assert_eq!(q.len(), 2, "expected video-only items, got: {:?}", q.iter().map(|it| it.input_path.as_path()).collect::<Vec<_>>());
-            assert!(q.iter().all(|it| matches!(it.status, QueueStatus::Pending)));
-        }
-        // Dedupe by input path.
-        app.append_to_queue(&[(p_mp4.clone(), None)]);
-        assert_eq!(app.queue.lock().unwrap().len(), 2);
-        // Output paths are auto-generated next to the source. Default format is "Original"
-        // (keep .mp4) with the ".av1" suffix off, so the output keeps the source extension and
-        // gets the ".av1" marker because the plain name would equal the input path.
-        let first = {
-            let q = app.queue.lock().unwrap();
-            q.first().cloned().expect("queue empty")
-        };
-        let out = first.output_path.to_string_lossy().to_string();
-        assert_eq!(
-            std::path::Path::new(&out).file_name().and_then(|f| f.to_str()).unwrap_or_default(),
-            "tA.av1.mp4",
-            "unexpected output path: {}", out
-        );
-    }
-
-    #[test]
-    fn queue_cancel_preserves_pending_items() {
-        let input = fixture_input();
-        assert!(std::path::Path::new(&input).exists(), "short test source missing");
-        let mut app = test_app();
-        for i in 0..2 {
-            app.queue.lock().unwrap().push(QueueItem {
-                input_path: PathBuf::from(input.clone()),
-                output_path: fixture_output(&format!("_codegen_queue_cancel_{}.mp4", i)),
-                rel_subpath: None,
-                status: QueueStatus::Pending,
-                quality_mean: None,
-                quality_p5: None,
-                target_override: None,
-            });
-        }
-        assert!(app.start_queue());
-        // Wait until the worker picks up the first item (Running). The queue is FIFO and
-        // sequential, so while the first item is running the second is guaranteed Pending.
-        for _ in 0..300 {
-            if app.queue.lock().unwrap().iter().any(|it| matches!(it.status, QueueStatus::Running)) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        // Mirror the UI cancel handler: set the flag, kill active ffmpeg. Pending items keep
-        // their status; the worker marks the in-flight item Pending once it notices cancel.
-        app.cancelled.store(true, Ordering::Relaxed);
-        if let Some(reg) = &app.cancel_registry {
-            crate::ffmpeg::kill_active(reg);
-        }
-        save_queue_state(&app.queue.lock().unwrap());
-        // Wait for the worker to drain the queue.
-        for _ in 0..240 {
-            if !app.busy.load(Ordering::Relaxed) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-        let q = app.queue.lock().unwrap();
-        assert_eq!(q.len(), 2);
-        for it in q.iter() {
-            assert!(
-                matches!(it.status, QueueStatus::Pending | QueueStatus::Done(_)),
-                "item not pending/done after cancel: {:?}",
-                it.status
-            );
-        }
-        assert!(
-            q.iter().any(|it| matches!(it.status, QueueStatus::Pending)),
-            "expected at least one pending item after cancel (queue should resume)"
-        );
-    }
-
-    #[test]
-    fn queue_auto_skips_items_with_existing_output() {
-        let input = fixture_input();
-        assert!(std::path::Path::new(&input).exists(), "short test source missing");
-        let mut app = test_app();
-        let output = fixture_output("_codegen_queue_skip.mp4");
-        if std::fs::metadata(&output).is_ok() { let _ = std::fs::remove_file(&output); }
-        // A non-trivial (> 10 KB) existing output with no leftover workdir must be auto-skipped.
-        std::fs::write(&output, vec![0u8; 16 * 1024]).unwrap();
-        app.queue.lock().unwrap().push(QueueItem {
-            input_path: PathBuf::from(&input),
-            output_path: output.clone(),
-            rel_subpath: None,
-            status: QueueStatus::Pending,
-            quality_mean: None,
-            quality_p5: None,
-            target_override: None,
-        });
-        assert!(!app.start_queue(), "all items auto-skipped: the queue must not start");
-        let q = app.queue.lock().unwrap();
-        assert_eq!(q.len(), 1);
-        match &q[0].status {
-            QueueStatus::Done(m) => assert_eq!(m.as_str(), "Skipped (already exists)", "unexpected skip reason"),
-            s => panic!("item must be marked Done with skip reason, got {:?}", s),
-        }
-        assert!(std::fs::metadata(&output).is_ok(), "skipped output missing");
-    }
-
-    #[test]
-    fn queue_encodes_pending_items_sequentially() {
-        let input = fixture_input();
-        assert!(std::path::Path::new(&input).exists(), "short test source missing");
-        let mut app = test_app();
-        let out1 = fixture_output("_codegen_queue_a.mp4");
-        let out2 = fixture_output("_codegen_queue_b.mkv");
-        for o in [&out1, &out2] {
-            if std::fs::metadata(o).is_ok() { let _ = std::fs::remove_file(o); }
-        }
-        app.queue.lock().unwrap().push(QueueItem {
-            input_path: PathBuf::from(&input),
-            output_path: out1.clone(),
-            rel_subpath: None,
-            status: QueueStatus::Pending,
-            quality_mean: None,
-            quality_p5: None,
-            target_override: None,
-        });
-        app.queue.lock().unwrap().push(QueueItem {
-            input_path: PathBuf::from(&input),
-            output_path: out2.clone(),
-            rel_subpath: None,
-            status: QueueStatus::Pending,
-            quality_mean: None,
-            quality_p5: None,
-            target_override: None,
-        });
-        assert!(app.start_queue());
-        // Wait for the worker to finish the full queue (two sequential full encodes).
-        for _ in 0..300 {
-            if !app.busy.load(Ordering::Relaxed) { break; }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        assert!(!app.busy.load(Ordering::Relaxed), "queue worker did not finish");
-        let q = app.queue.lock().unwrap();
-        assert_eq!(q.len(), 2);
-        for it in q.iter() {
-            assert!(matches!(it.status, QueueStatus::Done(_)), "item not done: {:?}", it.status);
-        }
-        assert!(std::fs::metadata(out1).is_ok(), "first queued output missing");
-        assert!(std::fs::metadata(out2).is_ok(), "second queued output missing");
-        // The last successful result must be stored so the UI can show total time + summary.
-        assert!(app.result_store.lock().unwrap().is_some(), "result store empty after queue");
-    }
-
-    #[test]
-    fn queued_output_path_respects_batch_dir_and_subfolders() {
-        let base = std::env::temp_dir().join(format!("chunk_encoder_qtest_{}", std::process::id()));
-        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
-        std::fs::create_dir_all(&base).unwrap();
-        let input = base.join("sub").join("video.mp4");
-        // rel_subpath is the source's path relative to the dropped root (filename included),
-        // as produced by expand_drop_paths; only its subfolder part is preserved under the
-        // batch output directory.
-        // Batch dir set: output goes under it, preserving the source's relative subfolder.
-        assert_eq!(
-            queued_output_path(&input, &Some(PathBuf::from("sub/video.mp4")), "mp4", true, &Some(base.clone())),
-            base.join("sub").join("video.av1.mp4")
-        );
-        // Batch dir set, file at the root of the dropped folder: the output lands directly in
-        // the batch root — no extra directory named after the source file.
-        assert_eq!(
-            queued_output_path(&input, &Some(PathBuf::from("video.mp4")), "mp4", true, &Some(base.clone())),
-            base.join("video.av1.mp4")
-        );
-        // Batch dir set but no relative path (file dropped directly): output next to batch root.
-        assert_eq!(
-            queued_output_path(&input, &None, "mkv", true, &Some(base.clone())),
-            base.join("video.av1.mkv")
-        );
-        // No batch dir, suffix off, same extension as source: the plain name would equal the
-        // input path, so the ".av1" marker is used to avoid overwriting the source.
-        assert_eq!(
-            queued_output_path(&input, &None, "mp4", false, &None),
-            base.join("sub").join("video.av1.mp4")
-        );
-        // No batch dir, suffix off, different extension: the plain name is kept as-is.
-        assert_eq!(
-            queued_output_path(&input, &None, "mkv", false, &None),
-            base.join("sub").join("video.mkv")
-        );
-        // "Original" keeps the source file's own extension.
-        assert_eq!(
-            queued_output_path(&input, &None, "Original", false, &None),
-            base.join("sub").join("video.av1.mp4")
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn queued_output_path_creates_only_parent_dir() {
-        // Regression: create_dir_all must receive the output's PARENT, never the full output
-        // file name (which would leave behind a folder named after the output file).
-        let base = std::env::temp_dir().join(format!("chunk_encoder_qtest_dirs_{}", std::process::id()));
-        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
-        std::fs::create_dir_all(&base.join("sub")).unwrap();
-        let input = base.join("sub").join("video.mp4");
-        // No batch dir: output next to the source; parent exists, output is a file slot.
-        let out = queued_output_path(&input, &None, "mkv", false, &None);
-        assert!(out.parent().map(|p| p.is_dir()).unwrap_or(false), "output parent missing");
-        assert!(!out.is_dir(), "output path turned into a directory: {}", out.display());
-        // Batch dir, no relative path: output under the batch root; parent must be created.
-        let out2 = queued_output_path(&input, &None, "mp4", true, &Some(base.clone()));
-        assert!(out2.parent().map(|p| p.is_dir()).unwrap_or(false), "batch dir missing");
-        assert!(!out2.is_dir(), "output path turned into a directory: {}", out2.display());
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn queued_output_path_uses_bd_folder_name_as_stem() {
-        // A Blu-ray root DIRECTORY is a valid queue input: the output stem is the folder name
-        // and the output lands next to it. "Original" falls back to .mkv (a folder has no
-        // extension of its own).
-        let base = std::env::temp_dir().join(format!("chunk_encoder_bd_out_{}", std::process::id()));
-        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
-        std::fs::create_dir_all(base.join("Movie_Name")).unwrap();
-        let bd_root = base.join("Movie_Name");
-        assert_eq!(
-            queued_output_path(&bd_root, &None, "mkv", false, &None),
-            base.join("Movie_Name.mkv")
-        );
-        assert_eq!(
-            queued_output_path(&bd_root, &None, "Original", false, &None),
-            base.join("Movie_Name.mkv")
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn expand_drop_paths_queues_bd_folder_as_single_title() {
-        // Dropping a Blu-ray folder queues it as ONE title (the engine navigates the BDMV
-        // structure) instead of dumping its raw .m2ts fragments; plain files still pass through.
-        let base = std::env::temp_dir().join(format!("chunk_encoder_bd_expand_{}", std::process::id()));
-        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
-        let root = base.join("Movie_Name");
-        std::fs::create_dir_all(root.join("BDMV").join("PLAYLIST")).unwrap();
-        std::fs::create_dir_all(root.join("BDMV").join("STREAM")).unwrap();
-        std::fs::write(root.join("BDMV").join("index.bdmv"), b"INDX").unwrap();
-        std::fs::write(root.join("BDMV").join("STREAM").join("00888.m2ts"), vec![0u8; 16]).unwrap();
-        std::fs::write(base.join("other.mp4"), vec![0u8; 16]).unwrap();
-        let expanded = expand_drop_paths(&[root.clone(), base.join("other.mp4")]);
-        assert_eq!(expanded.len(), 2, "{:?}", expanded);
-        assert_eq!(expanded[0].0, root);
-        assert_eq!(expanded[0].1, None);
-        assert_eq!(expanded[1].0, base.join("other.mp4"));
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn collect_videos_treats_bd_subfolder_as_single_item() {
-        // A BD folder inside a scanned tree becomes one queue item (no .m2ts fragments).
-        let base = std::env::temp_dir().join(format!("chunk_encoder_bd_collect_{}", std::process::id()));
-        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
-        let root = base.join("Movie_Name");
-        std::fs::create_dir_all(root.join("BDMV").join("STREAM")).unwrap();
-        std::fs::write(root.join("BDMV").join("index.bdmv"), b"INDX").unwrap();
-        std::fs::write(root.join("BDMV").join("STREAM").join("00888.m2ts"), vec![0u8; 16]).unwrap();
-        std::fs::write(base.join("x.mp4"), vec![0u8; 16]).unwrap();
-        let mut out = Vec::new();
-        collect_videos(&base, &mut out);
-        assert_eq!(out.len(), 2, "{:?}", out);
-        assert!(out.contains(&root), "BD folder missing from {:?}", out);
-        assert!(out.contains(&base.join("x.mp4")));
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn bd_playlist_cli_flag_is_recognized_and_parsed() {
-        let opts = parse_cli_args(&["--bd-playlist".to_string(), "888".to_string()]).unwrap();
-        assert_eq!(opts.bd_playlist.as_deref(), Some("888"));
-        let opts = parse_cli_args(&["--bd-playlist".to_string(), "auto".to_string()]).unwrap();
-        assert_eq!(opts.bd_playlist.as_deref(), Some("auto"));
-        // Missing value: a parse error.
-        assert!(parse_cli_args(&["--bd-playlist".to_string()]).is_err());
-        // The flag alone routes the app into CLI mode.
-        assert!(is_cli_flag("--bd-playlist"));
-    }
-
-    #[test]
-    fn queued_output_extension_follows_format_dropdown() {
-        let mut app = test_app();
-        let p = fixture_output("tA.mp4");
-        app.add_av1_suffix = true;
-        // The default format (index 0) is "Original": keep the source file's own container.
-        app.format_idx = 0;
-        app.append_to_queue(&[(p.clone(), None)]);
-        let out = app.queue.lock().unwrap().first().cloned().expect("queue empty").output_path.to_string_lossy().to_string();
-        assert!(out.ends_with(".av1.mp4"), "expected mp4 output, got {}", out);
-        // Switch the Format dropdown to mkv: newly queued files must get the .mkv extension.
-        *app.queue.lock().unwrap() = Vec::new();
-        app.format_idx = 2;
-        app.append_to_queue(&[(p.clone(), None)]);
-        let out = app.queue.lock().unwrap().first().cloned().expect("queue empty").output_path.to_string_lossy().to_string();
-        assert!(out.ends_with(".av1.mkv"), "expected mkv output, got {}", out);
-        // Changing the dropdown later re-derives every pending item's output path.
-        app.format_idx = 0;
-        app.sync_outputs_to_format();
-        let out = app.queue.lock().unwrap().first().cloned().expect("queue empty").output_path.to_string_lossy().to_string();
-        assert!(out.ends_with(".av1.mp4"), "pending item not synced to format change: {}", out);
-    }
-
-    #[test]
-    fn original_format_keeps_source_extension() {
-        // "Original" resolves to the source file's own extension, lowercased.
-        assert_eq!(effective_container("Original", std::path::Path::new("clip.mp4")), "mp4");
-        assert_eq!(effective_container("Original", std::path::Path::new("clip.MKV")), "mkv");
-        assert_eq!(effective_container("Original", std::path::Path::new("clip.webm")), "webm");
-        // No extension at all falls back to mkv.
-        assert_eq!(effective_container("Original", std::path::Path::new("clip")), "mkv");
-        // Explicit containers are never overridden by the source extension.
-        assert_eq!(effective_container("mkv", std::path::Path::new("clip.mp4")), "mkv");
-        assert_eq!(effective_container("mp4", std::path::Path::new("clip.mkv")), "mp4");
-        assert_eq!(effective_container("webm", std::path::Path::new("clip")), "webm");
-    }
-
-    #[test]
-    fn mp4_incompatible_codecs_detection() {
-        // AC3, DTS and ASS subtitles are not natively supported by MP4 (case-insensitive).
-        let flagged = crate::ffmpeg::mp4_incompatible_codecs(&["AC3".to_string(), "aac".to_string()], &["ass".to_string()]);
-        assert_eq!(flagged, vec!["AC3".to_string(), "ass".to_string()]);
-        // Subtitle codecs that MP4 stores fine (e.g. mov_text) stay clean.
-        assert!(crate::ffmpeg::mp4_incompatible_codecs(&["eac3".to_string()], &["mov_text".to_string()]).contains(&"eac3".to_string()));
-        assert!(crate::ffmpeg::mp4_incompatible_codecs(&["aac".to_string(), "pcm_s16le".to_string()], &["mov_text".to_string()]) == vec!["pcm_s16le".to_string()]);
-        // No audio/subtitle streams -> no flags.
-        assert!(crate::ffmpeg::mp4_incompatible_codecs(&[], &[]).is_empty());
-    }
-
-    #[test]
-    fn expand_drop_paths_collects_subfolders_recursively() {
-        let base = std::env::temp_dir().join(format!("chunk_encoder_folders_{}", std::process::id()));
-        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
-        std::fs::create_dir_all(base.join("sub1").join("sub2")).unwrap();
-        std::fs::write(base.join("c.webm"), b"").ok();
-        std::fs::write(base.join("sub1").join("a.mp4"), b"").ok();
-        std::fs::write(base.join("sub1").join("sub2").join("b.mkv"), b"").ok();
-        // Already-encoded outputs and .av1_work_* folders are skipped.
-        std::fs::write(base.join("d_av1.mp4"), b"").ok();
-        std::fs::write(base.join("e.av1.mkv"), b"").ok();
-        std::fs::create_dir_all(base.join(".av1_work_d_av1")).unwrap();
-        std::fs::write(base.join(".av1_work_d_av1").join("chunk_0.mp4"), b"").ok();
-        let expanded = expand_drop_paths(&[base.clone()]);
-        assert_eq!(
-            expanded.len(), 3,
-            "expected 3 videos (d_av1.mp4, e.av1.mkv and .av1_work_* skipped), got {:?}",
-            expanded.iter().map(|(p, _)| p.file_name()).collect::<Vec<_>>()
-        );
-        // The relative subfolder structure must be preserved for the batch output directory.
-        let rels: Vec<std::path::PathBuf> = expanded.iter().filter_map(|(_, r)| r.clone()).collect();
-        assert!(rels.iter().any(|r| r.as_path() == std::path::Path::new("sub1/a.mp4")), "sub1/a.mp4 missing: {:?}", rels);
-        assert!(rels.iter().any(|r| r.as_path() == std::path::Path::new("sub1/sub2/b.mkv")), "sub1/sub2/b.mkv missing: {:?}", rels);
-        assert!(rels.iter().any(|r| r.as_path() == std::path::Path::new("c.webm")), "c.webm missing: {:?}", rels);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    // Regression: the bottom action bar renders as a two-column grid where BOTH cells use
-    // with_layout + Align::Center (not g.horizontal). That makes every widget share one vertical
-    // midline while keeping the left group at the left edge and the right group at the right edge.
-    // Previously mixing g.horizontal (left cell) with with_layout (right cell) offset the two
-    // groups by ~4px vertically. Guards against egui layout regressions.
-    #[test]
-    fn bottom_bar_widgets_share_vertical_center() {
-        let mut centers_y: Vec<f32> = Vec::new();
-        let mut left_x: Option<f32> = None;
-        let mut right_x: Option<f32> = None;
-        egui::__run_test_ui(|ui| {
-            Panel::bottom("action_bar_probe")
-                .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(12, 10)))
-                .show(ui, |s| {
-                    egui::Grid::new("bb").num_columns(2).show(s, |g| {
-                        g.with_layout(Layout::left_to_right(Align::Center), |h| {
-                            let r1 = h.add(egui::Button::new(RichText::new("Start Encode").color(Color32::WHITE))
-                                .fill(Color32::from_rgb(217, 119, 6)).min_size(Vec2::new(130.0, 32.0)));
-                            centers_y.push(r1.rect.center().y);
-                            left_x = Some(r1.rect.center().x);
-                            let r2 = h.add(egui::Button::new("Reset").min_size(Vec2::new(64.0, 32.0)));
-                            centers_y.push(r2.rect.center().y);
-                        });
-                        g.with_layout(Layout::right_to_left(Align::Center), |h| {
-                            let r3 = h.add_enabled(true, egui::Button::new("Open Output Folder").min_size(Vec2::new(0.0, 32.0)));
-                            centers_y.push(r3.rect.center().y);
-                            right_x = Some(r3.rect.center().x);
-                            let r4 = h.label(RichText::new("1920x1080 · 30.0 fps · 01:23:45")
-                                .color(Color32::from_rgb(150, 150, 150)).line_height(Some(32.0)));
-                            centers_y.push(r4.rect.center().y);
-                        });
-                        g.end_row();
-                    });
-                });
-        });
-        // Each layout pass appends the four widget centers in order (start, reset, open-folder, label).
-        assert!(centers_y.len() >= 4, "expected at least one layout pass");
-        let final_pass = &centers_y[centers_y.len() - 4..];
-        let min_y = final_pass.iter().cloned().fold(f32::INFINITY, f32::min);
-        let max_y = final_pass.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        assert!(max_y - min_y < 1.0,
-            "bottom bar widgets not vertically aligned: min={} max={}", min_y, max_y);
-        assert!(left_x.is_some() && right_x.is_some(), "missing widget rects");
-        assert!(left_x.unwrap() < right_x.unwrap(), "left group should be left of right group");
-    }
-
-    #[test]
-    fn probe_labels() {
-        let ctx = egui::Context::default();
-        ctx.set_fonts(egui::FontDefinitions::empty());
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 580.0)));
-        let mut src = String::from("source.mp4");
-        let mut out = String::from("output.mp4");
-        let mut auto = false;
-        let mut src_label_x = f32::NAN;
-        let mut out_label_x = f32::NAN;
-        let mut src_input_x = f32::NAN;
-        let mut out_input_x = f32::NAN;
-        let output = ctx.run_ui(input, |ui| {
-            let avail = ui.available_width();
-            let label_col_w = 110.0;
-            let cb_col_w = 110.0;
-            let input_w = (avail - label_col_w - cb_col_w - 90.0).max(120.0);
-            ui.horizontal(|h| {
-                h.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |inner| {
-                    let l = inner.add_sized(egui::Vec2::new(label_col_w, 28.0), egui::Label::new("Source video").halign(egui::Align::Min));
-                    src_label_x = l.rect.min.x;
-                    inner.add_sized(egui::Vec2::new(cb_col_w, 28.0), egui::Label::new(""));
-                    let t = inner.add(egui::TextEdit::singleline(&mut src).desired_width(input_w));
-                    src_input_x = t.rect.min.x;
-                    println!("SRC label={:?} textedit={:?} inner_max={:?}", l.rect, t.rect, inner.max_rect());
-                });
-            });
-            ui.horizontal(|h| {
-                h.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |inner| {
-                    let l = inner.add_sized(egui::Vec2::new(label_col_w, 28.0), egui::Label::new("Output file").halign(egui::Align::Min));
-                    out_label_x = l.rect.min.x;
-                    inner.add_sized(egui::Vec2::new(cb_col_w, 28.0), egui::Checkbox::new(&mut auto, "Auto-name"));
-                    let t = inner.add(egui::TextEdit::singleline(&mut out).desired_width(input_w));
-                    out_input_x = t.rect.min.x;
-                    println!("OUT label={:?} textedit={:?} inner_max={:?}", l.rect, t.rect, inner.max_rect());
-                });
-            });
-        });
-        output.drop_without_applying_deltas();
-        assert!(src_label_x < 20.0, "Source video label not flush with left margin (x={})", src_label_x);
-        assert!(out_label_x < 20.0, "Output file label not flush with left margin (x={})", out_label_x);
-        assert!((src_label_x - out_label_x).abs() < 1.0, "labels misaligned between rows (src={} out={})", src_label_x, out_label_x);
-        assert!((src_input_x - out_input_x).abs() < 1.0, "inputs misaligned between rows (src={} out={})", src_input_x, out_input_x);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4269,11 +3253,10 @@ fn run_cli(args: &[String]) -> i32 {
             format!("{}{:.0}% — {}/{} chunks (Last {}: {} | Elapsed: {})", phase_prefix, pct, p.completed, p.total_chunks, metric_label, score, fmt_secs(p.elapsed_secs()))
         };
         drop(p);
-        if let Some(ref reg) = registry {
-            if app.cancelled.load(Ordering::Relaxed) {
+        if let Some(ref reg) = registry
+            && app.cancelled.load(Ordering::Relaxed) {
                 crate::ffmpeg::kill_active(reg);
             }
-        }
         if last_status != status {
             println!("{}", status);
             last_status = status;
@@ -4315,8 +3298,8 @@ fn window_icon() -> Option<egui::IconData> {
     let rgba = img.to_rgba8();
     Some(egui::IconData {
         rgba: rgba.as_raw().to_vec(),
-        width: rgba.width() as u32,
-        height: rgba.height() as u32,
+        width: rgba.width(),
+        height: rgba.height(),
     })
 }
 
@@ -4386,4 +3369,1016 @@ fn main() -> eframe::Result {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn encoder_combo_is_strictly_135px_and_audio_fits_the_card() {
+        // Reproduce the real OUTPUT & PERFORMANCE row with the real constants: the closed
+        // Encoder button must be exactly 135 pt — wide enough for the shortened
+        // "SVT-AV1 (SW)" label with no truncation — so the Audio column never overflows
+        // the card, even with the longest "(not detected)" label selected.
+        let ctx = egui::Context::default();
+        let mut idx = 6usize; // D3D12VA (GPU) — the longest catalogue label, not detected
+        let mut audio_idx = 0usize;
+        let mut btn_w = f32::NAN;
+        let mut audio_right = f32::NAN;
+        // The first grid frame is a hidden sizing pass; assert on the settled second frame.
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let card_inner = 640.0f32; // realistic OUTPUT card inner width at min window
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(card_inner, 60.0))),
+                );
+                egui::Grid::new("enc_width_grid").num_columns(3).spacing(egui::vec2(GRID_GAP_MIN, 6.0)).min_row_height(26.0).show(&mut child, |g| {
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Encoder"));
+                        let resp = egui::ComboBox::from_id_salt("enc_width_test")
+                            .width(135.0)
+                            .wrap_mode(egui::TextWrapMode::Truncate)
+                            .show_index(r, &mut idx, 10, |i| {
+                                egui::RichText::new(super::encoder_entry_label("D3D12VA (GPU)", i != 3))
+                            });
+                        btn_w = resp.rect.width();
+                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Audio"));
+                        let aresp = egui::ComboBox::from_id_salt("enc_width_audio")
+                            .show_index(r, &mut audio_idx, 3, |i| egui::RichText::new(super::AUDIO_CODEC_OPTIONS[i]));
+                        audio_right = aresp.rect.max.x;
+                    });
+                    g.end_row();
+                });
+            });
+        }
+        assert!((btn_w - 135.0).abs() < 0.75, "closed Encoder button must be strictly 135 px, got {}", btn_w);
+        assert!(audio_right <= 640.0, "Audio column overflows the card: right={}", audio_right);
+    }
+
+    #[test]
+    fn encoder_summary_lines_render_green_and_muted_gray() {
+        // The single "[ENCODERS] Not available on this system" summary line is informational:
+        // muted neutral gray in both themes, never the orange warning color.
+        let miss_dark = super::log_line_color(
+            "[ENCODERS] Not available on this system: NVENC, QSV",
+            super::LogLevel::Info,
+            true,
+        );
+        let miss_light = super::log_line_color(
+            "[ENCODERS] Not available on this system: NVENC, QSV",
+            super::LogLevel::Info,
+            false,
+        );
+        assert_eq!(miss_dark, Color32::from_rgb(130, 140, 150));
+        assert_eq!(miss_light, Color32::from_rgb(107, 114, 128));
+        // The matching "Available" summary is logged at Info level by config::detect_available,
+        // but renders in the green success color in both themes (explicit branch in log_line_color).
+        for level in [super::LogLevel::Info, super::LogLevel::Success] {
+            let ok_dark = super::log_line_color("[ENCODERS] Available: SVT-AV1 (libsvtav1)", level, true);
+            let ok_light = super::log_line_color("[ENCODERS] Available: SVT-AV1 (libsvtav1)", level, false);
+            assert_eq!(ok_dark, Color32::from_rgb(90, 220, 120));
+            assert_eq!(ok_light, Color32::from_rgb(16, 135, 65));
+        }
+    }
+
+    #[test]
+    fn crash_entry_contains_payload_location_and_timestamp() {
+        let entry = super::crash_entry("boom", None, "worker", 1_796_590_000);
+        assert!(entry.contains("1796590000"), "timestamp missing: {}", entry);
+        assert!(entry.contains("PANIC: boom"), "payload missing: {}", entry);
+        assert!(entry.contains("location: unknown"), "location placeholder missing: {}", entry);
+        assert!(entry.contains("thread: \"worker\""), "thread name missing: {}", entry);
+    }
+
+    #[test]
+    fn panic_hook_writes_crash_log_with_backtrace_next_to_exe() {
+        // End-to-end: install the hook, panic inside catch_unwind, verify crash.log.
+        let exe = std::env::current_exe().expect("current exe");
+        let dir = exe.parent().expect("exe parent").to_path_buf();
+        let path = dir.join("crash.log");
+        let _ = std::fs::remove_file(&path);
+        let prev = std::panic::take_hook();
+        super::install_panic_hook();
+        let _ = std::panic::catch_unwind(|| panic!("hook smoke test payload"));
+        std::panic::set_hook(prev);
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(content.contains("hook smoke test payload"), "payload missing from crash.log: {}", content);
+        assert!(content.contains("backtrace:"), "backtrace missing from crash.log");
+    }
+
+    #[test]
+    fn queue_vmaf_options_and_effective_target() {
+        let opts = super::queue_vmaf_options(94.0);
+        assert_eq!(opts[0], ("VMAF global (94)".to_string(), None));
+        assert!(opts.iter().any(|(l, v)| l == "VMAF 90" && *v == Some(90.0)), "ladder entry missing");
+        // The value equal to the global target is not duplicated in the ladder.
+        assert!(!opts.iter().any(|(l, _)| l == "VMAF 94"), "global value duplicated: {:?}", opts);
+        // Per-item override wins over the global setting; None follows it.
+        let mut item = super::QueueItem {
+            input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(), rel_subpath: None,
+            status: super::QueueStatus::Pending, quality_mean: None, quality_p5: None,
+            target_override: Some(95.0),
+        };
+        assert_eq!(super::effective_target(&item, 94.0), 95.0);
+        item.target_override = None;
+        assert_eq!(super::effective_target(&item, 94.0), 94.0);
+    }
+
+    #[test]
+    fn queue_state_roundtrip_preserves_target_override() {
+        let items = vec![
+            super::QueueItem {
+                input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(), rel_subpath: None,
+                status: super::QueueStatus::Pending, quality_mean: None, quality_p5: None,
+                target_override: Some(95.0),
+            },
+            super::QueueItem {
+                input_path: "b.mkv".into(), output_path: "b.av1.mkv".into(), rel_subpath: None,
+                status: super::QueueStatus::Pending, quality_mean: None, quality_p5: None,
+                target_override: None,
+            },
+        ];
+        super::save_queue_state(&items);
+        let loaded = super::load_queue_state();
+        assert_eq!(loaded.len(), 2, "both items must persist");
+        assert_eq!(loaded[0].target_override, Some(95.0), "override must survive the roundtrip");
+        assert_eq!(loaded[1].target_override, None, "absent override must stay None");
+        let _ = std::fs::remove_file(crate::embed::exe_dir().join("queue_state.json"));
+    }
+
+    #[test]
+    fn encoder_entry_label_and_audio_preview_formatting() {
+        assert_eq!(super::encoder_entry_label("NVENC (NVIDIA GPU)", true), "NVENC (NVIDIA GPU)");
+        assert_eq!(super::encoder_entry_label("NVENC (NVIDIA GPU)", false), "NVENC (NVIDIA GPU)  (not detected)");
+        let a = crate::external_audio::ExternalAudio {
+            path: std::path::PathBuf::from("Movie.it.AC3"), language: "ita".into(), title: "Italiano".into(),
+        };
+        assert_eq!(super::audio_preview_label(&a), "Italiano (ac3)", "extension must be lowercased");
+    }
+
+    #[test]
+    fn cli_dry_run_flag_parses_and_is_recognized() {
+        assert!(super::is_cli_flag("--dry-run"));
+        let opts = super::parse_cli_args(&[
+            "--cli".to_string(), "--dry-run".to_string(), "-i".to_string(), "x.mkv".to_string(),
+        ]).unwrap();
+        assert!(opts.dry_run);
+        assert_eq!(opts.inputs.len(), 1);
+        let opts2 = super::parse_cli_args(&["--cli".to_string()]).unwrap();
+        assert!(!opts2.dry_run, "flag must default to off");
+    }
+
+    #[test]
+    fn dry_run_plan_reports_settings_probes_and_disk_for_any_input() {
+        let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let app = super::Av1App::new(&ctx);
+        let dir = std::env::temp_dir().join(format!("chunkenc_dryrun_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("Movie.mkv");
+        std::fs::write(&src, b"not really a video").unwrap();
+        // Sidecar files the discovery must pick up.
+        std::fs::write(dir.join("Movie.it.srt"), "1\n00:00:01,000 --> 00:00:02,000\nCiao\n").unwrap();
+        std::fs::write(dir.join("Movie.en.dts"), b"audiodata").unwrap();
+        let out = dir.join("Movie.av1.mkv");
+        let plan = super::dry_run_plan(&app, &src, &out);
+        assert!(plan.contains("=== DRY RUN:"), "header missing: {}", plan);
+        assert!(plan.contains("Output:") && plan.contains(&out.display().to_string()), "output line: {}", plan);
+        assert!(plan.contains("Encoder:"), "encoder line: {}", plan);
+        assert!(plan.contains("Target VMAF:"), "vmaf line: {}", plan);
+        assert!(plan.contains("Audio:"), "audio line: {}", plan);
+        assert!(plan.contains("3D:") && plan.contains("MVC:"), "3D/MVC lines: {}", plan);
+        assert!(plan.contains("Italiano (ita)"), "discovered subtitle not listed: {}", plan);
+        assert!(plan.contains("English (dts)"), "discovered audio not listed: {}", plan);
+        assert!(plan.contains("Disk:"), "disk line: {}", plan);
+        // A junk "video" still produces a complete plan (the probe degrades gracefully).
+        assert!(plan.contains("(probe failed"), "junk source must degrade gracefully: {}", plan);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fmt_duration_switches_to_days_beyond_24h() {
+        assert_eq!(super::fmt_duration(0.0), "00:00");
+        assert_eq!(super::fmt_duration(65.0), "01:05");
+        assert_eq!(super::fmt_duration(3600.0), "01:00:00");
+        assert_eq!(super::fmt_duration(86399.0), "23:59:59");
+        // 1143h43m39s -> 47 days + remainder, not an unreadable 6-digit hour field.
+        assert_eq!(super::fmt_duration(47.0 * 86400.0 + 23.0 * 3600.0 + 43.0 * 60.0 + 39.0), "47d 23:43:39");
+    }
+
+    #[test]
+    fn quality_grid_sliders_aligned_and_10bit_right_of_target() {
+        // The Target slider and the Min bitrate slider live in column 2 behind fixed-width cells
+        // (TARGET_CELL_W), so they must start at the same x; 10-bit sits in column 3, right of
+        // the Target cell, without overflowing the panel.
+        let mut target = 94.0f32;
+        let mut floor = 60.0f32;
+        let mut ten = false;
+        let mut minb = false;
+        let mut metric_idx = 0usize;
+        let mut x_target = f32::NAN;
+        let mut x_floor = f32::NAN;
+        let mut x_10bit = f32::NAN;
+        let mut right_target = f32::NAN;
+        let mut y_metric = f32::NAN;
+        let mut y_10bit = f32::NAN;
+        // The first grid frame is a hidden sizing pass, so run two frames and assert on the
+        // second one's settled layout.
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 200.0))),
+                );
+                child.spacing_mut().slider_width = SLIDER_W;
+                egui::Grid::new("test_quality_grid").num_columns(3).spacing(egui::vec2(GRID_GAP_MIN, 6.0)).min_row_height(26.0).show(&mut child, |g| {
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(QUALITY_LABEL_W, 26.0), egui::Label::new("Metric"));
+                        let resp = egui::ComboBox::from_id_salt("test_metric")
+                            .show_index(r, &mut metric_idx, METRIC_LABELS.len(), |i| egui::RichText::new(METRIC_LABELS[i]));
+                        y_metric = resp.rect.center().y;
+                    });
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(TARGET_CELL_W, 26.0), egui::Label::new("Target"));
+                        let s = r.add(egui::Slider::new(&mut target, 70.0..=99.0).fixed_decimals(1));
+                        x_target = s.rect.min.x;
+                        right_target = s.rect.max.x;
+                        r.label(egui::RichText::new("High"));
+                    });
+                    g.horizontal(|r| {
+                        r.with_layout(egui::Layout::left_to_right(egui::Align::Center), |w| {
+                            w.set_min_height(26.0);
+                            let resp = w.add(egui::Checkbox::new(&mut ten, "10-bit"));
+                            x_10bit = resp.rect.min.x;
+                            y_10bit = resp.rect.center().y;
+                        });
+                    });
+                    g.end_row();
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(QUALITY_LABEL_W, 26.0), egui::Label::new("Film grain"));
+                    });
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(TARGET_CELL_W, 26.0), egui::Checkbox::new(&mut minb, "Min bitrate"));
+                        let s = r.add(egui::Slider::new(&mut floor, 10.0..=100.0));
+                        x_floor = s.rect.min.x;
+                    });
+                    g.end_row();
+                });
+            });
+        }
+        assert!((x_target - x_floor).abs() <= 1.0, "Target slider x={x_target} vs Min bitrate slider x={x_floor}");
+        assert!(x_10bit > right_target, "10-bit (x={x_10bit}) must sit right of the Target slider (ends {right_target})");
+        assert!((y_metric - y_10bit).abs() <= 1.0, "10-bit centre y={y_10bit} vs Metric cell centre y={y_metric}");
+    }
+
+    #[test]
+    fn panels_fit_at_min_window_width() {
+        // At the 1260px minimum window width both grids must fit inside their half-width cards
+        // even at the minimum column gap: the dynamic gap formula only ever adds space.
+        let avail = 1260.0 - 16.0; // CentralPanel default margins
+        let inner = ((avail - 8.0 - PANEL_GAP) / 2.0) - 2.0 * (CARD_MARGIN + 1.0); // borders + inner margins per side
+        let col_gap = ((inner - QUALITY_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
+        assert!(QUALITY_MIN_W + 2.0 * col_gap <= inner, "quality grid overflows: {} + 2*{col_gap} > {inner}", QUALITY_MIN_W);
+        let col_gap_o = ((inner - OUTPUT_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
+        assert!(OUTPUT_MIN_W + 2.0 * col_gap_o <= inner, "output grid overflows: {} + 2*{col_gap_o} > {inner}", OUTPUT_MIN_W);
+    }
+
+    #[test]
+    fn quality_card_left_edge_matches_full_width_row() {
+        // The QUALITY card must start at the very left of the content row (no leading pad), so
+        // it shares the same outer edge as the Source/Output rows and the Queue card.
+        let mut x_row = f32::NAN;
+        let mut x_card = f32::NAN;
+        egui::__run_test_ui(|ui| {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1104.0, 120.0))),
+            );
+            let avail = child.available_width();
+            let card_w = (avail - 8.0 - PANEL_GAP) / 2.0;
+            child.horizontal(|h| {
+                x_row = h.cursor().min.x;
+                let r1 = egui::Frame::default().show(h, |fq| { fq.set_width(card_w - 2.0 * (CARD_MARGIN + 1.0)); });
+                x_card = r1.response.rect.min.x;
+            });
+        });
+        assert!((x_card - x_row).abs() <= 1.0, "card left edge {x_card} vs row left edge {x_row}");
+    }
+
+    use super::*;
+
+    fn fixture_input() -> String {
+        crate::test_utils::test_video().to_string_lossy().into_owned()
+    }
+
+    fn fixture_output(stem: &str) -> PathBuf {
+        crate::test_utils::temp_output(stem)
+    }
+
+    #[test]
+    fn theme_mode_serializes_lowercase_and_roundtrips() {
+        // Serialization uses lowercase names regardless of the variant.
+        assert_eq!(serde_json::to_string(&ThemeMode::Auto).unwrap(), "\"auto\"");
+        assert_eq!(serde_json::to_string(&ThemeMode::Dark).unwrap(), "\"dark\"");
+        assert_eq!(serde_json::to_string(&ThemeMode::Light).unwrap(), "\"light\"");
+
+        // Deserialization round-trips every variant.
+        assert_eq!(serde_json::from_str::<ThemeMode>("\"auto\"").unwrap(), ThemeMode::Auto);
+        assert_eq!(serde_json::from_str::<ThemeMode>("\"dark\"").unwrap(), ThemeMode::Dark);
+        assert_eq!(serde_json::from_str::<ThemeMode>("\"light\"").unwrap(), ThemeMode::Light);
+
+        // The default mode is Auto (follows the OS preference when nothing is saved).
+        assert_eq!(ThemeMode::default(), ThemeMode::Auto);
+    }
+
+    #[test]
+    fn estimated_queue_eta_stays_positive_for_first_active_file() {
+        use crate::ffmpeg::estimated_queue_eta;
+        // With pending items behind a running file the estimate must be non-zero and strictly
+        // larger than the active file's own remaining ETA.
+        let eta = estimated_queue_eta(60.0, 120.0, 2);
+        assert!(eta > 120.0, "estimate should exceed the active file's own ETA: {}", eta);
+        assert_eq!(eta, 480.0);
+
+        // No pending items left -> the estimate collapses to the active file's own ETA.
+        assert_eq!(estimated_queue_eta(60.0, 120.0, 0), 120.0);
+        // Zero elapsed + zero file ETA yields a zero estimate (nothing left to project).
+        assert_eq!(estimated_queue_eta(0.0, 0.0, 5), 0.0);
+    }
+
+    #[test]
+    fn quality_summary_formats_vmaf_and_p5() {
+        assert_eq!(quality_summary("VMAF", 96.10, 93.85), "VMAF=96.10 p5=93.85");
+        assert_eq!(quality_summary("XPSNR", 75.0, 61.25), "XPSNR=75.00 p5=61.25");
+    }
+
+    #[test]
+    fn parse_preset_arg_accepts_labels_numbers_and_balanced_plus_aliases() {
+        // The new default tier is reachable by label (any case) and by both aliases.
+        assert_eq!(parse_preset_arg("balanced+"), Some(3));
+        assert_eq!(parse_preset_arg("Balanced+"), Some(3));
+        assert_eq!(parse_preset_arg("BALANCED+"), Some(3));
+        assert_eq!(parse_preset_arg("balanced_plus"), Some(3));
+        assert_eq!(parse_preset_arg("Balanced_Plus"), Some(3));
+        // Numeric tiers, clamped to 0..=7.
+        assert_eq!(parse_preset_arg("3"), Some(3));
+        assert_eq!(parse_preset_arg("0"), Some(0));
+        assert_eq!(parse_preset_arg("7"), Some(7));
+        assert_eq!(parse_preset_arg("99"), Some(7));
+        // Labels are case-insensitive.
+        assert_eq!(parse_preset_arg("slow"), Some(0));
+        assert_eq!(parse_preset_arg("very fast"), Some(6));
+        assert_eq!(parse_preset_arg("ULTRA FAST"), Some(7));
+        // Unknown values are rejected.
+        assert_eq!(parse_preset_arg("bogus"), None);
+        assert_eq!(parse_preset_arg("-1"), None);
+    }
+
+    #[test]
+    fn settings_round_trip_preserves_values() {
+        // Round-trip: save, then read back exactly what was written.
+        let p = SavedPrefs {
+            format_idx: 3,
+            encoder_idx: 1,
+            preset_idx: 0,
+            workers: 4,
+            metric_idx: 2,
+            target_quality: 88.5,
+            film_grain_mode: FilmGrainMode::Fixed(12),
+            film_grain_level: 12,
+            ten_bit: false,
+            floor_enabled: true,
+            floor_pct: 42.0,
+            theme_mode: ThemeMode::Dark,
+            batch_output_dir: String::new(),
+            add_av1_suffix: true,
+            skip_existing: false,
+            save_log: true,
+            hide_ffmpeg_cmds: true,
+            audio_codec_idx: 2,
+            stereo_3d: stereo3d::Stereo3dSetting::Sbs,
+        };
+        save_settings(&p);
+        let loaded = load_settings().expect("settings.json not written");
+        assert_eq!(loaded, p);
+
+        // Out-of-range / non-standard values are normalized on load instead of panicking the UI.
+        let path = embed::exe_dir().join("settings.json");
+        let _ = std::fs::write(&path, "{\"format_idx\": 99, \"workers\": 17, \"target_quality\": 120.0}");
+        let loaded = load_settings().expect("should parse");
+        assert_eq!(loaded.format_idx, CONTAINERS.len() - 1);
+        assert_eq!(loaded.workers, 0, "unknown worker count falls back to Auto");
+        assert_eq!(loaded.target_quality, 99.0);
+        assert_eq!(loaded.encoder_idx, 0);
+
+        // Legacy fallback: an old settings.json with only the boolean flag maps to Auto.
+        let _ = std::fs::write(&path, "{\"enable_film_grain\": true}");
+        let loaded = load_settings().expect("should parse");
+        assert_eq!(loaded.film_grain_mode, FilmGrainMode::Auto);
+        assert_eq!(loaded.film_grain_level, 8);
+
+        // Legacy settings.json with the old "keep_av1_suffix" key still loads (as "add_av1_suffix").
+        let _ = std::fs::write(&path, "{\"keep_av1_suffix\": true}");
+        let loaded = load_settings().expect("should parse");
+        assert!(loaded.add_av1_suffix, "legacy keep_av1_suffix key must be honored");
+
+        // The 3D mode setting round-trips through "stereo_3d_mode"; unknown values fall back to Auto.
+        let _ = std::fs::write(&path, "{\"stereo_3d_mode\": \"tab\"}");
+        let loaded = load_settings().expect("should parse");
+        assert_eq!(loaded.stereo_3d, stereo3d::Stereo3dSetting::Tab);
+        let _ = std::fs::write(&path, "{\"stereo_3d_mode\": \"bogus\"}");
+        let loaded = load_settings().expect("should parse");
+        assert_eq!(loaded.stereo_3d, stereo3d::Stereo3dSetting::Auto);
+        let _ = std::fs::write(&path, "{}");
+        let loaded = load_settings().expect("should parse");
+        assert_eq!(loaded.stereo_3d, stereo3d::Stereo3dSetting::Auto);
+
+        // Garbage JSON degrades to None (defaults used).
+        let _ = std::fs::write(&path, "not json");
+        assert!(load_settings().is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cli_stereo_3d_flag_parses_and_rejects() {
+        let ok = parse_cli_args(&["--stereo-3d".to_string(), "sbs".to_string()]).expect("parse failed");
+        assert_eq!(ok.stereo_3d.as_deref(), Some("sbs"));
+        let ok = parse_cli_args(&["--stereo-3d".to_string(), "TAB".to_string()]).expect("parse failed");
+        assert_eq!(ok.stereo_3d.as_deref(), Some("TAB"));
+        // The flag is recognized as a CLI flag so GUI initialization is bypassed.
+        assert!(is_cli_flag("--stereo-3d"));
+        // A missing value is an error.
+        assert!(parse_cli_args(&["--stereo-3d".to_string()]).is_err());
+        // The module-level parser accepts every documented value and rejects junk.
+        assert_eq!(stereo3d::parse_stereo3d_arg("auto"), Some(stereo3d::Stereo3dSetting::Auto));
+        assert_eq!(stereo3d::parse_stereo3d_arg("off"), Some(stereo3d::Stereo3dSetting::Off));
+        assert_eq!(stereo3d::parse_stereo3d_arg("sbs"), Some(stereo3d::Stereo3dSetting::Sbs));
+        assert_eq!(stereo3d::parse_stereo3d_arg("tab"), Some(stereo3d::Stereo3dSetting::Tab));
+        assert_eq!(stereo3d::parse_stereo3d_arg("nonsense"), None);
+    }
+
+    #[test]
+    fn job_log_path_resolves_next_to_output() {
+        // The job log must live next to the output file with the same stem.
+        assert_eq!(
+            crate::ffmpeg::job_log_path(std::path::Path::new(r"G:\av1test\output\Episode.mkv")),
+            std::path::PathBuf::from(r"G:\av1test\output\Episode.mkv.log")
+        );
+        // A bare filename resolves relative to the CWD.
+        assert_eq!(
+            crate::ffmpeg::job_log_path(std::path::Path::new("Episode.mkv")),
+            std::path::PathBuf::from("Episode.mkv.log")
+        );
+    }
+
+    #[test]
+    fn ffmpeg_command_line_filter() {
+        // Raw command invocations: the first token is the executable path (Windows or POSIX form).
+        assert!(crate::ffmpeg::is_ffmpeg_command_line(
+            r"C:\Users\dev\AppData\Local\Temp\chunk_encoder\ffmpeg.exe -hide_banner -loglevel error -y -i in.mp4"
+        ));
+        assert!(crate::ffmpeg::is_ffmpeg_command_line(
+            r"/usr/bin/ffmpeg -i in.mp4 -c:v libsvtav1 out.mp4"
+        ));
+        assert!(crate::ffmpeg::is_ffmpeg_command_line(
+            r"/path/to/ffprobe -v error -show_entries format=duration in.mp4"
+        ));
+        // Status lines start with their tag, even when they mention ffmpeg mid-string.
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
+            "[CHUNK 3] warm-start crf=28.5 (base=27.0, rolling_avg=29.0)"
+        ));
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line("[CONCAT] ffmpeg failed: exit code 1"));
+        // A bare executable name as first token (ffmpeg resolved via PATH) is a command line too.
+        assert!(crate::ffmpeg::is_ffmpeg_command_line("ffmpeg -hide_banner -y -i in.mp4 out.mp4"));
+        // A different executable that merely contains the name is not a command line.
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
+            r"C:\Users\x\temp\myffmpeg.exe -hide_banner -y -i in.mp4"
+        ));
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line(""));
+        // [REF]/[PHASE] status lines must stay visible even with the Hide FFmpeg cmds filter on.
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
+            "[REF] Extracted 5/5 reference chunks"
+        ));
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
+            "[PHASE] Pre-extracting 120 reference chunks in a single pass..."
+        ));
+    }
+
+    #[test]
+    fn clear_all_resets_output_dir() {
+        let mut app = test_app();
+        app.batch_output_dir = Some(PathBuf::from("out"));
+        app.clear_queue(false);
+        assert!(app.batch_output_dir.is_none(), "Clear All must reset the batch output directory");
+    }
+
+    #[test]
+    fn save_job_log_appends_and_dedupes() {
+        let base = std::env::temp_dir().join(format!("chunk_encoder_log_test_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(&base).unwrap();
+        let output = base.join("Episode.mkv");
+        let log_path = crate::ffmpeg::job_log_path(std::path::Path::new(output.to_str().unwrap()));
+        assert_eq!(log_path, base.join("Episode.mkv.log"));
+        let log: crate::ffmpeg::CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
+        // First save writes every entry.
+        {
+            let mut s = log.lock().unwrap();
+            s.push(LogLevel::Info, "[SETUP] workers=2");
+            s.push(LogLevel::Info, "C:\\Users\\dev\\AppData\\Local\\Temp\\chunk_encoder\\ffmpeg.exe -hide_banner -y -i in.mp4 out.mp4");
+            s.push(LogLevel::Error, "[CHUNK 0] failed");
+        }
+        crate::ffmpeg::save_job_log(&log, output.to_str().unwrap());
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("[SETUP] workers=2"), "first entry missing");
+        assert!(content.contains("-i in.mp4 out.mp4"), "command line missing");
+        assert!(content.contains("[CHUNK 0] failed"), "error entry missing");
+        // Second save appends only new entries (no duplicates).
+        {
+            let mut s = log.lock().unwrap();
+            s.push(LogLevel::Success, "[DONE] Finished");
+        }
+        crate::ffmpeg::save_job_log(&log, output.to_str().unwrap());
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(content.lines().count(), 4, "expected exactly 4 lines, got {}", content.lines().count());
+        assert!(content.contains("[DONE] Finished"), "appended entry missing");
+        // Clearing the store does not reset the written id: a third save writes nothing new.
+        crate::ffmpeg::clear_log(&log);
+        crate::ffmpeg::save_job_log(&log, output.to_str().unwrap());
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(content.lines().count(), 4, "no duplicate lines after clear");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn test_app() -> Av1App {
+        let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let app = Av1App::new(&ctx);
+        // Start with an empty queue regardless of any state persisted by other tests.
+        let _ = std::fs::remove_file(embed::exe_dir().join("queue_state.json"));
+        *app.queue.lock().unwrap() = Vec::new();
+        app
+    }
+
+    #[test]
+    fn queue_append_filters_video_extensions_and_dedupes() {
+        let mut app = test_app();
+        let p_mp4 = fixture_output("tA.mp4");
+        let p_txt = fixture_output("tB.txt"); // non-video extension, filtered out
+        let p_mkv = fixture_output("tC.MKV"); // uppercase extension must still match
+        app.append_to_queue(&[(p_mp4.clone(), None), (p_txt, None), (p_mkv, None)]);
+        {
+            let q = app.queue.lock().unwrap();
+            assert_eq!(q.len(), 2, "expected video-only items, got: {:?}", q.iter().map(|it| it.input_path.as_path()).collect::<Vec<_>>());
+            assert!(q.iter().all(|it| matches!(it.status, QueueStatus::Pending)));
+        }
+        // Dedupe by input path.
+        app.append_to_queue(&[(p_mp4.clone(), None)]);
+        assert_eq!(app.queue.lock().unwrap().len(), 2);
+        // Output paths are auto-generated next to the source. Default format is "Original"
+        // (keep .mp4) with the ".av1" suffix off, so the output keeps the source extension and
+        // gets the ".av1" marker because the plain name would equal the input path.
+        let first = {
+            let q = app.queue.lock().unwrap();
+            q.first().cloned().expect("queue empty")
+        };
+        let out = first.output_path.to_string_lossy().to_string();
+        assert_eq!(
+            std::path::Path::new(&out).file_name().and_then(|f| f.to_str()).unwrap_or_default(),
+            "tA.av1.mp4",
+            "unexpected output path: {}", out
+        );
+    }
+
+    #[test]
+    fn queue_cancel_preserves_pending_items() {
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
+        let mut app = test_app();
+        for i in 0..2 {
+            app.queue.lock().unwrap().push(QueueItem {
+                input_path: PathBuf::from(input.clone()),
+                output_path: fixture_output(&format!("_codegen_queue_cancel_{}.mp4", i)),
+                rel_subpath: None,
+                status: QueueStatus::Pending,
+                quality_mean: None,
+                quality_p5: None,
+                target_override: None,
+            });
+        }
+        assert!(app.start_queue());
+        // Wait until the worker picks up the first item (Running). The queue is FIFO and
+        // sequential, so while the first item is running the second is guaranteed Pending.
+        for _ in 0..300 {
+            if app.queue.lock().unwrap().iter().any(|it| matches!(it.status, QueueStatus::Running)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // Mirror the UI cancel handler: set the flag, kill active ffmpeg. Pending items keep
+        // their status; the worker marks the in-flight item Pending once it notices cancel.
+        app.cancelled.store(true, Ordering::Relaxed);
+        if let Some(reg) = &app.cancel_registry {
+            crate::ffmpeg::kill_active(reg);
+        }
+        save_queue_state(&app.queue.lock().unwrap());
+        // Wait for the worker to drain the queue.
+        for _ in 0..240 {
+            if !app.busy.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let q = app.queue.lock().unwrap();
+        assert_eq!(q.len(), 2);
+        for it in q.iter() {
+            assert!(
+                matches!(it.status, QueueStatus::Pending | QueueStatus::Done(_)),
+                "item not pending/done after cancel: {:?}",
+                it.status
+            );
+        }
+        assert!(
+            q.iter().any(|it| matches!(it.status, QueueStatus::Pending)),
+            "expected at least one pending item after cancel (queue should resume)"
+        );
+    }
+
+    #[test]
+    fn queue_auto_skips_items_with_existing_output() {
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
+        let mut app = test_app();
+        let output = fixture_output("_codegen_queue_skip.mp4");
+        if std::fs::metadata(&output).is_ok() { let _ = std::fs::remove_file(&output); }
+        // A non-trivial (> 10 KB) existing output with no leftover workdir must be auto-skipped.
+        std::fs::write(&output, vec![0u8; 16 * 1024]).unwrap();
+        app.queue.lock().unwrap().push(QueueItem {
+            input_path: PathBuf::from(&input),
+            output_path: output.clone(),
+            rel_subpath: None,
+            status: QueueStatus::Pending,
+            quality_mean: None,
+            quality_p5: None,
+            target_override: None,
+        });
+        assert!(!app.start_queue(), "all items auto-skipped: the queue must not start");
+        let q = app.queue.lock().unwrap();
+        assert_eq!(q.len(), 1);
+        match &q[0].status {
+            QueueStatus::Done(m) => assert_eq!(m.as_str(), "Skipped (already exists)", "unexpected skip reason"),
+            s => panic!("item must be marked Done with skip reason, got {:?}", s),
+        }
+        assert!(std::fs::metadata(&output).is_ok(), "skipped output missing");
+    }
+
+    #[test]
+    fn queue_encodes_pending_items_sequentially() {
+        let input = fixture_input();
+        assert!(std::path::Path::new(&input).exists(), "short test source missing");
+        let mut app = test_app();
+        let out1 = fixture_output("_codegen_queue_a.mp4");
+        let out2 = fixture_output("_codegen_queue_b.mkv");
+        for o in [&out1, &out2] {
+            if std::fs::metadata(o).is_ok() { let _ = std::fs::remove_file(o); }
+        }
+        app.queue.lock().unwrap().push(QueueItem {
+            input_path: PathBuf::from(&input),
+            output_path: out1.clone(),
+            rel_subpath: None,
+            status: QueueStatus::Pending,
+            quality_mean: None,
+            quality_p5: None,
+            target_override: None,
+        });
+        app.queue.lock().unwrap().push(QueueItem {
+            input_path: PathBuf::from(&input),
+            output_path: out2.clone(),
+            rel_subpath: None,
+            status: QueueStatus::Pending,
+            quality_mean: None,
+            quality_p5: None,
+            target_override: None,
+        });
+        assert!(app.start_queue());
+        // Wait for the worker to finish the full queue (two sequential full encodes).
+        for _ in 0..300 {
+            if !app.busy.load(Ordering::Relaxed) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        assert!(!app.busy.load(Ordering::Relaxed), "queue worker did not finish");
+        let q = app.queue.lock().unwrap();
+        assert_eq!(q.len(), 2);
+        for it in q.iter() {
+            assert!(matches!(it.status, QueueStatus::Done(_)), "item not done: {:?}", it.status);
+        }
+        assert!(std::fs::metadata(out1).is_ok(), "first queued output missing");
+        assert!(std::fs::metadata(out2).is_ok(), "second queued output missing");
+        // The last successful result must be stored so the UI can show total time + summary.
+        assert!(app.result_store.lock().unwrap().is_some(), "result store empty after queue");
+    }
+
+    #[test]
+    fn queued_output_path_respects_batch_dir_and_subfolders() {
+        let base = std::env::temp_dir().join(format!("chunk_encoder_qtest_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(&base).unwrap();
+        let input = base.join("sub").join("video.mp4");
+        // rel_subpath is the source's path relative to the dropped root (filename included),
+        // as produced by expand_drop_paths; only its subfolder part is preserved under the
+        // batch output directory.
+        // Batch dir set: output goes under it, preserving the source's relative subfolder.
+        assert_eq!(
+            queued_output_path(&input, &Some(PathBuf::from("sub/video.mp4")), "mp4", true, &Some(base.clone())),
+            base.join("sub").join("video.av1.mp4")
+        );
+        // Batch dir set, file at the root of the dropped folder: the output lands directly in
+        // the batch root — no extra directory named after the source file.
+        assert_eq!(
+            queued_output_path(&input, &Some(PathBuf::from("video.mp4")), "mp4", true, &Some(base.clone())),
+            base.join("video.av1.mp4")
+        );
+        // Batch dir set but no relative path (file dropped directly): output next to batch root.
+        assert_eq!(
+            queued_output_path(&input, &None, "mkv", true, &Some(base.clone())),
+            base.join("video.av1.mkv")
+        );
+        // No batch dir, suffix off, same extension as source: the plain name would equal the
+        // input path, so the ".av1" marker is used to avoid overwriting the source.
+        assert_eq!(
+            queued_output_path(&input, &None, "mp4", false, &None),
+            base.join("sub").join("video.av1.mp4")
+        );
+        // No batch dir, suffix off, different extension: the plain name is kept as-is.
+        assert_eq!(
+            queued_output_path(&input, &None, "mkv", false, &None),
+            base.join("sub").join("video.mkv")
+        );
+        // "Original" keeps the source file's own extension.
+        assert_eq!(
+            queued_output_path(&input, &None, "Original", false, &None),
+            base.join("sub").join("video.av1.mp4")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn queued_output_path_creates_only_parent_dir() {
+        // Regression: create_dir_all must receive the output's PARENT, never the full output
+        // file name (which would leave behind a folder named after the output file).
+        let base = std::env::temp_dir().join(format!("chunk_encoder_qtest_dirs_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        let input = base.join("sub").join("video.mp4");
+        // No batch dir: output next to the source; parent exists, output is a file slot.
+        let out = queued_output_path(&input, &None, "mkv", false, &None);
+        assert!(out.parent().map(|p| p.is_dir()).unwrap_or(false), "output parent missing");
+        assert!(!out.is_dir(), "output path turned into a directory: {}", out.display());
+        // Batch dir, no relative path: output under the batch root; parent must be created.
+        let out2 = queued_output_path(&input, &None, "mp4", true, &Some(base.clone()));
+        assert!(out2.parent().map(|p| p.is_dir()).unwrap_or(false), "batch dir missing");
+        assert!(!out2.is_dir(), "output path turned into a directory: {}", out2.display());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn queued_output_path_uses_bd_folder_name_as_stem() {
+        // A Blu-ray root DIRECTORY is a valid queue input: the output stem is the folder name
+        // and the output lands next to it. "Original" falls back to .mkv (a folder has no
+        // extension of its own).
+        let base = std::env::temp_dir().join(format!("chunk_encoder_bd_out_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(base.join("Movie_Name")).unwrap();
+        let bd_root = base.join("Movie_Name");
+        assert_eq!(
+            queued_output_path(&bd_root, &None, "mkv", false, &None),
+            base.join("Movie_Name.mkv")
+        );
+        assert_eq!(
+            queued_output_path(&bd_root, &None, "Original", false, &None),
+            base.join("Movie_Name.mkv")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn expand_drop_paths_queues_bd_folder_as_single_title() {
+        // Dropping a Blu-ray folder queues it as ONE title (the engine navigates the BDMV
+        // structure) instead of dumping its raw .m2ts fragments; plain files still pass through.
+        let base = std::env::temp_dir().join(format!("chunk_encoder_bd_expand_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        let root = base.join("Movie_Name");
+        std::fs::create_dir_all(root.join("BDMV").join("PLAYLIST")).unwrap();
+        std::fs::create_dir_all(root.join("BDMV").join("STREAM")).unwrap();
+        std::fs::write(root.join("BDMV").join("index.bdmv"), b"INDX").unwrap();
+        std::fs::write(root.join("BDMV").join("STREAM").join("00888.m2ts"), vec![0u8; 16]).unwrap();
+        std::fs::write(base.join("other.mp4"), vec![0u8; 16]).unwrap();
+        let expanded = expand_drop_paths(&[root.clone(), base.join("other.mp4")]);
+        assert_eq!(expanded.len(), 2, "{:?}", expanded);
+        assert_eq!(expanded[0].0, root);
+        assert_eq!(expanded[0].1, None);
+        assert_eq!(expanded[1].0, base.join("other.mp4"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_videos_treats_bd_subfolder_as_single_item() {
+        // A BD folder inside a scanned tree becomes one queue item (no .m2ts fragments).
+        let base = std::env::temp_dir().join(format!("chunk_encoder_bd_collect_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        let root = base.join("Movie_Name");
+        std::fs::create_dir_all(root.join("BDMV").join("STREAM")).unwrap();
+        std::fs::write(root.join("BDMV").join("index.bdmv"), b"INDX").unwrap();
+        std::fs::write(root.join("BDMV").join("STREAM").join("00888.m2ts"), vec![0u8; 16]).unwrap();
+        std::fs::write(base.join("x.mp4"), vec![0u8; 16]).unwrap();
+        let mut out = Vec::new();
+        collect_videos(&base, &mut out);
+        assert_eq!(out.len(), 2, "{:?}", out);
+        assert!(out.contains(&root), "BD folder missing from {:?}", out);
+        assert!(out.contains(&base.join("x.mp4")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bd_playlist_cli_flag_is_recognized_and_parsed() {
+        let opts = parse_cli_args(&["--bd-playlist".to_string(), "888".to_string()]).unwrap();
+        assert_eq!(opts.bd_playlist.as_deref(), Some("888"));
+        let opts = parse_cli_args(&["--bd-playlist".to_string(), "auto".to_string()]).unwrap();
+        assert_eq!(opts.bd_playlist.as_deref(), Some("auto"));
+        // Missing value: a parse error.
+        assert!(parse_cli_args(&["--bd-playlist".to_string()]).is_err());
+        // The flag alone routes the app into CLI mode.
+        assert!(is_cli_flag("--bd-playlist"));
+    }
+
+    #[test]
+    fn queued_output_extension_follows_format_dropdown() {
+        let mut app = test_app();
+        let p = fixture_output("tA.mp4");
+        app.add_av1_suffix = true;
+        // The default format (index 0) is "Original": keep the source file's own container.
+        app.format_idx = 0;
+        app.append_to_queue(&[(p.clone(), None)]);
+        let out = app.queue.lock().unwrap().first().cloned().expect("queue empty").output_path.to_string_lossy().to_string();
+        assert!(out.ends_with(".av1.mp4"), "expected mp4 output, got {}", out);
+        // Switch the Format dropdown to mkv: newly queued files must get the .mkv extension.
+        *app.queue.lock().unwrap() = Vec::new();
+        app.format_idx = 2;
+        app.append_to_queue(&[(p.clone(), None)]);
+        let out = app.queue.lock().unwrap().first().cloned().expect("queue empty").output_path.to_string_lossy().to_string();
+        assert!(out.ends_with(".av1.mkv"), "expected mkv output, got {}", out);
+        // Changing the dropdown later re-derives every pending item's output path.
+        app.format_idx = 0;
+        app.sync_outputs_to_format();
+        let out = app.queue.lock().unwrap().first().cloned().expect("queue empty").output_path.to_string_lossy().to_string();
+        assert!(out.ends_with(".av1.mp4"), "pending item not synced to format change: {}", out);
+    }
+
+    #[test]
+    fn original_format_keeps_source_extension() {
+        // "Original" resolves to the source file's own extension, lowercased.
+        assert_eq!(effective_container("Original", std::path::Path::new("clip.mp4")), "mp4");
+        assert_eq!(effective_container("Original", std::path::Path::new("clip.MKV")), "mkv");
+        assert_eq!(effective_container("Original", std::path::Path::new("clip.webm")), "webm");
+        // No extension at all falls back to mkv.
+        assert_eq!(effective_container("Original", std::path::Path::new("clip")), "mkv");
+        // Explicit containers are never overridden by the source extension.
+        assert_eq!(effective_container("mkv", std::path::Path::new("clip.mp4")), "mkv");
+        assert_eq!(effective_container("mp4", std::path::Path::new("clip.mkv")), "mp4");
+        assert_eq!(effective_container("webm", std::path::Path::new("clip")), "webm");
+    }
+
+    #[test]
+    fn mp4_incompatible_codecs_detection() {
+        // AC3, DTS and ASS subtitles are not natively supported by MP4 (case-insensitive).
+        let flagged = crate::ffmpeg::mp4_incompatible_codecs(&["AC3".to_string(), "aac".to_string()], &["ass".to_string()]);
+        assert_eq!(flagged, vec!["AC3".to_string(), "ass".to_string()]);
+        // Subtitle codecs that MP4 stores fine (e.g. mov_text) stay clean.
+        assert!(crate::ffmpeg::mp4_incompatible_codecs(&["eac3".to_string()], &["mov_text".to_string()]).contains(&"eac3".to_string()));
+        assert!(crate::ffmpeg::mp4_incompatible_codecs(&["aac".to_string(), "pcm_s16le".to_string()], &["mov_text".to_string()]) == vec!["pcm_s16le".to_string()]);
+        // No audio/subtitle streams -> no flags.
+        assert!(crate::ffmpeg::mp4_incompatible_codecs(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn expand_drop_paths_collects_subfolders_recursively() {
+        let base = std::env::temp_dir().join(format!("chunk_encoder_folders_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(base.join("sub1").join("sub2")).unwrap();
+        std::fs::write(base.join("c.webm"), b"").ok();
+        std::fs::write(base.join("sub1").join("a.mp4"), b"").ok();
+        std::fs::write(base.join("sub1").join("sub2").join("b.mkv"), b"").ok();
+        // Already-encoded outputs and .av1_work_* folders are skipped.
+        std::fs::write(base.join("d_av1.mp4"), b"").ok();
+        std::fs::write(base.join("e.av1.mkv"), b"").ok();
+        std::fs::create_dir_all(base.join(".av1_work_d_av1")).unwrap();
+        std::fs::write(base.join(".av1_work_d_av1").join("chunk_0.mp4"), b"").ok();
+        let expanded = expand_drop_paths(std::slice::from_ref(&base));
+        assert_eq!(
+            expanded.len(), 3,
+            "expected 3 videos (d_av1.mp4, e.av1.mkv and .av1_work_* skipped), got {:?}",
+            expanded.iter().map(|(p, _)| p.file_name()).collect::<Vec<_>>()
+        );
+        // The relative subfolder structure must be preserved for the batch output directory.
+        let rels: Vec<std::path::PathBuf> = expanded.iter().filter_map(|(_, r)| r.clone()).collect();
+        assert!(rels.iter().any(|r| r.as_path() == std::path::Path::new("sub1/a.mp4")), "sub1/a.mp4 missing: {:?}", rels);
+        assert!(rels.iter().any(|r| r.as_path() == std::path::Path::new("sub1/sub2/b.mkv")), "sub1/sub2/b.mkv missing: {:?}", rels);
+        assert!(rels.iter().any(|r| r.as_path() == std::path::Path::new("c.webm")), "c.webm missing: {:?}", rels);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Regression: the bottom action bar renders as a two-column grid where BOTH cells use
+    // with_layout + Align::Center (not g.horizontal). That makes every widget share one vertical
+    // midline while keeping the left group at the left edge and the right group at the right edge.
+    // Previously mixing g.horizontal (left cell) with with_layout (right cell) offset the two
+    // groups by ~4px vertically. Guards against egui layout regressions.
+    #[test]
+    fn bottom_bar_widgets_share_vertical_center() {
+        let mut centers_y: Vec<f32> = Vec::new();
+        let mut left_x: Option<f32> = None;
+        let mut right_x: Option<f32> = None;
+        egui::__run_test_ui(|ui| {
+            Panel::bottom("action_bar_probe")
+                .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(12, 10)))
+                .show(ui, |s| {
+                    egui::Grid::new("bb").num_columns(2).show(s, |g| {
+                        g.with_layout(Layout::left_to_right(Align::Center), |h| {
+                            let r1 = h.add(egui::Button::new(RichText::new("Start Encode").color(Color32::WHITE))
+                                .fill(Color32::from_rgb(217, 119, 6)).min_size(Vec2::new(130.0, 32.0)));
+                            centers_y.push(r1.rect.center().y);
+                            left_x = Some(r1.rect.center().x);
+                            let r2 = h.add(egui::Button::new("Reset").min_size(Vec2::new(64.0, 32.0)));
+                            centers_y.push(r2.rect.center().y);
+                        });
+                        g.with_layout(Layout::right_to_left(Align::Center), |h| {
+                            let r3 = h.add_enabled(true, egui::Button::new("Open Output Folder").min_size(Vec2::new(0.0, 32.0)));
+                            centers_y.push(r3.rect.center().y);
+                            right_x = Some(r3.rect.center().x);
+                            let r4 = h.label(RichText::new("1920x1080 · 30.0 fps · 01:23:45")
+                                .color(Color32::from_rgb(150, 150, 150)).line_height(Some(32.0)));
+                            centers_y.push(r4.rect.center().y);
+                        });
+                        g.end_row();
+                    });
+                });
+        });
+        // Each layout pass appends the four widget centers in order (start, reset, open-folder, label).
+        assert!(centers_y.len() >= 4, "expected at least one layout pass");
+        let final_pass = &centers_y[centers_y.len() - 4..];
+        let min_y = final_pass.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max_y = final_pass.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_y - min_y < 1.0,
+            "bottom bar widgets not vertically aligned: min={} max={}", min_y, max_y);
+        assert!(left_x.is_some() && right_x.is_some(), "missing widget rects");
+        assert!(left_x.unwrap() < right_x.unwrap(), "left group should be left of right group");
+    }
+
+    #[test]
+    fn probe_labels() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 580.0)));
+        let mut src = String::from("source.mp4");
+        let mut out = String::from("output.mp4");
+        let mut auto = false;
+        let mut src_label_x = f32::NAN;
+        let mut out_label_x = f32::NAN;
+        let mut src_input_x = f32::NAN;
+        let mut out_input_x = f32::NAN;
+        let output = ctx.run_ui(input, |ui| {
+            let avail = ui.available_width();
+            let label_col_w = 110.0;
+            let cb_col_w = 110.0;
+            let input_w = (avail - label_col_w - cb_col_w - 90.0).max(120.0);
+            ui.horizontal(|h| {
+                h.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |inner| {
+                    let l = inner.add_sized(egui::Vec2::new(label_col_w, 28.0), egui::Label::new("Source video").halign(egui::Align::Min));
+                    src_label_x = l.rect.min.x;
+                    inner.add_sized(egui::Vec2::new(cb_col_w, 28.0), egui::Label::new(""));
+                    let t = inner.add(egui::TextEdit::singleline(&mut src).desired_width(input_w));
+                    src_input_x = t.rect.min.x;
+                    println!("SRC label={:?} textedit={:?} inner_max={:?}", l.rect, t.rect, inner.max_rect());
+                });
+            });
+            ui.horizontal(|h| {
+                h.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |inner| {
+                    let l = inner.add_sized(egui::Vec2::new(label_col_w, 28.0), egui::Label::new("Output file").halign(egui::Align::Min));
+                    out_label_x = l.rect.min.x;
+                    inner.add_sized(egui::Vec2::new(cb_col_w, 28.0), egui::Checkbox::new(&mut auto, "Auto-name"));
+                    let t = inner.add(egui::TextEdit::singleline(&mut out).desired_width(input_w));
+                    out_input_x = t.rect.min.x;
+                    println!("OUT label={:?} textedit={:?} inner_max={:?}", l.rect, t.rect, inner.max_rect());
+                });
+            });
+        });
+        output.drop_without_applying_deltas();
+        assert!(src_label_x < 20.0, "Source video label not flush with left margin (x={})", src_label_x);
+        assert!(out_label_x < 20.0, "Output file label not flush with left margin (x={})", out_label_x);
+        assert!((src_label_x - out_label_x).abs() < 1.0, "labels misaligned between rows (src={} out={})", src_label_x, out_label_x);
+        assert!((src_input_x - out_input_x).abs() < 1.0, "inputs misaligned between rows (src={} out={})", src_input_x, out_input_x);
+    }
 }

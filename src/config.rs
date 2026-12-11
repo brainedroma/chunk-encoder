@@ -274,7 +274,7 @@ pub fn default_encoder(available: &[String]) -> String {
     }
     // 2) Otherwise prefer other software encoders (they keep quality high without GPU deps).
     for e in encoders() {
-        if e.kind == EncKind::Software && available.iter().any(|a| a == &e.name) {
+        if e.kind == EncKind::Software && available.iter().any(|a| a == e.name) {
             return e.name.to_string();
         }
     }

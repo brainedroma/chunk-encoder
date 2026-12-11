@@ -38,13 +38,11 @@ fn detect_scenes(input: &str) -> Vec<f64> {
     // showinfo lines look like: [INFO] ... pts_time=1.234567, n=..., scene_score=...
     let mut times: Vec<f64> = Vec::new();
     for line in stderr.lines() {
-        if line.contains("pts_time=") {
-            if let Some(pos) = line.find("pts_time=") {
-                if let Ok(v) = line[pos + "pts_time=".len()..].trim().parse::<f64>() {
+        if line.contains("pts_time=")
+            && let Some(pos) = line.find("pts_time=")
+                && let Ok(v) = line[pos + "pts_time=".len()..].trim().parse::<f64>() {
                     times.push(v);
                 }
-            }
-        }
     }
     times.sort_by(f64::total_cmp);
     times
@@ -62,8 +60,8 @@ pub fn get_video_packets(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Op
     if !ok { return vec![]; }
     // ffprobe -show_packets JSON: "packets" array; pts_time and size are quoted strings.
     let mut pkts = Vec::new();
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) {
-        if let Some(packets) = v.get("packets").and_then(|p| p.as_array()) {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out)
+        && let Some(packets) = v.get("packets").and_then(|p| p.as_array()) {
             for pkt in packets {
                 let pts = pkt.get("pts_time").and_then(|t| t.as_str()).and_then(|s| s.parse::<f64>().ok());
                 let sz = pkt.get("size").and_then(|t| t.as_str()).and_then(|s| s.parse::<u64>().ok());
@@ -72,7 +70,6 @@ pub fn get_video_packets(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Op
                 }
             }
         }
-    }
     pkts
 }
 

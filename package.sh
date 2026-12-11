@@ -76,6 +76,11 @@ cat > "$STAGE_DIR/settings.json" <<'JSON'
 }
 JSON
 
+# Ship the project license, third-party attributions and the README inside the package.
+for doc in LICENSE THIRD_PARTY_LICENSES.md README.md CHANGELOG.md; do
+    [[ -f "$ROOT/$doc" ]] && cp -f "$ROOT/$doc" "$STAGE_DIR/$doc"
+done
+
 # Zip it up.
 if [[ -f "$ZIP_PATH" ]]; then
     rm -f "$ZIP_PATH"

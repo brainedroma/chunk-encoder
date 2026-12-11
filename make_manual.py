@@ -377,7 +377,7 @@ CELLS = [
     ("code", "chunk-encoder --cli -i video.mp4 -o out.mp4", "chunk-encoder --cli -i video.mp4 -o out.mp4"),
     ("code", "chunk-encoder --cli -i ./videos -o ./encoded --encoder libsvtav1 --preset fast --target 90", "chunk-encoder --cli -i ./videos -o ./encoded --encoder libsvtav1 --preset fast --target 90"),
     ("code", "chunk-encoder --cli --resume --no-skip-existing", "chunk-encoder --cli --resume --no-skip-existing"),
-     ("code", "chunk-encoder --cli -i \"G:\\Movies\\Movie_Name\" --bd-playlist 888 -o out.mkv   # cartella Blu-ray, playlist principale", "chunk-encoder --cli -i \"G:\\Movies\\Movie_Name\" --bd-playlist 888 -o out.mkv   # Blu-ray folder, main playlist"),
+     ("code", "chunk-encoder --cli -i \"C:\\Movies\\Movie_Name\" --bd-playlist 888 -o out.mkv   # cartella Blu-ray, playlist principale", "chunk-encoder --cli -i \"C:\\Movies\\Movie_Name\" --bd-playlist 888 -o out.mkv   # Blu-ray folder, main playlist"),
 
     ("h", "9. Impostazioni (settings.json)", "9. Settings (settings.json)"),
     ("p", "Le impostazioni sono salvate in settings.json accanto all'eseguibile. Di seguito un esempio completo del file:",

@@ -85,11 +85,10 @@ pub fn detect_mvc_from_probe_json(json: &str, path: &str) -> MvcStreamInfo {
         if profile.contains("multiview") || profile.contains("stereo") {
             return MvcStreamInfo { is_mvc: true, evidence: format!("H.264 profile '{}'", profile) };
         }
-        if let Some(views) = s.get("views").and_then(|v| v.as_u64()) {
-            if views >= 2 {
+        if let Some(views) = s.get("views").and_then(|v| v.as_u64())
+            && views >= 2 {
                 return MvcStreamInfo { is_mvc: true, evidence: format!("{} views", views) };
             }
-        }
         if let Some(tag) = s.pointer("/tags/stereo_mode").and_then(|v| v.as_str()) {
             let t = tag.to_ascii_lowercase();
             if t.contains("side_by_side") || t.contains("top_bottom") || t.contains("left_right") {
@@ -99,11 +98,10 @@ pub fn detect_mvc_from_probe_json(json: &str, path: &str) -> MvcStreamInfo {
     }
     // M2TS/SSIF containers carry MVC only via the private metadata; a .m2ts with a 3D
     // name token is treated as MVC because the base-view-only fallback would lose it.
-    if ext == "m2ts" {
-        if let Some((layout, _)) = stereo3d::detect_from_filename(path) {
+    if ext == "m2ts"
+        && let Some((layout, _)) = stereo3d::detect_from_filename(path) {
             return MvcStreamInfo { is_mvc: true, evidence: format!(".m2ts with 3D filename token ({})", layout == StereoLayout::Tab) };
         }
-    }
     MvcStreamInfo { is_mvc: false, evidence: "no MVC indicators".into() }
 }
 
@@ -196,9 +194,7 @@ pub fn prepare_stacked(
     let mut dargs: Vec<String> = Vec::new();
     if is_ldecod {
         let cfg = wd.join("decoder.cfg");
-        std::fs::write(&cfg, format!(
-            "InputFile             = \"base.264\"\nOutputFile            = \"dec.yuv\"\nFileFormat            = 0\nWriteUV               = 1\n"
-        )).map_err(|e| format!("cannot write decoder.cfg: {e}"))?;
+        std::fs::write(&cfg, "InputFile             = \"base.264\"\nOutputFile            = \"dec.yuv\"\nFileFormat            = 0\nWriteUV               = 1\n").map_err(|e| format!("cannot write decoder.cfg: {e}"))?;
         dargs.push(decoder.to_string_lossy().into());
         dargs.push("-d".into());
         dargs.push("decoder.cfg".into());

@@ -96,7 +96,7 @@ fn measure_pair_metric(source: &str, output: &str, metric: &str, log: &crate::ff
         "-filter_complex".into(), format!("[0:v][1:v]{metric}"),
         "-f".into(), "null".into(), "-".into(),
     ];
-if let Some(c) = cancelled { if c.load(std::sync::atomic::Ordering::Relaxed) { return None; } }
+if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { return None; }
     let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(cwd));
     if !ok {
         return None;
@@ -104,20 +104,18 @@ if let Some(c) = cancelled { if c.load(std::sync::atomic::Ordering::Relaxed) { r
     let overall_key = if metric == "ssim" { "ALL:" } else { "AVERAGE:" };
     for line in err.lines() {
         let up = line.to_uppercase();
-        if let Some(pos) = up.find(overall_key) {
-            if let Some(n) = extract_number(&line[pos + overall_key.len()..].trim_start()) {
+        if let Some(pos) = up.find(overall_key)
+            && let Some(n) = extract_number(line[pos + overall_key.len()..].trim_start()) {
                 return Some(n);
             }
-        }
     }
     let fallback = if metric == "ssim" { "SSIM" } else { "PSNR" };
     for line in err.lines() {
         let up = line.to_uppercase();
-        if let Some(pos) = up.find(fallback) {
-            if let Some(n) = extract_number(&line[pos + fallback.len()..].trim_start()) {
+        if let Some(pos) = up.find(fallback)
+            && let Some(n) = extract_number(line[pos + fallback.len()..].trim_start()) {
                 return Some(n);
             }
-        }
     }
     None
 }
@@ -190,7 +188,7 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
         "-i".into(), ref_path.into(), "-i".into(), encoded.into(),
         "-filter_complex".into(), fc.clone(), "-f".into(), "null".into(), "-".to_string(),
     ];
-if let Some(c) = cancelled { if c.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); } }
+if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
     let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&cmd, log, cancelled, registry, Some(cwd));
     if !ok && fs::read_to_string(&json_abs).is_err() {
         // No output file at all -> the filter likely failed.

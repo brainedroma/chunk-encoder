@@ -133,7 +133,7 @@ pub fn discover_external_subtitles(source_path: &Path) -> Vec<ExternalSubtitle> 
             out.push(ExternalSubtitle { path: entry.path(), language, title, forced });
         }
     }
-    out.sort_by(|a, b| a.file_name_lower().cmp(&b.file_name_lower()));
+    out.sort_by_key(|a| a.file_name_lower());
     out
 }
 

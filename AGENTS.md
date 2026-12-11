@@ -8,7 +8,7 @@
 # Conoscenze Specifiche Progetto — ChunkEncoder + ffmpeg
 
 ## Quircks del build ffmpeg usato
-Binary: `C:\Users\brained\AppData\Local\Temp\chunk_encoder\ffmpeg.exe`. Questo build ha comportamenti particolari dei filtri che vanno a ricordare:
+Binary: `%TEMP%\chunk_encoder\ffmpeg.exe` (estratto in runtime dalla cartella di lavoro; su Windows `%TEMP%` = `%LOCALAPPDATA%\Temp`). Questo build ha comportamenti particolari dei filtri che vanno a ricordare:
 - `scale` con una sola dimensione fallisce ("Invalid size"): usa sempre scale a **due dimensioni allineata al pari**, es. `trunc(iw/2)*2:trunc(ih/2)*2`.
 - Le **backslash** nei valori delle opzioni dei filtri rompono il parsing: preferisci percorsi relativi senza colon.
 - Il label `[a]` unito a `-f null -` causa errore "unconnected"; spesso basta eliminarlo.

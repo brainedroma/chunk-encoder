@@ -3,7 +3,8 @@
 1. chart_quality.png  — VMAF vs output size across CRF values (SVT-AV1 fixed preset).
 2. chart_presets.png  — encode time vs output size across SVT-AV1 presets (fixed CRF).
 
-Uses the bundled ffmpeg (vendor/ffmpeg.exe) and G:\\av1test\\tA.mp4 as source.
+Uses the bundled ffmpeg (vendor/ffmpeg.exe) and a source video (tA.mp4) found via the
+CHUNK_BENCH_DIR environment variable (defaults to this script's directory).
 Outputs manual_chart_quality.png / manual_chart_presets.png next to this script.
 """
 import os
@@ -14,7 +15,10 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FF = os.path.join(HERE, "vendor", "ffmpeg.exe")
-SRC = r"G:\av1test\tA.mp4"
+# Source videos live outside the repo; point CHUNK_BENCH_DIR at a folder containing
+# tA.mp4 and test_av1.mp4.
+BENCH_DIR = os.environ.get("CHUNK_BENCH_DIR", HERE)
+SRC = os.path.join(BENCH_DIR, "tA.mp4")
 CLIP = os.path.join(HERE, "_bench_clip.mp4")
 
 import matplotlib
@@ -61,7 +65,7 @@ def make_clip30():
     measurement noise instead of stacking on one vertical line."""
     if not os.path.exists(CLIP30):
         run([FF, "-y", "-v", "error",
-             "-t", "23.2", "-i", r"G:\av1test\test_av1.mp4",
+             "-t", "23.2", "-i", os.path.join(BENCH_DIR, "test_av1.mp4"),
              "-t", "5", "-i", SRC,
              "-filter_complex",
              "[0:v][1:v]concat=n=2:v=1:a=0,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[v]",

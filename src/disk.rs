@@ -139,7 +139,7 @@ pub fn wait_for_space_if_low(path: &Path, log: &crate::ffmpeg::CmdLog, cancelled
         // Poll every 5 seconds in 100 ms steps so Cancel stays responsive.
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Some(c) = cancelled { if c.load(Ordering::Relaxed) { return; } }
+            if let Some(c) = cancelled && c.load(Ordering::Relaxed) { return; }
             std::thread::sleep(Duration::from_millis(100));
         }
     }

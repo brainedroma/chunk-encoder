@@ -229,7 +229,7 @@ pub fn list_playlists(root: &Path) -> Vec<BdPlaylist> {
 
 /// Select the playlist to encode: the explicit `number` when given (None when the disc has no
 /// such playlist), otherwise the longest one (lowest number wins ties — deterministic).
-pub fn select_playlist<'a>(playlists: &'a [BdPlaylist], number: Option<u32>) -> Option<&'a BdPlaylist> {
+pub fn select_playlist(playlists: &[BdPlaylist], number: Option<u32>) -> Option<&BdPlaylist> {
     if let Some(n) = number {
         return playlists.iter().find(|p| p.number == n);
     }
@@ -391,8 +391,8 @@ pub fn discover_bd_extras(
             auds.push(a);
         }
     }
-    subs.sort_by(|a, b| a.file_name_lower().cmp(&b.file_name_lower()));
-    auds.sort_by(|a, b| a.file_name_lower().cmp(&b.file_name_lower()));
+    subs.sort_by_key(|a| a.file_name_lower());
+    auds.sort_by_key(|a| a.file_name_lower());
     (subs, auds)
 }
 
@@ -498,11 +498,10 @@ pub fn extract_playlist(
     if !std::fs::metadata(&work).map(|m| m.len()).unwrap_or(0) > 0 && !std::fs::metadata(&work).is_ok() {
         return Err(format!("Blu-ray extraction produced no working file at {}", work.display()));
     }
-    if let Some(c) = cancelled {
-        if c.load(std::sync::atomic::Ordering::Relaxed) {
+    if let Some(c) = cancelled
+        && c.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Blu-ray extraction cancelled".to_string());
         }
-    }
     Ok(BdExtracted { work, chapters, playlist: sel, playlists, is_3d })
 }
 

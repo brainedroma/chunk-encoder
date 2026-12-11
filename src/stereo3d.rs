@@ -154,11 +154,10 @@ fn filename_tokens(path: &str) -> Vec<String> {
     // Drop a trailing plain container extension ("3d.sbs" must keep its "sbs" token,
     // while "Movie.mkv" loses only "mkv").
     const CONTAINER_EXTS: [&str; 8] = ["mkv", "mp4", "m4v", "mov", "webm", "avi", "ts", "mpg"];
-    if let Some(last) = toks.last() {
-        if CONTAINER_EXTS.contains(&last.as_str()) {
+    if let Some(last) = toks.last()
+        && CONTAINER_EXTS.contains(&last.as_str()) {
             toks.pop();
         }
-    }
     toks
 }
 
@@ -239,7 +238,7 @@ pub fn compute_aspect(width: u32, height: u32, sar: Option<(i64, i64)>) -> Optio
 /// Parse an ffprobe "num/den" SAR string ("0:1"/"0/1" = unset). Returns None when unset.
 fn parse_sar(s: &str) -> Option<(i64, i64)> {
     let s = s.trim();
-    let (ns, ds) = if let Some(pos) = s.find(|c| c == '/' || c == ':') {
+    let (ns, ds) = if let Some(pos) = s.find(['/', ':']) {
         (&s[..pos], &s[pos + 1..])
     } else {
         // Bare decimal SAR is unusual; treat as 1:1 only when it parses.
@@ -296,19 +295,16 @@ pub fn probe_stereo3d(
                     sar = parse_sar(s);
                 }
             }
-            if let Some(arr) = json["streams"].as_array() {
-                if let Some(stream) = arr.first() {
-                    if let Some(tag) = stream.pointer("/tags/stereo_mode").and_then(|v| v.as_str()) {
+            if let Some(arr) = json["streams"].as_array()
+                && let Some(stream) = arr.first()
+                    && let Some(tag) = stream.pointer("/tags/stereo_mode").and_then(|v| v.as_str()) {
                         tag_layout = detect_from_stereo_tag(tag);
                     }
-                }
-            }
             // MKV sometimes carries stereo_mode as a format-level tag too.
-            if tag_layout.is_none() {
-                if let Some(tag) = json["format"]["tags"]["stereo_mode"].as_str() {
+            if tag_layout.is_none()
+                && let Some(tag) = json["format"]["tags"]["stereo_mode"].as_str() {
                     tag_layout = detect_from_stereo_tag(tag);
                 }
-            }
         }
         // Frame-packing side data (H.264/HEVC) is not always exposed as a structured
         // field; scanning the raw JSON text catches every ffprobe schema variant.
