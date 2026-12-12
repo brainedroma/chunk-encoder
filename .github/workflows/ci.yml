@@ -8,10 +8,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Keep test concurrency low: on the 4-vCPU runner the full suite oversubscribes the CPU
-  # when it runs 4-way parallel, and CPU-starved ffprobe frame queries then intermittently
-  # come back empty (flaky fixture tests). probe_frames retries once as well.
-  RUST_TEST_THREADS: "2"
   # Pinned FFmpeg-Builds static GPL win64 build used to run the test suite.
   # The vendor/ffmpeg*.exe + ffprobe*.exe binaries are gitignored (too large for git),
   # so CI downloads them here and places them in vendor/ where build.rs picks them up.
@@ -37,8 +33,13 @@ jobs:
         id: ffmpeg-cache
         uses: actions/cache@v4
         with:
-          path: vendor/ffmpeg.exe
-          key: ffmpeg-${{ runner.os }}-${{ env.FFMPEG_RELEASE_TAG }}-${{ env.FFMPEG_ASSET }}
+          # Both binaries must be cached: caching only ffmpeg.exe left cache-hit runs
+          # without ffprobe.exe, and every ffprobe-dependent test then failed. The key
+          # carries a -v2 suffix so the old ffmpeg.exe-only cache is never reused.
+          path: |
+            vendor/ffmpeg.exe
+            vendor/ffprobe.exe
+          key: ffmpeg-${{ runner.os }}-${{ env.FFMPEG_RELEASE_TAG }}-${{ env.FFMPEG_ASSET }}-v2
 
       - name: Download ffmpeg + ffprobe into vendor/
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
