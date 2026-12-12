@@ -11,6 +11,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/brainedroma/chunk-encoder/actions/workflows/ci.yml"><img src="https://github.com/brainedroma/chunk-encoder/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/brainedroma/chunk-encoder/releases/latest"><img src="https://img.shields.io/github/v/release/brainedroma/chunk-encoder?label=release&color=2da44e" alt="Release"></a>
   <img src="https://img.shields.io/badge/license-MIT-0a7ebb" alt="License">
   <img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-59636e" alt="Platform">
