@@ -26,6 +26,7 @@ mod stereo3d;
 mod mvc;
 mod bluray;
 mod embed;
+mod tracks;
 #[cfg(test)]
 mod test_utils;
 
@@ -211,8 +212,9 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Status of a single batch-queue item.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 enum QueueStatus {
+    #[default]
     Pending,
     Running,
     /// Short completion summary (sizes + metric).
@@ -223,7 +225,7 @@ enum QueueStatus {
 }
 
 /// A file queued for sequential AV1 encoding with the current settings.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct QueueItem {
     input_path: std::path::PathBuf,
     output_path: std::path::PathBuf,
@@ -237,12 +239,97 @@ struct QueueItem {
     /// Per-item target VMAF override (persisted in queue_state.json as "target_quality");
     /// `None` follows the global Target quality setting.
     target_override: Option<f32>,
+    // Per-file overrides for the FILE DEFAULTS values; `None` = inherit the global setting.
+    // Changing format_override immediately recomputes output_path (see item_output_path).
+    format_override: Option<usize>,
+    preset_override: Option<usize>,
+    /// `(mode, level)` film-grain override; the level is only meaningful for `Fixed`.
+    film_grain_override: Option<(FilmGrainMode, usize)>,
+    ten_bit_override: Option<bool>,
+    audio_codec_override: Option<usize>,
+    stereo_3d_override: Option<stereo3d::Stereo3dSetting>,
+    /// Per-file explicit track selection; `None` = the SESSION Tracks filter applies.
+    track_selection: Option<tracks::TrackSelection>,
 }
 
 /// Effective target VMAF for a queue item: the per-item override when set, otherwise the
 /// global Target quality setting.
 fn effective_target(item: &QueueItem, global: f32) -> f64 {
     f64::from(item.target_override.unwrap_or(global))
+}
+
+/// Same override-then-global resolution for the remaining per-file settings, applied in
+/// start_encoding / run_queue_worker before calling engine::run_workflow.
+fn effective_preset(item: &QueueItem, global: usize) -> usize {
+    item.preset_override.unwrap_or(global)
+}
+
+fn effective_ten_bit(item: &QueueItem, global: bool) -> bool {
+    item.ten_bit_override.unwrap_or(global)
+}
+
+fn effective_audio_idx(item: &QueueItem, global: usize) -> usize {
+    item.audio_codec_override.unwrap_or(global)
+}
+
+fn effective_stereo3d(item: &QueueItem, global: stereo3d::Stereo3dSetting) -> stereo3d::Stereo3dSetting {
+    item.stereo_3d_override.unwrap_or(global)
+}
+
+/// Effective film-grain mode for an item: the override when set, otherwise the global mode
+/// (with the global Fixed level materialized, mirroring start_encoding).
+fn effective_grain(item: &QueueItem, global_mode: &FilmGrainMode, global_level: usize) -> FilmGrainMode {
+    match &item.film_grain_override {
+        Some((FilmGrainMode::Off, _)) => FilmGrainMode::Off,
+        Some((FilmGrainMode::Auto, _)) => FilmGrainMode::Auto,
+        Some((FilmGrainMode::Fixed(l), _)) => FilmGrainMode::Fixed(*l),
+        None => match global_mode {
+            FilmGrainMode::Off => FilmGrainMode::Off,
+            FilmGrainMode::Auto => FilmGrainMode::Auto,
+            FilmGrainMode::Fixed(_) => FilmGrainMode::Fixed(global_level as u32),
+        },
+    }
+}
+
+/// Output path for a queue item, honouring format_override (index into CONTAINERS) when set.
+/// Used when the override changes (the item's output_path is recomputed immediately) and
+/// defensively inside the queue worker.
+fn item_output_path(item: &QueueItem, fmt_idx: usize, add_suffix: bool, batch_dir: &Option<PathBuf>) -> PathBuf {
+    let fmt = CONTAINERS[item.format_override.unwrap_or(fmt_idx).min(CONTAINERS.len() - 1)];
+    queued_output_path(&item.input_path, &item.rel_subpath, fmt, add_suffix, batch_dir)
+}
+
+/// True when any per-file override (including the target override and the track selection)
+/// is set — drives the "Options*" marker on the queue row.
+fn options_active(item: &QueueItem) -> bool {
+    item.target_override.is_some()
+        || item.format_override.is_some()
+        || item.preset_override.is_some()
+        || item.film_grain_override.is_some()
+        || item.ten_bit_override.is_some()
+        || item.audio_codec_override.is_some()
+        || item.stereo_3d_override.is_some()
+        || item.track_selection.is_some()
+}
+
+/// Human-readable summary of the active overrides for the Options button tooltip.
+fn options_summary(item: &QueueItem) -> String {
+    let mut parts = Vec::new();
+    if let Some(v) = item.target_override { parts.push(format!("VMAF {v:.0}")); }
+    if let Some(i) = item.format_override { parts.push(format!("Format {}", CONTAINERS[i.min(CONTAINERS.len() - 1)])); }
+    if let Some(i) = item.preset_override { parts.push(format!("Preset {}", crate::config::PRESET_LABELS[i.min(7)])); }
+    if let Some((m, l)) = &item.film_grain_override {
+        parts.push(match m {
+            FilmGrainMode::Off => "Grain off".to_string(),
+            FilmGrainMode::Auto => "Grain auto".to_string(),
+            FilmGrainMode::Fixed(_) => format!("Grain fixed {l}"),
+        });
+    }
+    if let Some(b) = item.ten_bit_override { parts.push(format!("10-bit {b}")); }
+    if let Some(i) = item.audio_codec_override { parts.push(format!("Audio {}", AUDIO_CODEC_OPTIONS[i.min(AUDIO_CODEC_OPTIONS.len() - 1)])); }
+    if let Some(s) = &item.stereo_3d_override { parts.push(format!("3D {s:?}")); }
+    if item.track_selection.is_some() { parts.push("tracks".to_string()); }
+    parts.join(", ")
 }
 
 /// Fixed ladder of per-item VMAF overrides offered by the queue row selector. The entry
@@ -261,6 +348,172 @@ fn queue_vmaf_options(global: f32) -> Vec<(String, Option<f32>)> {
     out
 }
 
+/// Add a language token to the discovered-languages list (unique, sorted).
+fn merge_languages(into: &mut Vec<String>, lang: &str) {
+    if lang.is_empty() {
+        return;
+    }
+    if !into.iter().any(|t| t == lang) {
+        into.push(lang.to_string());
+        into.sort();
+    }
+}
+
+/// Button label of the GLOBAL ENGINE "Tracks" menu: summarizes what the menu edits — the
+/// global language filter when several distinct queue files exist, otherwise the loaded
+/// source's stream selection.
+fn tracks_button_label(f: &tracks::TrackFilter, sel: &Option<tracks::TrackSelection>, multi: bool) -> String {
+    if multi {
+        if f.keep_all {
+            "Keep all".to_string()
+        } else if f.langs.is_empty() {
+            "No languages".to_string()
+        } else {
+            f.langs.join(", ")
+        }
+    } else if sel.is_some() {
+        "Custom".to_string()
+    } else {
+        "All streams".to_string()
+    }
+}
+
+/// Quick language toggles shown above the detailed stream list in the Tracks menu, only when
+/// several distinct queue files exist: the global keep-all flag plus one checkbox per
+/// discovered language, editing the global [`tracks::TrackFilter`]. Unchecking any language
+/// automatically drops out of "Keep all" (all other languages stay checked); re-checking
+/// "Keep all" re-enables everything.
+fn draw_language_filter_menu(ui: &mut egui::Ui, f: &mut tracks::TrackFilter, langs: &[String]) {
+    let mut keep_all = f.keep_all;
+    if ui.checkbox(&mut keep_all, "Keep all tracks")
+        .on_hover_text("Keep every audio/subtitle stream and every sidecar file. Unchecking a language below switches to an explicit language filter; re-checking restores keep-all.")
+        .changed()
+    {
+        f.keep_all = keep_all;
+        // Toggling keep-all keeps every language checked either way: the explicit filter then
+        // matches exactly what keep-all would keep, until a language is unchecked.
+        f.langs = langs.to_vec();
+    }
+    if langs.is_empty() {
+        ui.label(RichText::new("No languages discovered yet.\nLoad a source or open a queue item's Options… to probe its streams.").small().weak());
+    } else {
+        for token in langs {
+            // With keep-all on, every language shows checked; the stored list only matters
+            // once keep-all is off.
+            let mut on = f.keep_all || f.langs.iter().any(|t| t == token);
+            if ui.checkbox(&mut on, token)
+                .on_hover_text(format!("Keep streams whose language is '{token}'."))
+                .changed()
+            {
+                if !on {
+                    // Unchecking drops out of keep-all and keeps all other languages checked.
+                    f.keep_all = false;
+                    f.langs = langs.iter().filter(|t| *t != token).cloned().collect();
+                } else if !f.langs.iter().any(|t| t == token) {
+                    f.langs.push(token.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Checkbox label for one probed stream: `#<index> [<lang>] <codec> <channels> — <title>`
+/// (title omitted when empty; "[und]" when the stream carries no language tag).
+fn stream_label(t: &tracks::TrackInfo) -> String {
+    let lang = if t.language.is_empty() { "und" } else { &t.language };
+    let ch = if t.channels > 0 { format!(" {}ch", t.channels) } else { String::new() };
+    let ti = if t.title.is_empty() { String::new() } else { format!(" — {}", t.title) };
+    let fo = if t.forced { " (forced)" } else { "" };
+    format!("#{} [{}] {}{}{}{}", t.index, lang, t.codec, ch, ti, fo)
+}
+
+/// Checkbox label for one sidecar file: `[<lang>] <kind> — <title>`.
+fn sidecar_label(language: &str, title: &str, kind: &str) -> String {
+    let lang = if language.is_empty() || language == "und" { "und" } else { language };
+    let ti = if title.is_empty() { String::new() } else { format!(" — {title}") };
+    format!("[{lang}] {kind}{ti}")
+}
+
+/// The shared stream-selection section used by both the queue-row "Options…" popup and the
+/// GLOBAL ENGINE → "Tracks" menu: grouped Audio/Subtitles/sidecar checkboxes followed by
+/// Chapters and Attachments and a "Reset to defaults" button. `current` is the file's stored
+/// selection (`None` = keep everything). Returns the new selection when anything was toggled
+/// and whether "Reset to defaults" was clicked; the caller decides what a reset means.
+fn draw_stream_selection_menu(
+    ui: &mut egui::Ui,
+    pi: &tracks::ItemProbe,
+    current: &Option<tracks::TrackSelection>,
+) -> (Option<tracks::TrackSelection>, bool) {
+    let (sa, ss, se, sea, mut ch, mut at) = match current {
+        None => (None, None, None, None, true, true),
+        Some(t) => (
+            t.audio.clone(), t.subs.clone(), t.ext_subs.clone(), t.ext_audio.clone(),
+            t.chapters.unwrap_or(true), t.attachments.unwrap_or(true),
+        ),
+    };
+    let audio_tracks: Vec<&tracks::TrackInfo> = pi.tracks.iter().filter(|t| t.kind == tracks::TrackKind::Audio).collect();
+    let sub_tracks: Vec<&tracks::TrackInfo> = pi.tracks.iter().filter(|t| t.kind == tracks::TrackKind::Subtitle).collect();
+    let mut a_ck: Vec<bool> = (0..audio_tracks.len()).map(|i| sa.as_ref().map(|v| v.contains(&i)).unwrap_or(true)).collect();
+    let mut s_ck: Vec<bool> = (0..sub_tracks.len()).map(|i| ss.as_ref().map(|v| v.contains(&i)).unwrap_or(true)).collect();
+    let mut es_ck: Vec<bool> = (0..pi.ext_subs.len()).map(|i| se.as_ref().map(|v| v.contains(&i)).unwrap_or(true)).collect();
+    let mut ea_ck: Vec<bool> = (0..pi.ext_audio.len()).map(|i| sea.as_ref().map(|v| v.contains(&i)).unwrap_or(true)).collect();
+    let mut dirty = false;
+    if !audio_tracks.is_empty() {
+        ui.label(RichText::new("Audio:").small());
+        for (i, t) in audio_tracks.iter().enumerate() {
+            if ui.checkbox(&mut a_ck[i], stream_label(t)).changed() { dirty = true; }
+        }
+    }
+    if !sub_tracks.is_empty() {
+        ui.label(RichText::new("Subtitles:").small());
+        for (i, t) in sub_tracks.iter().enumerate() {
+            if ui.checkbox(&mut s_ck[i], stream_label(t)).changed() { dirty = true; }
+        }
+    }
+    if !pi.ext_subs.is_empty() {
+        ui.label(RichText::new("Sidecar subtitles:").small());
+        for (i, e) in pi.ext_subs.iter().enumerate() {
+            if ui.checkbox(&mut es_ck[i], sidecar_label(&e.1, &e.2, "srt")).changed() { dirty = true; }
+        }
+    }
+    if !pi.ext_audio.is_empty() {
+        ui.label(RichText::new("Sidecar audio:").small());
+        for (i, e) in pi.ext_audio.iter().enumerate() {
+            if ui.checkbox(&mut ea_ck[i], sidecar_label(&e.1, &e.2, "audio")).changed() { dirty = true; }
+        }
+    }
+    if ui.checkbox(&mut ch, "Chapters")
+        .on_hover_text("Copy the source's chapters into the output.")
+        .changed()
+    {
+        dirty = true;
+    }
+    if ui.checkbox(&mut at, "Attachments")
+        .on_hover_text("Copy embedded attachments (fonts, cover art) into the output.")
+        .changed()
+    {
+        dirty = true;
+    }
+    ui.add_space(4.0);
+    let mut reset = false;
+    if ui.button(RichText::new("Reset to defaults").small()).clicked() {
+        reset = true;
+    }
+    let new_sel = if dirty {
+        let pick = |v: &Vec<bool>| -> Vec<usize> { (0..v.len()).filter(|&i| v[i]).collect() };
+        Some(tracks::TrackSelection {
+            audio: Some(pick(&a_ck)),
+            subs: Some(pick(&s_ck)),
+            ext_subs: Some(pick(&es_ck)),
+            ext_audio: Some(pick(&ea_ck)),
+            chapters: Some(ch),
+            attachments: Some(at),
+        })
+    } else {
+        None
+    };
+    (new_sel, reset)
+}
 /// Dropdown entry label for an encoder: the catalogue label, or the same with a
 /// "(not detected)" suffix when this ffmpeg build cannot use it (v0.95 availability marker).
 fn encoder_entry_label(label: &str, detected: bool) -> String {
@@ -317,6 +570,9 @@ struct SavedPrefs {
     audio_codec_idx: usize,
     /// 3D stereoscopy mode: Auto / Off / SBS / TAB (persisted as "stereo_3d_mode").
     stereo_3d: stereo3d::Stereo3dSetting,
+    /// SESSION-level default track-filter rule (persisted as "track_filter"; absent keys in
+    /// older settings.json fall back to the keep-all default).
+    track_filter: tracks::TrackFilter,
 }
 
 /// Theme selection for the window. `Auto` follows the operating system's preferred color scheme at
@@ -379,6 +635,10 @@ fn load_settings() -> Option<SavedPrefs> {
             .and_then(|x| x.as_str())
             .and_then(stereo3d::parse_stereo3d_arg)
             .unwrap_or_default(),
+        // Older settings.json files have no "track_filter" key: fall back to keep-all.
+        track_filter: v.get("track_filter")
+            .and_then(|x| serde_json::from_value::<tracks::TrackFilter>(x.clone()).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -424,6 +684,7 @@ fn save_settings(p: &SavedPrefs) {
         "hide_ffmpeg_cmds": p.hide_ffmpeg_cmds,
         "audio_codec_idx": p.audio_codec_idx,
         "stereo_3d_mode": serde_json::to_value(p.stereo_3d).unwrap_or(serde_json::Value::String("auto".into())),
+        "track_filter": serde_json::to_value(&p.track_filter).unwrap_or(serde_json::Value::Null),
     });
     let _ = write_text_atomic(&path, &serde_json::to_string_pretty(&json).unwrap_or_default());
 }
@@ -520,15 +781,29 @@ fn save_queue_state(items: &[QueueItem]) {
         &items
             .iter()
             .map(|it| {
-                serde_json::json!({
-                    "input_path": it.input_path.to_string_lossy().into_owned(),
-                    "output_path": it.output_path.to_string_lossy().into_owned(),
-                    "rel_subpath": it.rel_subpath.as_ref().map(|p| p.display().to_string()),
-                    "status": status_to_str(&it.status),
-                    "quality_mean": it.quality_mean,
-                    "quality_p5": it.quality_p5,
-                    "target_quality": it.target_override,
-                })
+        let mut m = serde_json::Map::new();
+        m.insert("input_path".into(), serde_json::json!(it.input_path.to_string_lossy()));
+        m.insert("output_path".into(), serde_json::json!(it.output_path.to_string_lossy()));
+        m.insert("rel_subpath".into(), it.rel_subpath.as_ref().map(|p| serde_json::json!(p.display().to_string())).unwrap_or(serde_json::Value::Null));
+        m.insert("status".into(), serde_json::json!(status_to_str(&it.status)));
+        m.insert("quality_mean".into(), serde_json::json!(it.quality_mean));
+        m.insert("quality_p5".into(), serde_json::json!(it.quality_p5));
+        m.insert("target_quality".into(), serde_json::json!(it.target_override));
+        // Per-file overrides: only written when set, so queue_state.json stays clean for items
+        // that simply inherit the FILE DEFAULTS.
+        if let Some(v) = it.format_override { m.insert("format_override".into(), serde_json::json!(v)); }
+        if let Some(v) = it.preset_override { m.insert("preset_override".into(), serde_json::json!(v)); }
+        if let Some((mode, level)) = &it.film_grain_override {
+            m.insert("film_grain_override".into(), serde_json::json!({
+                "mode": serde_json::to_value(mode).unwrap_or(serde_json::Value::Null),
+                "level": *level,
+            }));
+        }
+        if let Some(v) = it.ten_bit_override { m.insert("ten_bit_override".into(), serde_json::json!(v)); }
+        if let Some(v) = it.audio_codec_override { m.insert("audio_codec_override".into(), serde_json::json!(v)); }
+        if let Some(s) = &it.stereo_3d_override { m.insert("stereo_3d_override".into(), serde_json::to_value(s).unwrap_or(serde_json::Value::Null)); }
+        if let Some(t) = &it.track_selection { m.insert("track_selection".into(), serde_json::to_value(t).unwrap_or(serde_json::Value::Null)); }
+        m
             })
             .collect::<Vec<_>>(),
     )
@@ -561,8 +836,20 @@ fn load_queue_state() -> Vec<QueueItem> {
         let quality_mean = item.get("quality_mean").and_then(|x| x.as_f64());
         let quality_p5 = item.get("quality_p5").and_then(|x| x.as_f64());
         let target_override = item.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32);
+        // Per-file overrides: absent keys (older queue_state.json files) simply stay None.
+        let format_override = item.get("format_override").and_then(|x| x.as_u64()).map(|n| n as usize);
+        let preset_override = item.get("preset_override").and_then(|x| x.as_u64()).map(|n| n as usize);
+        let film_grain_override = item.get("film_grain_override").and_then(|x| {
+            let mode = x.get("mode").and_then(|m| serde_json::from_value::<FilmGrainMode>(m.clone()).ok())?;
+            let level = x.get("level").and_then(|l| l.as_u64()).map(|n| n as usize).unwrap_or(8);
+            Some((mode, level))
+        });
+        let ten_bit_override = item.get("ten_bit_override").and_then(|x| x.as_bool());
+        let audio_codec_override = item.get("audio_codec_override").and_then(|x| x.as_u64()).map(|n| n as usize);
+        let stereo_3d_override = item.get("stereo_3d_override").and_then(|x| serde_json::from_value::<stereo3d::Stereo3dSetting>(x.clone()).ok());
+        let track_selection = item.get("track_selection").and_then(|x| serde_json::from_value::<tracks::TrackSelection>(x.clone()).ok());
         if let (Some(ip), Some(op)) = (input_path, output_path) {
-            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5, target_override });
+            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5, target_override, format_override, preset_override, film_grain_override, ten_bit_override, audio_codec_override, stereo_3d_override, track_selection });
         }
     }
     out
@@ -677,21 +964,134 @@ fn custom_visuals(dark: bool) -> egui::Visuals {
         v.widgets.inactive.bg_fill = Color32::from_rgb(232, 232, 232);
         v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from_rgb(168, 168, 168));
     }
-    // Selected text / active checkboxes: amber fill matching the Start Encode button, white text.
-    v.selection.bg_fill = if dark {
-        Color32::from_rgb(230, 126, 34)
+    // Selected rows inside dropdowns / active checkboxes: high-contrast fills with a dark
+    // (dark theme) or white (light theme) stroke, so selections never render light-on-amber.
+    if dark {
+        v.selection.bg_fill = Color32::from_rgb(245, 166, 35);
+        v.selection.stroke = egui::Stroke::new(1.0, Color32::from_rgb(20, 22, 26));
     } else {
-        Color32::from_rgb(217, 119, 6)
-    };
-    v.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
-    // Progress-bar overlay text: egui derives it from override_text_color, falling back to
-    // selection.stroke (white) when unset — which reads poorly on the light track. Pin it to
-    // the active theme's primary text color instead.
-    v.override_text_color = Some(v.text_color());
+        v.selection.bg_fill = Color32::from_rgb(194, 65, 12);
+        v.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
+    }
     v
 }
 
-pub struct Av1App {
+/// Screenshot mode: capture the window's full rect to `path` as a PNG (BitBlt + GetDIBits,
+/// no extra runtime dependencies) and exit. Only used by the CHUNKENCODER_SHOT hook.
+#[cfg(windows)]
+mod shot_capture {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct RECT {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[repr(C)]
+    pub(super) struct BITMAPINFOHEADER {
+        pub bi_size: u32,
+        pub bi_width: i32,
+        pub bi_height: i32,
+        pub bi_planes: u16,
+        pub bi_bitcount: u16,
+        pub bi_compression: u32,
+        pub bi_sizeimage: u32,
+        pub bi_xppm: i32,
+        pub bi_yppm: i32,
+        pub bi_clrused: u32,
+        pub bi_clrimp: u32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn GetWindowRect(hwnd: isize, rect: *mut RECT) -> i32;
+        pub fn GetDC(hwnd: isize) -> *mut c_void;
+        pub fn ReleaseDC(hwnd: isize, hdc: *mut c_void) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        pub fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        pub fn CreateCompatibleBitmap(hdc: *mut c_void, w: i32, h: i32) -> *mut c_void;
+        pub fn SelectObject(hdc: *mut c_void, o: *mut c_void) -> *mut c_void;
+        pub fn BitBlt(
+            d: *mut c_void, x: i32, y: i32, w: i32, h: i32,
+            s: *mut c_void, sx: i32, sy: i32, rop: u32,
+        ) -> i32;
+        pub fn GetDIBits(
+            hdc: *mut c_void, bmp: *mut c_void, start: u32, lines: u32,
+            bits: *mut u8, bmi: *mut BITMAPINFOHEADER, usage: u32,
+        ) -> i32;
+        pub fn DeleteDC(hdc: *mut c_void) -> i32;
+        pub fn DeleteObject(o: *mut c_void) -> i32;
+    }
+}
+
+#[cfg(windows)]
+fn capture_window_to_png(frame: &eframe::Frame, path: &std::path::Path) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let wh = match frame.window_handle() {
+        Ok(h) => h,
+        Err(_) => { eprintln!("shot: no window handle"); std::process::exit(1); }
+    };
+    let RawWindowHandle::Win32(w) = wh.as_raw() else {
+        eprintln!("shot: not a Windows window");
+        std::process::exit(1);
+    };
+    let hwnd = w.hwnd.get() as isize;
+
+    unsafe {
+        let mut r = shot_capture::RECT::default();
+        shot_capture::GetWindowRect(hwnd, &mut r);
+        let w = (r.right - r.left).max(0) as u32;
+        let h = (r.bottom - r.top).max(0) as u32;
+        if w == 0 || h == 0 { eprintln!("shot: empty window rect"); std::process::exit(1); }
+        let hdc = shot_capture::GetDC(hwnd);
+        let mem = shot_capture::CreateCompatibleDC(hdc);
+        let bmp = shot_capture::CreateCompatibleBitmap(hdc, w as i32, h as i32);
+        let old = shot_capture::SelectObject(mem, bmp);
+        shot_capture::BitBlt(mem, 0, 0, w as i32, h as i32, hdc, 0, 0, 0x00CC0020); // SRCCOPY
+        let mut bmi = shot_capture::BITMAPINFOHEADER {
+            bi_size: std::mem::size_of::<shot_capture::BITMAPINFOHEADER>() as u32,
+            bi_width: w as i32,
+            bi_height: -(h as i32), // top-down DIB
+            bi_planes: 1,
+            bi_bitcount: 32,
+            bi_compression: 0, // BI_RGB
+            bi_sizeimage: 0,
+            bi_xppm: 0,
+            bi_yppm: 0,
+            bi_clrused: 0,
+            bi_clrimp: 0,
+        };
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        shot_capture::GetDIBits(mem, bmp, 0, h, buf.as_mut_ptr(), &mut bmi, 0); // DIB_RGB_COLORS
+        shot_capture::SelectObject(mem, old);
+        shot_capture::DeleteObject(bmp);
+        shot_capture::DeleteDC(mem);
+        shot_capture::ReleaseDC(hwnd, hdc);
+        // GetDIBits yields BGRA; PNG wants RGBA.
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        if let Err(e) = image::save_buffer(path, &buf, w, h, image::ColorType::Rgba8) {
+            eprintln!("shot: save failed: {e}");
+            std::process::exit(1);
+        }
+    }
+    eprintln!("shot: wrote {}", path.display());
+    std::process::exit(0);
+}
+
+/// Non-Windows builds: screenshot mode is a no-op (the captures are produced on Windows).
+#[cfg(not(windows))]
+fn capture_window_to_png(_frame: &eframe::Frame, _path: &std::path::Path) {}
+
+pub struct ChunkEncoderApp {
     source_path: String,
     output_path: String,
     encoder_idx: usize,
@@ -776,6 +1176,26 @@ pub struct Av1App {
     audio_codec_idx: usize,
     // Index into stereo3d::STEREO_3D_LABELS for the 3D mode selection (Auto/Off/SBS/TAB).
     stereo_3d_idx: usize,
+    // SESSION-level default track-filter rule (the "Tracks" menu in the SESSION card).
+    track_filter: tracks::TrackFilter,
+    // Lazy per-item track listings, probed only when a queue item's "Options…" popup opens.
+    track_probe_cache: std::collections::HashMap<PathBuf, tracks::ItemProbe>,
+    // In-flight probe: (item input path, receiver) — polled each frame by poll_track_probes.
+    track_probe_rx: Option<(PathBuf, std::sync::mpsc::Receiver<tracks::ItemProbe>)>,
+    // Unique audio/subtitle language tags discovered from the loaded source and from probed
+    // queue items — feeds the dynamic language list of the GLOBAL ENGINE → Tracks menu.
+    discovered_languages: Vec<String>,
+    // Probe of the loaded source file (single-file mode): feeds the detailed stream-selection
+    // list of the GLOBAL ENGINE → Tracks menu.
+    source_probe: Option<tracks::ItemProbe>,
+    // Stream selection for the loaded source, edited from the Tracks menu; passed to the
+    // engine as the per-item override when encoding the single file. None = keep everything.
+    source_track_selection: Option<tracks::TrackSelection>,
+    // Input path of the queue item whose persistent "Options…" window is open (None = closed).
+    open_options_item: Option<PathBuf>,
+    // Screenshot mode (CHUNKENCODER_SHOT=<name>): (name, frames drawn, start time) — once the
+    // UI has settled (lazy probes included) the window is captured to assets/ and the app exits.
+    shot: Option<(String, u32, std::time::Instant)>,
     // Pending batch-directory dialog result, resolved on a background thread and polled each frame.
     batch_dir_dialog: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     // Render-path snapshots: cached copies read by draw_* via try_lock(), so the UI never blocks
@@ -786,27 +1206,38 @@ pub struct Av1App {
 
 /// Shared layout parameters for the settings panels (also used by the UI regression tests).
 const QUALITY_LABEL_W: f32 = 60.0;
-const OUTPUT_LABEL_W: f32 = 54.0;
+const OUTPUT_LABEL_W: f32 = 48.0;
 const CELL_SPACING_X: f32 = 6.0;
-const SLIDER_W: f32 = 110.0;
+const SLIDER_W: f32 = 68.0;
 /// Fixed cell width shared by the Target label and the Min bitrate checkbox so both of their
-/// sliders start at the same x and line up pixel-for-pixel.
-const TARGET_CELL_W: f32 = 88.0;
+/// sliders start at the same x and line up pixel-for-pixel. Must be >= the checkbox's natural
+/// width (~82 px: box + "Min bitrate" text), or the row-2 slider gets pushed right.
+const TARGET_CELL_W: f32 = 82.0;
 const PANEL_GAP: f32 = 8.0;
 /// Card inner margin (per side) for the two settings panels.
 const CARD_MARGIN: f32 = 12.0;
 /// Minimum content width of the grid columns (labels + controls), used to scale the column
 /// gap into the spare card width instead of leaving one wide empty gap.
-const QUALITY_MIN_W: f32 = 490.0;
-const OUTPUT_MIN_W: f32 = 470.0;
+/// Share of the pair's width given to the GLOBAL ENGINE card (~30%, never below
+/// LEFT_CARD_MIN_OUTER px outer); FILE DEFAULTS takes the rest.
+const LEFT_CARD_FRAC: f32 = 0.30;
+const LEFT_CARD_MIN_OUTER: f32 = 336.0;
+/// Fixed inner height of both cards, so their top/bottom edges always match exactly.
+const CARD_INNER_H: f32 = 78.0;
+/// Minimum content width of the GLOBAL ENGINE card grid (Encoder label+135px combo, gap,
+/// Workers/10-bit column).
+const SESSION_MIN_W: f32 = 325.0;
+/// Minimum content width of the FILE DEFAULTS card grid (clean 2×4 rows: Format / Target /
+/// 10-bit / Audio over Preset / Min bitrate / Film grain / 3D).
+const FILE_MIN_W: f32 = 740.0;
 /// Bounds for the dynamic grid column gap.
-const GRID_GAP_MIN: f32 = 14.0;
+const GRID_GAP_MIN: f32 = 8.0;
 const GRID_GAP_MAX: f32 = 48.0;
 /// Upper cap for the combined width of the two settings cards; wider windows centre the pair
 /// instead of stretching it to the full content width.
 const MAX_GROUP_W: f32 = 1380.0;
 
-impl Av1App {
+impl ChunkEncoderApp {
     pub fn new(_ctx: &eframe::CreationContext<'_>) -> Self {
         let log: CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
         // Startup probes (parallel 1-frame encoder candidate probes + the `-filters` metric
@@ -860,6 +1291,7 @@ impl Av1App {
                         hide_ffmpeg_cmds: true,
                         audio_codec_idx: 0,
                         stereo_3d: stereo3d::Stereo3dSetting::Auto,
+                        track_filter: tracks::TrackFilter::default(),
                     },
                 ),
             };
@@ -881,7 +1313,7 @@ impl Av1App {
         if !fp.exists() {
             crate::ffmpeg::log_error(&log, format!("[ERROR] ffprobe.exe not found (looked in {} and PATH)", embed::bin_dir().display()));
         }
-        Av1App {
+        ChunkEncoderApp {
 
             source_path: String::new(),
             output_path: String::new(),
@@ -931,6 +1363,14 @@ impl Av1App {
             hide_ffmpeg_cmds,
             audio_codec_idx,
             stereo_3d_idx,
+            track_filter: saved_prefs.track_filter.clone(),
+            track_probe_cache: std::collections::HashMap::new(),
+            track_probe_rx: None,
+            discovered_languages: Vec::new(),
+            source_probe: None,
+            source_track_selection: None,
+            open_options_item: None,
+            shot: None,
             batch_dir_dialog: None,
             saved_prefs,
             final_summary: None,
@@ -972,6 +1412,46 @@ impl Av1App {
         }
     }
 
+    /// Screenshot mode (CHUNKENCODER_SHOT=<name>): seed a deterministic demo state so the
+    /// README screenshots show real content — a probeable clip with sidecars, one completed
+    /// and one pending queue row, and (for the queue/options shots) the persistent Options
+    /// window open on the pending item with a per-item VMAF override. The demo files live in
+    /// the working directory (the app is launched from target/shot_demo for the captures).
+    fn apply_shot_mode(&mut self) {
+        let Ok(shot) = std::env::var("CHUNKENCODER_SHOT") else { return };
+        if shot.is_empty() {
+            return;
+        }
+        // "demo.mkv" carries two 5.1 audio tracks (ita/eng) + an embedded English subtitle;
+        // "demo.it.ac3" and "demo.eng.srt" sit beside it as discovered sidecars.
+        self.source_path = "demo.mkv".to_string();
+        self.output_path = "demo.av1.mkv".to_string();
+        let trip = QueueItem {
+            input_path: PathBuf::from("trip.mkv"),
+            output_path: PathBuf::from("trip.av1.mkv"),
+            status: QueueStatus::Done("VMAF=94.12 p5=93.85".to_string()),
+            quality_mean: Some(94.12),
+            quality_p5: Some(93.85),
+            ..Default::default()
+        };
+        let demo = QueueItem {
+            input_path: PathBuf::from("demo.mkv"),
+            output_path: PathBuf::from("demo.av1.mkv"),
+            status: QueueStatus::Pending,
+            target_override: Some(90.0),
+            ..Default::default()
+        };
+        if let Ok(mut q) = self.queue.lock() {
+            q.clear();
+            q.push(trip);
+            q.push(demo);
+        }
+        if shot == "queue" || shot == "options" {
+            self.open_options_item = Some(PathBuf::from("demo.mkv"));
+        }
+        self.shot = Some((shot, 0, std::time::Instant::now()));
+    }
+
     /// CLI hook: block until the startup probes complete, then apply their results.
     fn wait_startup_probes(&mut self) {
         let rx = match self.startup_probe_rx.take() {
@@ -980,6 +1460,24 @@ impl Av1App {
         };
         if let Ok((available, backend)) = rx.recv() {
             self.apply_startup_probes(available, backend);
+        }
+    }
+
+    /// Poll the background per-item track probe results (queue "Options..." popups), called
+    /// every frame from `logic()`. The receiver stays alive until the probe delivers.
+    fn poll_track_probes(&mut self) {
+        let Some((path, rx)) = self.track_probe_rx.take() else { return };
+        match rx.try_recv() {
+            Ok(probe) => {
+                // Languages discovered from this queue item feed the Tracks menu's language list.
+                for t in &probe.tracks {
+                    merge_languages(&mut self.discovered_languages, &t.language);
+                }
+                self.track_probe_cache.insert(path, probe);
+                self.track_probe_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => self.track_probe_rx = Some((path, rx)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.track_probe_rx = None; }
         }
     }
 
@@ -1045,13 +1543,18 @@ impl Av1App {
             _ => stereo3d::Stereo3dSetting::Auto,
         };
         let bd_playlist = self.selected_bd_playlist();
+        // SESSION-level track filter plus the loaded source's stream selection (edited from
+        // the GLOBAL ENGINE → Tracks menu; None keeps everything, reproducing the historical
+        // remux exactly).
+        let track_filter = self.track_filter.clone();
+        let source_track_selection = self.source_track_selection.clone();
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
             let _ = embed::ffmpeg_path();
             let _ = embed::ffprobe_path();
             let progress_for_finish = Arc::clone(&progress);
-            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s, audio_codec, audio_bitrate, stereo_3d, bd_playlist);
+            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s, audio_codec, audio_bitrate, stereo_3d, bd_playlist, &track_filter, source_track_selection.as_ref());
             // Persist the complete job log next to the output file when the option is enabled.
             if save_log { crate::ffmpeg::save_job_log(&log, &output); }
             {
@@ -1115,6 +1618,13 @@ impl Av1App {
                 quality_mean: None,
                 quality_p5: None,
                 target_override: None,
+                format_override: None,
+                preset_override: None,
+                film_grain_override: None,
+                ten_bit_override: None,
+                audio_codec_override: None,
+                stereo_3d_override: None,
+                track_selection: None,
             });
         }
         self.persist_queue();
@@ -1200,7 +1710,9 @@ impl Av1App {
         let mut q = self.queue.lock().unwrap();
         for it in q.iter_mut() {
             if matches!(it.status, QueueStatus::Pending) {
-                it.output_path = queued_output_path(&it.input_path, &it.rel_subpath, fmt, self.add_av1_suffix, &self.batch_output_dir);
+                // item_output_path honours each item's format_override, so a per-file format
+                // change re-derives just that item's output container.
+                it.output_path = item_output_path(it, self.format_idx, self.add_av1_suffix, &self.batch_output_dir);
             }
         }
         save_queue_state(&q);
@@ -1252,11 +1764,10 @@ impl Av1App {
         self.cached_result = None;
         let encoder_name = String::from(crate::config::encoders()[self.encoder_idx].name);
         let tq = f64::from(self.target_quality);
-        let grain = match &self.film_grain_mode {
-            FilmGrainMode::Off => FilmGrainMode::Off,
-            FilmGrainMode::Auto => FilmGrainMode::Auto,
-            FilmGrainMode::Fixed(_) => FilmGrainMode::Fixed(self.film_grain_level as u32),
-        };
+        // Global film-grain mode + level: the worker materializes each item's effective grain
+        // (per-item override wins) via effective_grain before calling the engine.
+        let grain_mode = self.film_grain_mode;
+        let grain_level = self.film_grain_level;
         let ten_bit = self.ten_bit;
         let frac = if self.floor_enabled { f64::from(self.floor_pct) / 100.0 } else { 0.0 };
         let backend = match self.metric_idx {
@@ -1281,7 +1792,6 @@ impl Av1App {
         let skip_existing = self.skip_existing;
         let save_log = self.save_log;
         let seek_lookback_s = self.seek_lookback_s;
-        let (audio_codec, audio_bitrate) = audio_codec_args(self.audio_codec_idx);
         let stop_after_current = Arc::clone(&self.stop_after_current);
         let stereo_3d = match self.stereo_3d_idx {
             1 => stereo3d::Stereo3dSetting::Off,
@@ -1290,27 +1800,37 @@ impl Av1App {
             _ => stereo3d::Stereo3dSetting::Auto,
         };
         let bd_playlist = self.selected_bd_playlist();
+        // Audio is resolved per item inside the worker (audio_codec_override wins); the SESSION
+        // track filter and the per-file output naming inputs are passed through as well.
+        let audio_codec_idx = self.audio_codec_idx;
+        let fmt_idx = self.format_idx;
+        let add_suffix = self.add_av1_suffix;
+        let batch_dir = self.batch_output_dir.clone();
+        let track_filter = self.track_filter.clone();
         self.stop_after_current.store(false, Ordering::Relaxed);
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
                 run_queue_worker(
                     queue, log, progress, store, busy, cancelled, reg,
-                    encoder_name, tq, frac, grain, ten_bit, backend, metric_label, workers, preset_idx,
-                    total_files, skip_existing, save_log, seek_lookback_s, stop_after_current, audio_codec, audio_bitrate, stereo_3d, bd_playlist,
+                    encoder_name, tq, frac, grain_mode, grain_level, ten_bit, backend, metric_label, workers, preset_idx,
+                    total_files, skip_existing, save_log, seek_lookback_s, stop_after_current, audio_codec_idx, stereo_3d, bd_playlist,
+                    fmt_idx, add_suffix, batch_dir, track_filter,
                 );
         });
         true
     }
 }
 
-    impl eframe::App for Av1App {
+    impl eframe::App for ChunkEncoderApp {
         // On window close, mark the run as cancelled and stop active work so no ffmpeg process
         // leaks when the window goes away — mirrors the Cancel button behavior.
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
             // Pick up the background startup-probe results as soon as they arrive so the
             // encoder dropdown markers and the quality metric update without a restart.
             self.poll_startup_probes();
+            // Same for the lazy per-item track probes opened from the queue "Options..." popups.
+            if self.track_probe_rx.is_some() { self.poll_track_probes(); }
             if ctx.input(|i| i.viewport().close_requested()) {
                 self.cancelled.store(true, Ordering::Relaxed);
                 if let Some(reg) = &self.cancel_registry { crate::ffmpeg::kill_active(reg); }
@@ -1320,7 +1840,25 @@ impl Av1App {
                 save_queue_state(&self.queue.lock().unwrap());
             }
         }
-        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+            // Screenshot mode: keep frames flowing until the lazy probes have settled, then
+            // capture the window to assets/screenshot-<name>.png and exit (see CHUNKENCODER_SHOT).
+            if let Some((name, frames, started)) = self.shot.as_mut() {
+                *frames += 1;
+                ui.ctx().request_repaint();
+                let elapsed = started.elapsed().as_secs_f64();
+                if *frames >= 10 && elapsed >= 2.5 {
+                    let name = name.clone();
+                    // Debug line (stderr) proving the demo state at capture time.
+                    eprintln!(
+                        "shot[{name}]: frames={frames} elapsed={elapsed:.2}s options_open={:?} cached_streams={}",
+                        self.open_options_item,
+                        self.track_probe_cache.values().map(|p| p.tracks.len()).sum::<usize>(),
+                    );
+                    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+                    capture_window_to_png(frame, &assets.join(format!("screenshot-{name}.png")));
+                }
+            }
             let ctx = &ui.ctx();
             // Resolve the effective theme each frame: in Auto mode follow the OS color preference,
             // otherwise apply the explicitly selected fixed theme.
@@ -1332,6 +1870,38 @@ impl Av1App {
             ctx.set_theme(if self.theme_dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
             // Apply the per-theme visual overrides on top of egui's defaults (must follow set_theme).
             ctx.set_visuals(custom_visuals(self.theme_dark));
+            // Persistent per-item "Options…" window, toggled from the queue row. Non-collapsible
+            // and auto-sized so picking a nested ComboBox entry never closes it; closes via its
+            // Close button, Esc, or when the item leaves the queue / stops being Pending.
+            if let Some(path) = self.open_options_item.clone() {
+                let still_pending = self.queue.lock().unwrap()
+                    .iter().any(|it| it.input_path == path && matches!(it.status, QueueStatus::Pending));
+                if !still_pending {
+                    self.open_options_item = None;
+                } else {
+                    let file_name = std::path::Path::new(&path)
+                        .file_name().map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    let mut keep_open = true;
+                    egui::Window::new(format!("Options — {file_name}"))
+                        .collapsible(false)
+                        .resizable(false)
+                        .open(&mut keep_open)
+                        .show(ctx, |ui| {
+                            self.draw_item_options(ui, &path);
+                            ui.add_space(6.0);
+                            if ui.button(RichText::new("Close").small()).clicked() {
+                                self.open_options_item = None;
+                            }
+                            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                self.open_options_item = None;
+                            }
+                        });
+                    if !keep_open {
+                        self.open_options_item = None;
+                    }
+                }
+            }
             // Persist UI settings whenever any control changed (covers every widget that mutates them).
             let prefs = SavedPrefs {
                 format_idx: self.format_idx,
@@ -1358,6 +1928,7 @@ impl Av1App {
                     3 => stereo3d::Stereo3dSetting::Tab,
                     _ => stereo3d::Stereo3dSetting::Auto,
                 },
+                track_filter: self.track_filter.clone(),
             };
             if self.saved_prefs != prefs {
                 self.saved_prefs = prefs;
@@ -1508,6 +2079,20 @@ impl Av1App {
                 } else {
                     None
                 };
+                // Probe the loaded source: feeds the detailed stream-selection list of the
+                // GLOBAL ENGINE → Tracks menu and the discovered-language list of the quick
+                // language toggles. probe_item handles both plain files and Blu-ray folders
+                // (sidecar discovery); a BD folder's internal streams resolve at encode time.
+                self.source_track_selection = None;
+                if !self.source_path.trim().is_empty() && std::fs::metadata(&self.source_path).is_ok() {
+                    let pi = tracks::probe_item(std::path::Path::new(&self.source_path), &self.shared_log, None, None);
+                    for t in &pi.tracks {
+                        merge_languages(&mut self.discovered_languages, &t.language);
+                    }
+                    self.source_probe = Some(pi);
+                } else {
+                    self.source_probe = None;
+                }
                 // The bluray: protocol stream reports an unreliable duration (the demuxer only
                 // sees the opening packets); replace it with the MPLS playlist duration
                 // (auto = the longest playlist) so the source-info badge stays truthful.
@@ -1577,7 +2162,10 @@ impl Av1App {
                 .show(ui, |s| {
                     self.draw_bottom_buttons(s);
                 });
-            CentralPanel::default().show(ui, |s| {
+            // Symmetric margins matching the action bar's 12 px horizontal inset.
+            CentralPanel::default()
+                .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(12, 8)))
+                .show(ui, |s| {
                 self.draw_controls(s);
                 s.separator();
                 self.draw_queue_panel(s);
@@ -1589,7 +2177,7 @@ impl Av1App {
         }
     }
 
-impl Av1App {
+impl ChunkEncoderApp {
     /// Shared path for file-dialog picks AND drop events: sets source, auto-selects container,
     /// and (when enabled) pre-fills the output as `<stem>.av1.<fmt>` in the current folder.
     fn set_source_from_path(&mut self, p: &str) {
@@ -1772,197 +2360,277 @@ impl Av1App {
                 .stroke(egui::Stroke::new(1.0, panel_stroke))
                 .inner_margin(egui::Margin::same(CARD_MARGIN as i8))
         };
-        // The two cards are placed with egui columns so both get identical widths and exact
-        // outer edges matching the Source/Output rows, the Queue card and the console card. On
-        // wide screens the pair is centred inside MAX_GROUP_W via a fixed-width, vertically
-        // centred scope; at or below it the columns span the full content width.
-        let avail = s.available_width();
-        // Inner content width of one column, used only to scale the grids' column gap.
-        let card_inner_w = ((avail.min(MAX_GROUP_W) - PANEL_GAP) / 2.0) - 2.0 * (CARD_MARGIN + 1.0);
+        // The two cards sit in one top-aligned horizontal row with PANEL_GAP between them:
+        // GLOBAL ENGINE takes ~31% of the pair's width (min 345 px outer), FILE DEFAULTS the
+        // rest. On ultrawide windows the pair is centred by padding the row itself — a
+        // set_width inside vertical_centered would corrupt the parent container width used
+        // afterwards by draw_queue_panel, draw_progress_bar and draw_console. Both cards
+        // share the same fixed inner height, so their top/bottom edges always match exactly.
+        let group_w = avail.min(MAX_GROUP_W);
+        let side_pad = ((avail - group_w) * 0.5).max(0.0);
+        let left_outer = (group_w * LEFT_CARD_FRAC).max(LEFT_CARD_MIN_OUTER);
+        // -2.0 keeps the 1 px card stroke from touching the window's right edge at minimum
+        // width (1260 px).
+        let right_outer = (group_w - left_outer - PANEL_GAP - 2.0).max(0.0);
+        // Inner content widths, used only to scale the grids' column gaps.
+        let left_inner = left_outer - 2.0 * (CARD_MARGIN + 1.0);
+        let right_inner = right_outer - 2.0 * (CARD_MARGIN + 1.0);
         let mut draw_cards = |s: &mut Ui| {
-            // Columns space themselves with the scope's item spacing; pin it to PANEL_GAP.
-            s.vertical(|v| {
-                v.style_mut().spacing.item_spacing.x = PANEL_GAP;
-                v.columns(2, |cols| {
-                    mk_frame().show(&mut cols[0], |fq| {
-                fq.set_min_height(80.0);
-                fq.spacing_mut().slider_width = SLIDER_W;
-                fq.vertical(|fq| {
-                    fq.horizontal(|t| { t.label(RichText::new("QUALITY").strong().color(accent)); });
-                    fq.add_space(2.0);
-                    // Align the grid from the left and spread its columns into the spare card
-                    // width (clamped) instead of leaving one wide empty gap in the middle.
-                    let col_gap = ((card_inner_w - QUALITY_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
-                    egui::Grid::new("quality_grid").num_columns(3).spacing(egui::vec2(col_gap, 6.0)).min_row_height(26.0).show(fq, |g| {
-                        g.horizontal(|r| {
-                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                            label_cell(r, QUALITY_LABEL_W, "Metric");
-                            egui::ComboBox::from_id_salt("Metric")
-                                .show_index(r, &mut self.metric_idx, METRIC_LABELS.len(), |i| RichText::new(METRIC_LABELS[i]))
-                                .on_hover_text("Perceptual quality metric enforced per scene chunk (mean and p5 worst-frame floor). VMAF is the recommended default.");
-                        });
-                        g.horizontal(|r| {
-                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                            label_cell(r, TARGET_CELL_W, "Target");
-                            r.add(egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1))
-                                .on_hover_text("Quality score target to enforce per scene chunk; the encoder raises CRF until both mean and p5 worst-frame scores reach it.");
-                            r.label(RichText::new(tier_label(self.target_quality)).weak());
-                        });
-                        g.horizontal(|r| {
-                            // Centre the checkbox on the row midline so 10-bit shares the same
-                            // vertical centre as the Metric / Target cells on row 1.
-                            r.with_layout(egui::Layout::left_to_right(Align::Center), |w| {
-                                w.set_min_height(26.0);
-                                w.add(egui::Checkbox::new(&mut self.ten_bit, "10-bit"))
-                                    .on_hover_text("Encode in 10-bit color depth. Strongly recommended to prevent color banding in gradients and animation.");
+            s.horizontal_top(|h| {
+                // Cap the row so no child can widen CentralPanel's max_rect past the panel
+                // margins or push FILE DEFAULTS beyond right_outer.
+                h.set_max_width(group_w);
+                if side_pad > 0.0 {
+                    h.add_space(side_pad);
+                }
+                h.horizontal(|lh| {
+                    lh.set_width(left_outer);
+                    mk_frame().show(lh, |fq| {
+                        fq.set_min_height(CARD_INNER_H);
+                        fq.vertical(|fq| {
+                            fq.horizontal(|t| { t.label(RichText::new("GLOBAL ENGINE").strong().color(accent)); });
+                            fq.add_space(2.0);
+                            // Machine-wide defaults: they apply to single-file encodes and to
+                            // every queued item, which can override any of them individually
+                            // from its "Options…" menu. Align the grid from the left and spread
+                            // its columns into the spare card width (clamped).
+                            let col_gap = ((left_inner - SESSION_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
+                            egui::Grid::new("global_engine_grid").num_columns(2).spacing(egui::vec2(col_gap, 6.0)).min_row_height(26.0).show(fq, |g| {
+                                // Row 1, cell 1: Encoder.
+                                g.horizontal(|r| {
+                                    r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                                    label_cell(r, OUTPUT_LABEL_W, "Encoder");
+                                    // Mark the entries this ffmpeg build does not support so an
+                                    // unavailable selection is visible before launch instead of
+                                    // falling back silently at runtime.
+                                    let enc_detected: Vec<bool> = encs.iter()
+                                        .map(|e| self.available_encoders.iter().any(|a| a == e.name))
+                                        .collect();
+                                    egui::ComboBox::from_id_salt("Encoder")
+                                        // Strictly 135 px closed button: the "(SW)" labels are
+                                        // short enough ("SVT-AV1 (SW)" ~130 px) that the selected
+                                        // entry never truncates. width() caps the button and
+                                        // wrap_mode(Truncate) clips the selected label instead of
+                                        // letting it grow the button; the hover tooltip always
+                                        // carries the full selected label.
+                                        .width(135.0)
+                                        .wrap_mode(egui::TextWrapMode::Truncate)
+                                        .show_index(r, &mut self.encoder_idx, encs.len(), |i| {
+                                            let text = encoder_entry_label(encs[i].label, enc_detected[i]);
+                                            if enc_detected[i] {
+                                                RichText::new(text)
+                                            } else {
+                                                RichText::new(text).color(Color32::from_rgb(140, 140, 140))
+                                            }
+                                        })
+                                        .on_hover_text(format!(
+                                            "Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient. Entries marked '(not detected)' are missing from this ffmpeg build.\nSelected: {}",
+                                            encoder_entry_label(encs[self.encoder_idx].label, enc_detected[self.encoder_idx])
+                                        ));
+                                });
+                                // Row 1, cell 2: Workers.
+                                g.horizontal(|r| {
+                                    r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                                    label_cell(r, OUTPUT_LABEL_W, "Workers");
+                                    let worker_labels = ["Auto", "1", "2", "3", "4", "6", "8"];
+                                    let mut worker_idx = WORKER_OPTIONS.iter().position(|&w| w == self.workers).unwrap_or(0);
+                                    let old_worker_idx = worker_idx;
+                                    egui::ComboBox::from_id_salt("Workers")
+                                        .width(82.0)
+                                        .show_index(r, &mut worker_idx, WORKER_OPTIONS.len(), |i| RichText::new(worker_labels[i]))
+                                        .on_hover_text("Parallel chunk workers. 'Auto' picks the optimal count based on CPU threads and video resolution (1080p vs 4K).");
+                                    if worker_idx != old_worker_idx {
+                                        self.workers = WORKER_OPTIONS[worker_idx];
+                                    }
+                                });
+                                g.end_row();
+                                // Row 2, cell 1: Metric.
+                                g.horizontal(|r| {
+                                    r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                                    label_cell(r, OUTPUT_LABEL_W, "Metric");
+                                    egui::ComboBox::from_id_salt("Metric")
+                                        .width(135.0)
+                                        .show_index(r, &mut self.metric_idx, METRIC_LABELS.len(), |i| RichText::new(METRIC_LABELS[i]))
+                                        .on_hover_text("Perceptual quality metric enforced per scene chunk (mean and p5 worst-frame floor). VMAF is the recommended default.");
+                                });
+                                // Row 2, cell 2: 10-bit. Session-level setting: every queued
+                                // item inherits it (old queue files may still carry a
+                                // ten_bit_override, which keeps deserializing and applying).
+                                g.horizontal(|r| {
+                                    r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                                    // Empty label cell so the checkbox starts at the exact x of
+                                    // the Workers combo above it.
+                                    label_cell(r, OUTPUT_LABEL_W, "");
+                                    r.add(egui::Checkbox::new(&mut self.ten_bit, "10-bit"))
+                                        .on_hover_text("Encode in 10-bit color depth. Strongly recommended to prevent color banding in gradients and animation.");
+                                });
+                                g.end_row();
                             });
                         });
-                        g.end_row();
-                        g.horizontal(|r| {
-                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                            label_cell(r, QUALITY_LABEL_W, "Film grain");
-                            let mut film_grain_idx = match &self.film_grain_mode {
-                                FilmGrainMode::Off => 0,
-                                FilmGrainMode::Auto => 1,
-                                FilmGrainMode::Fixed(_) => 2,
-                            };
-                            let grain_labels = ["Off", "Auto (ISO)", "Fixed"];
-                            egui::ComboBox::from_id_salt("FilmGrain")
-                                .show_index(r, &mut film_grain_idx, grain_labels.len(), |i| RichText::new(grain_labels[i]))
-                                .on_hover_text("AV1 film grain synthesis. 'Off' is recommended for clean animation; 'Auto' estimates per-scene noise for live-action film; 'Fixed' uses a constant level.");
-                            match film_grain_idx {
-                                0 => self.film_grain_mode = FilmGrainMode::Off,
-                                1 => self.film_grain_mode = FilmGrainMode::Auto,
-                                _ => self.film_grain_mode = FilmGrainMode::Fixed(self.film_grain_level as u32),
-                            }
-                            if matches!(self.film_grain_mode, FilmGrainMode::Fixed(_)) {
-                                r.add(egui::DragValue::new(&mut self.film_grain_level).range(1..=35))
-                                    .on_hover_text("Constant film-grain level (1-35) used in Fixed mode.");
-                            }
-                        });
-                        g.horizontal(|r| {
-                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                            r.add_sized(egui::Vec2::new(TARGET_CELL_W, 26.0), egui::Checkbox::new(&mut self.floor_enabled, "Min bitrate"))
-                                .on_hover_text("Enforce a minimum bitrate as a percentage of the source video's bitrate. Helpful for dark or low-motion scenes.");
-                            r.add_enabled(self.floor_enabled, egui::Slider::new(&mut self.floor_pct, 10.0..=100.0)
-                                .format(egui::ValueFormat::default().suffix("%").max_decimals(0)))
-                                .on_hover_text("Minimum bitrate as a percentage of the source video's bitrate (10-100%).");
-                        });
-                        g.end_row();
                     });
                 });
-                    });
-                    mk_frame().show(&mut cols[1], |fo| {
-                fo.set_min_height(80.0);
-                fo.vertical(|fo| {
-                    fo.horizontal(|t| { t.label(RichText::new("OUTPUT & PERFORMANCE").strong().color(accent)); });
-                    fo.add_space(2.0);
-                    // Align the grid from the left and spread its columns into the spare card
-                    // width (clamped) instead of leaving one wide empty gap in the middle.
-                    let col_gap = ((card_inner_w - OUTPUT_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
-                    egui::Grid::new("out_grid").num_columns(3).spacing(egui::vec2(col_gap, 6.0)).min_row_height(26.0).show(fo, |g| {
-                        g.horizontal(|r| {
-                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                            label_cell(r, OUTPUT_LABEL_W, "Format");
-                            let old_fmt = self.format_idx;
-                            egui::ComboBox::from_id_salt("Format")
-                                .show_index(r, &mut self.format_idx, CONTAINERS.len(), |i| RichText::new(CONTAINERS[i]))
-                                .on_hover_text("Output container. 'Original' preserves the source extension; 'mkv' is recommended when the source has AC3/DTS/ASS/PGS streams that MP4 cannot store natively.");
-                            if self.format_idx != old_fmt && self.output_is_auto {
-                                self.sync_outputs_to_format();
-                            }
-                        });
-                        g.horizontal(|r| {
-                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                            label_cell(r, OUTPUT_LABEL_W, "Encoder");
-                            // Mark the entries this ffmpeg build does not support so an
-                            // unavailable selection is visible before launch instead of
-                            // falling back silently at runtime.
-                            let enc_detected: Vec<bool> = encs.iter()
-                                .map(|e| self.available_encoders.iter().any(|a| a == e.name))
-                                .collect();
-                            egui::ComboBox::from_id_salt("Encoder")
-                                // Strictly 135 px closed button: the "(SW)" labels are short
-                                // enough ("SVT-AV1 (SW)" ~130 px) that the selected entry
-                                // never truncates, while Audio / Workers keep plenty of
-                                // breathing room inside the OUTPUT & PERFORMANCE card even at
-                                // 140% DPI scaling. width() caps the button and
-                                // wrap_mode(Truncate) clips the selected label instead of
-                                // letting it grow the button. The open popup still expands to
-                                // the full label width (egui renders menu labels with wrap
-                                // Extend), keeping the "(not detected)" suffix and grey
-                                // styling legible; the hover tooltip always carries the full
-                                // selected label.
-                                .width(135.0)
-                                .wrap_mode(egui::TextWrapMode::Truncate)
-                                .show_index(r, &mut self.encoder_idx, encs.len(), |i| {
-                                    let text = encoder_entry_label(encs[i].label, enc_detected[i]);
-                                    if enc_detected[i] {
-                                        RichText::new(text)
-                                    } else {
-                                        RichText::new(text).color(Color32::from_rgb(140, 140, 140))
+                h.add_space(PANEL_GAP);
+                h.horizontal(|rh| {
+                    rh.set_width(right_outer);
+                    mk_frame().show(rh, |fo| {
+                        fo.set_min_height(CARD_INNER_H);
+                        fo.spacing_mut().slider_width = SLIDER_W;
+                        fo.vertical(|fo| {
+                            fo.horizontal(|t| { t.label(RichText::new("FILE DEFAULTS").strong().color(accent)); });
+                            fo.add_space(2.0);
+                            // Per-file defaults: every queued item inherits these values, and
+                            // each item's "Options…" menu can override them individually.
+                            // Align the grid from the left and spread its columns into the
+                            // spare card width (clamped).
+                            let col_gap = ((right_inner - FILE_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
+                            egui::Grid::new("file_defaults_grid").num_columns(4).spacing(egui::vec2(col_gap, 6.0)).min_row_height(26.0).show(fo, |g| {
+                                // Row 1, col 1: Format.
+                                g.horizontal(|r| {
+                                    r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                                    label_cell(r, OUTPUT_LABEL_W, "Format");
+                                    let old_fmt = self.format_idx;
+                                    egui::ComboBox::from_id_salt("Format")
+                                        .width(76.0)
+                                        .wrap_mode(egui::TextWrapMode::Truncate)
+                                        .show_index(r, &mut self.format_idx, CONTAINERS.len(), |i| RichText::new(CONTAINERS[i]))
+                                        .on_hover_text("Output container. 'Original' preserves the source extension; 'mkv' is recommended when the source has AC3/DTS/ASS/PGS streams that MP4 cannot store natively.");
+                                    if self.format_idx != old_fmt && self.output_is_auto {
+                                        self.sync_outputs_to_format();
                                     }
-                                })
-                                .on_hover_text(format!(
-                                    "Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient. Entries marked '(not detected)' are missing from this ffmpeg build.\nSelected: {}",
-                                    encoder_entry_label(encs[self.encoder_idx].label, enc_detected[self.encoder_idx])
-                                ));
+                                });
+                                // Row 1, col 2: Target. The fixed TARGET_CELL_W label cell keeps
+                                // this slider aligned with the Min bitrate slider on row 2.
+                                g.horizontal(|r| {
+                                    r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                                    label_cell(r, TARGET_CELL_W, "Target");
+                                    r.add(egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1))
+                                        .on_hover_text("Quality score target to enforce per scene chunk; the encoder raises CRF until both mean and p5 worst-frame scores reach it.");
+                                    r.label(RichText::new(tier_label(self.target_quality)).weak());
+                                });
+                                // Row 1, col 3: Tracks, directly above Film grain. Stream
+                                // selection for the loaded source; the menu stays open while its
+                                // checkboxes are toggled. Quick language toggles are added above
+                                // only when several distinct queue files exist.
+                                g.horizontal(|r| {
+                                    r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                                    label_cell(r, QUALITY_LABEL_W, "Tracks");
+                                    let multi = self.queue.lock().unwrap().len() > 1;
+                                    let tracks_label = tracks_button_label(&self.track_filter, &self.source_track_selection, multi);
+                                    // Fixed 96×24 child (same width as the FilmGrain combo
+                                    // directly below) keeps the button cell width stable.
+                                    let rect = egui::Rect::from_min_size(r.cursor().min, egui::vec2(96.0, 24.0));
+                                    let mut child = r.new_child(egui::UiBuilder::new().max_rect(rect));
+                                    let trk_resp = child.menu_button(tracks_label, |ui| {
+                                        if multi {
+                                            // Quick language toggles: languages discovered from
+                                            // the source and from probed queue items, plus any
+                                            // stored filter token, edit the global track filter.
+                                            let mut lang_list: Vec<String> = self.discovered_languages.clone();
+                                            for l in &self.track_filter.langs {
+                                                if !lang_list.contains(l) { lang_list.push(l.clone()); }
+                                            }
+                                            lang_list.sort();
+                                            draw_language_filter_menu(ui, &mut self.track_filter, &lang_list);
+                                            ui.add_space(4.0);
+                                            ui.separator();
+                                        }
+                                        match self.source_probe.clone() {
+                                            None => {
+                                                ui.label(RichText::new("No probed source yet.\nLoad a source file to pick its streams.").small().weak());
+                                            }
+                                            Some(pi) => {
+                                                let (new_sel, reset) = draw_stream_selection_menu(ui, &pi, &self.source_track_selection);
+                                                if let Some(ns) = new_sel { self.source_track_selection = Some(ns); }
+                                                if reset {
+                                                    self.source_track_selection = None;
+                                                    self.track_filter = tracks::TrackFilter::default();
+                                                }
+                                            }
+                                        }
+                                    });
+                                    trk_resp.response.on_hover_text("Which audio / subtitle streams and sidecar files to keep in the output, plus chapters and attachments. 'Keep all' preserves the historical behaviour; otherwise only streams whose language matches the checked tags are kept.");
+                                });
+                                // Row 1, col 4: Audio.
+                                g.horizontal(|r| {
+                                    r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                                    label_cell(r, OUTPUT_LABEL_W, "Audio");
+                                    egui::ComboBox::from_id_salt("Audio")
+                                        .width(76.0)
+                                        .wrap_mode(egui::TextWrapMode::Truncate)
+                                        .show_index(r, &mut self.audio_codec_idx, AUDIO_CODEC_OPTIONS.len(), |i| RichText::new(AUDIO_CODEC_OPTIONS[i]))
+                                        .on_hover_text("How the non-video stream is handled in the output: keep it as-is or re-encode to Opus at a fixed bitrate.");
+                                });
+                                g.end_row();
+                                // Row 2, col 1: Preset.
+                                g.horizontal(|r| {
+                                    r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                                    label_cell(r, OUTPUT_LABEL_W, "Preset");
+                                    let preset_labels = crate::config::PRESET_LABELS;
+                                    egui::ComboBox::from_id_salt("Preset")
+                                        .width(96.0)
+                                        .wrap_mode(egui::TextWrapMode::Truncate)
+                                        .show_index(r, &mut self.preset_idx, preset_labels.len(), |i| RichText::new(preset_labels[i]))
+                                        .on_hover_text("Encoding speed vs compression efficiency: 'Slow' gives the best compression and motion detail; 'Ultra Fast' encodes quickest with larger files.");
+                                });
+                                // Row 2, col 2: Min bitrate. The fixed TARGET_CELL_W checkbox cell
+                                // keeps the slider aligned pixel-for-pixel with the Target slider
+                                // above.
+                                g.horizontal(|r| {
+                                    r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                                    r.add_sized(egui::Vec2::new(TARGET_CELL_W, 26.0), egui::Checkbox::new(&mut self.floor_enabled, "Min bitrate"))
+                                        .on_hover_text("Enforce a minimum bitrate as a percentage of the source video's bitrate. Helpful for dark or low-motion scenes.");
+                                    r.add_enabled(self.floor_enabled, egui::Slider::new(&mut self.floor_pct, 10.0..=100.0)
+                                        .format(egui::ValueFormat::default().suffix("%").max_decimals(0)))
+                                        .on_hover_text("Minimum bitrate as a percentage of the source video's bitrate (10-100%).");
+                                });
+                                // Row 2, col 3: Film grain.
+                                g.horizontal(|r| {
+                                    r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                                    label_cell(r, QUALITY_LABEL_W, "Film grain");
+                                    let mut film_grain_idx = match &self.film_grain_mode {
+                                        FilmGrainMode::Off => 0,
+                                        FilmGrainMode::Auto => 1,
+                                        FilmGrainMode::Fixed(_) => 2,
+                                    };
+                                    let grain_labels = ["Off", "Auto (ISO)", "Fixed"];
+                                    egui::ComboBox::from_id_salt("FilmGrain")
+                                        .width(96.0)
+                                        .wrap_mode(egui::TextWrapMode::Truncate)
+                                        .show_index(r, &mut film_grain_idx, grain_labels.len(), |i| RichText::new(grain_labels[i]))
+                                        .on_hover_text("AV1 film grain synthesis. 'Off' is recommended for clean animation; 'Auto' estimates per-scene noise for live-action film; 'Fixed' uses a constant level.");
+                                    match film_grain_idx {
+                                        0 => self.film_grain_mode = FilmGrainMode::Off,
+                                        1 => self.film_grain_mode = FilmGrainMode::Auto,
+                                        _ => self.film_grain_mode = FilmGrainMode::Fixed(self.film_grain_level as u32),
+                                    }
+                                    if matches!(self.film_grain_mode, FilmGrainMode::Fixed(_)) {
+                                        r.add(egui::DragValue::new(&mut self.film_grain_level).range(1..=35))
+                                            .on_hover_text("Constant film-grain level (1-35) used in Fixed mode.");
+                                    }
+                                });
+                                // Row 2, col 4: 3D.
+                                g.horizontal(|r| {
+                                    r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                                    label_cell(r, OUTPUT_LABEL_W, "3D");
+                                    egui::ComboBox::from_id_salt("Stereo3d")
+                                        .width(76.0)
+                                        .wrap_mode(egui::TextWrapMode::Truncate)
+                                        .show_index(r, &mut self.stereo_3d_idx, stereo3d::STEREO_3D_LABELS.len(), |i| RichText::new(stereo3d::STEREO_3D_LABELS[i]))
+                                        .on_hover_text("3D stereoscopy. 'Auto' detects Side-by-Side / Top-and-Bottom packing from container tags, frame-packing side data or filename tokens and propagates stereo metadata so 3D TVs and VR players switch to 3D mode automatically.");
+                                });
+                                g.end_row();
+                            });
                         });
-                        g.horizontal(|r| {
-                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                            label_cell(r, OUTPUT_LABEL_W, "Audio");
-                            egui::ComboBox::from_id_salt("Audio")
-                                .show_index(r, &mut self.audio_codec_idx, AUDIO_CODEC_OPTIONS.len(), |i| RichText::new(AUDIO_CODEC_OPTIONS[i]))
-                                .on_hover_text("How the non-video stream is handled in the output: keep it as-is or re-encode to Opus at a fixed bitrate.");
-                        });
-                        g.end_row();
-                        // The 3D Mode dropdown occupies the slot directly beneath the
-                        // Format/Encoder/Audio block (second row, first column), keeping
-                        // the card a clean label/control grid without an empty gap row.
-                        g.horizontal(|r| {
-                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                            label_cell(r, OUTPUT_LABEL_W, "3D Mode");
-                            egui::ComboBox::from_id_salt("Stereo3d")
-                                .show_index(r, &mut self.stereo_3d_idx, stereo3d::STEREO_3D_LABELS.len(), |i| RichText::new(stereo3d::STEREO_3D_LABELS[i]))
-                                .on_hover_text("3D stereoscopy. 'Auto' detects Side-by-Side / Top-and-Bottom packing from container tags, frame-packing side data or filename tokens and propagates stereo metadata so 3D TVs and VR players switch to 3D mode automatically.");
-                        });
-                        g.horizontal(|r| {
-                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                            label_cell(r, OUTPUT_LABEL_W, "Preset");
-                            let preset_labels = crate::config::PRESET_LABELS;
-                            egui::ComboBox::from_id_salt("Preset")
-                                .show_index(r, &mut self.preset_idx, preset_labels.len(), |i| RichText::new(preset_labels[i]))
-                                .on_hover_text("Encoding speed vs compression efficiency: 'Slow' gives the best compression and motion detail; 'Ultra Fast' encodes quickest with larger files.");
-                        });
-                        g.horizontal(|r| {
-                            r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                            label_cell(r, OUTPUT_LABEL_W, "Workers");
-                            let worker_labels = ["Auto", "1", "2", "3", "4", "6", "8"];
-                            let mut worker_idx = WORKER_OPTIONS.iter().position(|&w| w == self.workers).unwrap_or(0);
-                            let old_worker_idx = worker_idx;
-                            egui::ComboBox::from_id_salt("Workers")
-                                .show_index(r, &mut worker_idx, WORKER_OPTIONS.len(), |i| RichText::new(worker_labels[i]))
-                                .on_hover_text("Parallel chunk workers. 'Auto' picks the optimal count based on CPU threads and video resolution (1080p vs 4K).");
-                            if worker_idx != old_worker_idx {
-                                self.workers = WORKER_OPTIONS[worker_idx];
-                            }
-                        });
-                        g.end_row();
-                    });
-                });
                     });
                 });
             });
         };
-        // Centre the pair on wide screens; flush with the content width otherwise.
-        if avail > MAX_GROUP_W {
-            s.vertical_centered(|ui| {
-                ui.set_width(MAX_GROUP_W);
-                draw_cards(ui);
-            });
-        } else {
-            draw_cards(s);
-        }
+        // The pair spans [side_pad, side_pad + group_w] — flush with the right edge of the
+        // Source/Output, Queue, progress bar and console rows whenever the window is at or
+        // below MAX_GROUP_W, and centred otherwise. The 6 px space keeps the cards from
+        // crowding the Output file row above.
+        s.add_space(6.0);
+        draw_cards(s);
         });
     }
 
@@ -2118,6 +2786,27 @@ impl Av1App {
                                     save_queue_state(&q);
                                     h.ctx().request_repaint();
                                 }
+                                // Per-file "Options…" panel (Pending items only): toggles a
+                                // persistent, auto-sized window (rendered in ChunkEncoderApp::ui)
+                                // so picking a nested ComboBox entry never auto-closes it. Shows
+                                // "Options*" once anything is overridden.
+                                let opts_pending = matches!(it.status, QueueStatus::Pending);
+                                let opts_active = options_active(&it);
+                                let opts_label = if opts_active { "Options*" } else { "Options…" };
+                                let opts_tip = if opts_active {
+                                    format!("Per-file overrides active ({}). Click to review or reset them.", options_summary(&it))
+                                } else {
+                                    "Per-file options: override this item's Format / Preset / Film grain / Audio / 3D defaults and pick its exact audio, subtitle, sidecar, chapter and attachment streams. Unset values inherit the GLOBAL ENGINE settings.".to_string()
+                                };
+                                if opts_pending {
+                                    let path = it.input_path.clone();
+                                    let is_open = self.open_options_item.as_deref() == Some(path.as_path());
+                                    if h.button(RichText::new(opts_label).small()).on_hover_text(opts_tip).clicked() {
+                                        self.open_options_item = if is_open { None } else { Some(path) };
+                                    }
+                                } else {
+                                    h.add_enabled(false, egui::Button::new(RichText::new(opts_label).small())).on_hover_text(opts_tip);
+                                }
                                 if let Some(msg) = match &it.status {
                                     QueueStatus::Done(m) => Some(m.clone()),
                                     QueueStatus::Failed(m) => Some(m.clone()),
@@ -2137,6 +2826,197 @@ impl Av1App {
         });
     }
 
+    /// Per-item "Options…" window: override any FILE DEFAULTS value for this queued item and
+    /// pick its exact stream selection. Overrides left unset stay None (they inherit the
+    /// GLOBAL ENGINE values). The stream list is probed on a background thread the first time
+    /// the window opens, so dropping a folder of many files never blocks the UI.
+    fn draw_item_options(&mut self, ui: &mut egui::Ui, path: &std::path::Path) {
+        // Effective current values (override ?? global); the clone keeps the queue lock from
+        // being held across widget calls.
+        let (fmt_idx, preset_idx, grain, audio_idx, stereo_idx) = {
+            let q = self.queue.lock().unwrap();
+            match q.iter().find(|it| it.input_path == path) {
+                None => {
+                    ui.label(RichText::new("Item removed from the queue.").small());
+                    return;
+                }
+                Some(it) => (
+                    it.format_override.unwrap_or(self.format_idx),
+                    it.preset_override.unwrap_or(self.preset_idx),
+                    it.film_grain_override.as_ref().map(|(m, l)| (m.clone(), *l)).unwrap_or((self.film_grain_mode, self.film_grain_level)),
+                    it.audio_codec_override.unwrap_or(self.audio_codec_idx),
+                    match it.stereo_3d_override {
+                        Some(stereo3d::Stereo3dSetting::Auto) => 0,
+                        Some(stereo3d::Stereo3dSetting::Off) => 1,
+                        Some(stereo3d::Stereo3dSetting::Sbs) => 2,
+                        Some(stereo3d::Stereo3dSetting::Tab) => 3,
+                        None => self.stereo_3d_idx,
+                    },
+                ),
+            }
+        };
+        let (grain_mode, grain_level) = grain;
+        ui.set_min_width(240.0);
+        ui.strong("Encoding defaults");
+        ui.add_space(2.0);
+        // Effective-current selections; the change handlers run after the grid so every
+        // widget has settled. Format changes also re-derive this item's output path.
+        let mut fmt_sel = fmt_idx;
+        let mut pre_sel = preset_idx;
+        let old_fg_idx = match grain_mode {
+            FilmGrainMode::Off => 0,
+            FilmGrainMode::Auto => 1,
+            FilmGrainMode::Fixed(_) => 2,
+        };
+        let mut fg_idx = old_fg_idx;
+        let mut fg_level = grain_level;
+        let mut au_sel = audio_idx;
+        let mut st_sel = stereo_idx;
+        // Two-column grid: right-aligned label in col 1, uniform 110 px combo in col 2.
+        // 10-bit is not here: it is a session-level GLOBAL ENGINE setting.
+        egui::Grid::new("item_options_grid")
+            .num_columns(2)
+            .spacing(egui::vec2(6.0, 4.0))
+            .show(ui, |g| {
+                let label = |r: &mut egui::Ui, t: &str| {
+                    r.add_sized(egui::Vec2::new(QUALITY_LABEL_W, 20.0), egui::Label::new(RichText::new(t).small()).halign(Align::RIGHT));
+                };
+                g.horizontal(|r| label(r, "Format"));
+                g.horizontal(|r| {
+                    egui::ComboBox::from_id_salt("io_fmt")
+                        .width(110.0)
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .show_index(r, &mut fmt_sel, CONTAINERS.len(), |i| RichText::new(CONTAINERS[i]));
+                });
+                g.end_row();
+                g.horizontal(|r| label(r, "Preset"));
+                g.horizontal(|r| {
+                    let labels = crate::config::PRESET_LABELS;
+                    egui::ComboBox::from_id_salt("io_preset")
+                        .width(110.0)
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .show_index(r, &mut pre_sel, labels.len(), |i| RichText::new(labels[i]));
+                });
+                g.end_row();
+                // Film grain (+ Fixed level DragValue beside the combo).
+                g.horizontal(|r| label(r, "Film grain"));
+                g.horizontal(|r| {
+                    let labels = ["Off", "Auto (ISO)", "Fixed"];
+                    egui::ComboBox::from_id_salt("io_grain")
+                        .width(110.0)
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .show_index(r, &mut fg_idx, labels.len(), |i| RichText::new(labels[i]));
+                    if fg_idx == 2 {
+                        r.add(egui::DragValue::new(&mut fg_level).range(1..=35));
+                    }
+                });
+                g.end_row();
+                g.horizontal(|r| label(r, "Audio"));
+                g.horizontal(|r| {
+                    egui::ComboBox::from_id_salt("io_audio")
+                        .width(110.0)
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .show_index(r, &mut au_sel, AUDIO_CODEC_OPTIONS.len(), |i| RichText::new(AUDIO_CODEC_OPTIONS[i]));
+                });
+                g.end_row();
+                g.horizontal(|r| label(r, "3D"));
+                g.horizontal(|r| {
+                    egui::ComboBox::from_id_salt("io_3d")
+                        .width(110.0)
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .show_index(r, &mut st_sel, stereo3d::STEREO_3D_LABELS.len(), |i| RichText::new(stereo3d::STEREO_3D_LABELS[i]));
+                });
+                g.end_row();
+            });
+        if fmt_sel != fmt_idx {
+            let mut q = self.queue.lock().unwrap();
+            if let Some(it) = q.iter_mut().find(|x| x.input_path == path) {
+                it.format_override = Some(fmt_sel);
+                it.output_path = item_output_path(it, self.format_idx, self.add_av1_suffix, &self.batch_output_dir);
+            }
+            save_queue_state(&q);
+        }
+        if pre_sel != preset_idx {
+            let mut q = self.queue.lock().unwrap();
+            if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.preset_override = Some(pre_sel); }
+            save_queue_state(&q);
+        }
+        if fg_idx != old_fg_idx || (fg_idx == 2 && fg_level != grain_level) {
+            let mode = match fg_idx {
+                0 => FilmGrainMode::Off,
+                1 => FilmGrainMode::Auto,
+                _ => FilmGrainMode::Fixed(fg_level as u32),
+            };
+            let mut q = self.queue.lock().unwrap();
+            if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.film_grain_override = Some((mode, fg_level)); }
+            save_queue_state(&q);
+        }
+        if au_sel != audio_idx {
+            let mut q = self.queue.lock().unwrap();
+            if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.audio_codec_override = Some(au_sel); }
+            save_queue_state(&q);
+        }
+        if st_sel != stereo_idx {
+            let setting = match st_sel {
+                1 => stereo3d::Stereo3dSetting::Off,
+                2 => stereo3d::Stereo3dSetting::Sbs,
+                3 => stereo3d::Stereo3dSetting::Tab,
+                _ => stereo3d::Stereo3dSetting::Auto,
+            };
+            let mut q = self.queue.lock().unwrap();
+            if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.stereo_3d_override = Some(setting); }
+            save_queue_state(&q);
+        }
+        // Stream selection (probed lazily on first open): the same shared section is used by
+        // the GLOBAL ENGINE → Tracks menu.
+        ui.add_space(4.0);
+        ui.separator();
+        ui.strong("Streams");
+        let probe = self.track_probe_cache.get(path).cloned();
+        let probing = self.track_probe_rx.as_ref().map(|(p, _)| p == path).unwrap_or(false);
+        if probe.is_none() && !probing {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let p = path.to_path_buf();
+            let log = Arc::clone(&self.shared_log);
+            std::thread::spawn(move || {
+                let item = tracks::probe_item(&p, &log, None, None);
+                let _ = tx.send(item);
+            });
+            self.track_probe_rx = Some((path.to_path_buf(), rx));
+        }
+        let mut reset_all = false;
+        if let Some(pi) = probe {
+            let current = self.queue.lock().unwrap()
+                .iter().find(|x| x.input_path == path)
+                .and_then(|x| x.track_selection.clone());
+            let (new_sel, reset) = draw_stream_selection_menu(ui, &pi, &current);
+            if let Some(ns) = new_sel {
+                let mut q = self.queue.lock().unwrap();
+                if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.track_selection = Some(ns); }
+                save_queue_state(&q);
+            }
+            reset_all = reset;
+        } else {
+            ui.horizontal(|r| { r.spinner(); r.label(RichText::new(" Detecting streams…").small()); });
+            ui.ctx().request_repaint();
+        }
+        // "Reset to defaults" clears every override of this item (streams included).
+        if reset_all {
+            let mut q = self.queue.lock().unwrap();
+            if let Some(it) = q.iter_mut().find(|x| x.input_path == path) {
+                it.target_override = None;
+                it.format_override = None;
+                it.preset_override = None;
+                it.film_grain_override = None;
+                it.ten_bit_override = None;
+                it.audio_codec_override = None;
+                it.stereo_3d_override = None;
+                it.track_selection = None;
+                it.output_path = item_output_path(it, self.format_idx, self.add_av1_suffix, &self.batch_output_dir);
+            }
+            save_queue_state(&q);
+        }
+    }
     fn draw_progress_bar(&mut self, s: &mut Ui) {
         // Read live progress without blocking: fall back to the last cached snapshot when the
         // worker thread briefly holds the progress mutex so the UI stays responsive at 100% CPU.
@@ -2192,6 +3072,8 @@ impl Av1App {
             // The default fill (selection bg_fill) has weak contrast on the light background, so
             // use an explicit amber fill matching the primary action button in both themes.
             let resp = h.add(egui::ProgressBar::new(frac)
+                // Keep the bar strictly inside the right margin at every window width.
+                .desired_width(h.available_width())
                 .fill(if frac > 0.0 {
                     if self.theme_dark {
                         Color32::from_rgb(230, 126, 34)
@@ -2493,7 +3375,8 @@ fn run_queue_worker(
     encoder_name: String,
     target_quality: f64,
     min_bitrate_fraction: f64,
-    grain: crate::chunk_encode::FilmGrainMode,
+    grain_mode: crate::chunk_encode::FilmGrainMode,
+    grain_level: usize,
     ten_bit: bool,
     backend: quality::MetricBackend,
     metric_label: String,
@@ -2504,10 +3387,13 @@ fn run_queue_worker(
     save_log: bool,
     seek_lookback_s: f64,
     stop_after_current: Arc<AtomicBool>,
-    audio_codec: &str,
-    audio_bitrate: u32,
+    audio_codec_idx: usize,
     stereo_3d: stereo3d::Stereo3dSetting,
     bd_playlist: Option<u32>,
+    fmt_idx: usize,
+    add_suffix: bool,
+    batch_dir: Option<PathBuf>,
+    track_filter: tracks::TrackFilter,
 ) {
     loop {
         // Pick the next pending item (FIFO order), if any.
@@ -2516,7 +3402,7 @@ fn run_queue_worker(
             q.iter().position(|it| matches!(it.status, QueueStatus::Pending))
         };
         let Some(idx) = idx else { break };
-        let (input, output, item_target) = {
+        let (input, output, item_target, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks) = {
             let mut q = queue.lock().unwrap();
             let it = match q.get_mut(idx) {
                 Some(it) => it,
@@ -2539,17 +3425,30 @@ fn run_queue_worker(
                 continue;
             }
             it.status = QueueStatus::Running;
+            // Resolve every per-file override against the global settings BEFORE launching, so
+            // the workflow receives this item's effective configuration (same pattern as the
+            // per-item target VMAF override).
+            let item_target = effective_target(it, target_quality as f32);
+            let item_grain = effective_grain(it, &grain_mode, grain_level);
+            let item_ten_bit = effective_ten_bit(it, ten_bit);
+            let item_preset = effective_preset(it, preset_idx);
+            let item_audio = audio_codec_args(effective_audio_idx(it, audio_codec_idx));
+            let item_stereo = effective_stereo3d(it, stereo_3d);
+            let item_tracks = it.track_selection.clone();
+            if it.format_override.is_some() {
+                // Defensive re-derivation: the UI already recomputes output_path when the
+                // override changes; honour it here too so a stale path can never leak.
+                it.output_path = item_output_path(it, fmt_idx, add_suffix, &batch_dir);
+            }
             let input = it.input_path.to_string_lossy().into_owned();
             let output = it.output_path.to_string_lossy().into_owned();
-            // Per-item target VMAF override wins over the global setting for this job.
-            let item_target = effective_target(it, target_quality as f32);
             save_queue_state(&q);
-            (input, output, item_target)
+            (input, output, item_target, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks)
         };
         let res = engine::run_workflow(
-            &input, &output, &encoder_name, item_target, min_bitrate_fraction, grain, ten_bit, backend,
-            &log, Arc::clone(&progress), workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s,
-            audio_codec, audio_bitrate, stereo_3d, bd_playlist,
+            &input, &output, &encoder_name, item_target, min_bitrate_fraction, item_grain, item_ten_bit, backend,
+            &log, Arc::clone(&progress), workers, item_preset, Some(&cancelled), Some(&reg), seek_lookback_s,
+            item_audio.0, item_audio.1, item_stereo, bd_playlist, &track_filter, item_tracks.as_ref(),
         );
         // Persist this job's complete log next to its output file when the option is enabled.
         if save_log { crate::ffmpeg::save_job_log(&log, &output); }
@@ -2943,7 +3842,7 @@ fn fmt_secs(s: f64) -> String {
 /// Build the human-readable `--dry-run` plan for one input file: source probing, 3D SBS/TAB
 /// and MVC detection, external .srt/audio discovery, encoder availability and the disk
 /// pre-flight — everything the real job would inspect, minus the encoding itself.
-fn dry_run_plan(app: &Av1App, input: &std::path::Path, output: &std::path::Path) -> String {
+fn dry_run_plan(app: &ChunkEncoderApp, input: &std::path::Path, output: &std::path::Path) -> String {
     let log = &app.shared_log;
     let mut s = String::new();
     s.push_str(&format!("=== DRY RUN: {} ===\n", input.display()));
@@ -3088,7 +3987,7 @@ fn run_cli(args: &[String]) -> i32 {
 
     // Build the app: loads settings.json + queue_state.json next to the executable.
     let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
-    let mut app = Av1App::new(&ctx);
+    let mut app = ChunkEncoderApp::new(&ctx);
     // The startup encoder/metric probes run on a background thread: wait for them here so
     // their [ENCODERS] / "Detected quality metric" lines are in the store before we print,
     // and so the availability detection is ready before any CLI override is validated.
@@ -3214,6 +4113,7 @@ fn run_cli(args: &[String]) -> i32 {
             quality_mean: None,
             quality_p5: None,
             target_override: None,
+            ..Default::default()
         });
         app.persist_queue();
     } else {
@@ -3358,7 +4258,12 @@ fn main() -> eframe::Result {
         native_options.renderer = eframe::Renderer::Glow;
     }
     let app_title = format!("ChunkEncoder {}", display_version());
-    let result = eframe::run_native(app_title.as_str(), native_options, Box::new(|cc| Ok(Box::new(Av1App::new(cc)))));
+    let result = eframe::run_native(app_title.as_str(), native_options, Box::new(|cc| {
+        let mut app = ChunkEncoderApp::new(cc);
+        // Screenshot mode (CHUNKENCODER_SHOT) seeds a demo state before the first frame.
+        app.apply_shot_mode();
+        Ok(Box::new(app))
+    }));
     // On Linux/WSLg, closing the window (or a compositor broken pipe during teardown) surfaces as a
     // winit event-loop error rather than a clean return. Treat it as normal shutdown instead of a
     // spurious failure so the app exits with status 0.
@@ -3373,48 +4278,6 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn encoder_combo_is_strictly_135px_and_audio_fits_the_card() {
-        // Reproduce the real OUTPUT & PERFORMANCE row with the real constants: the closed
-        // Encoder button must be exactly 135 pt — wide enough for the shortened
-        // "SVT-AV1 (SW)" label with no truncation — so the Audio column never overflows
-        // the card, even with the longest "(not detected)" label selected.
-        let ctx = egui::Context::default();
-        let mut idx = 6usize; // D3D12VA (GPU) — the longest catalogue label, not detected
-        let mut audio_idx = 0usize;
-        let mut btn_w = f32::NAN;
-        let mut audio_right = f32::NAN;
-        // The first grid frame is a hidden sizing pass; assert on the settled second frame.
-        for _ in 0..2 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let card_inner = 640.0f32; // realistic OUTPUT card inner width at min window
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(card_inner, 60.0))),
-                );
-                egui::Grid::new("enc_width_grid").num_columns(3).spacing(egui::vec2(GRID_GAP_MIN, 6.0)).min_row_height(26.0).show(&mut child, |g| {
-                    g.horizontal(|r| {
-                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Encoder"));
-                        let resp = egui::ComboBox::from_id_salt("enc_width_test")
-                            .width(135.0)
-                            .wrap_mode(egui::TextWrapMode::Truncate)
-                            .show_index(r, &mut idx, 10, |i| {
-                                egui::RichText::new(super::encoder_entry_label("D3D12VA (GPU)", i != 3))
-                            });
-                        btn_w = resp.rect.width();
-                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Audio"));
-                        let aresp = egui::ComboBox::from_id_salt("enc_width_audio")
-                            .show_index(r, &mut audio_idx, 3, |i| egui::RichText::new(super::AUDIO_CODEC_OPTIONS[i]));
-                        audio_right = aresp.rect.max.x;
-                    });
-                    g.end_row();
-                });
-            });
-        }
-        assert!((btn_w - 135.0).abs() < 0.75, "closed Encoder button must be strictly 135 px, got {}", btn_w);
-        assert!(audio_right <= 640.0, "Audio column overflows the card: right={}", audio_right);
-    }
 
     #[test]
     fn encoder_summary_lines_render_green_and_muted_gray() {
@@ -3479,6 +4342,7 @@ mod tests {
             input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(), rel_subpath: None,
             status: super::QueueStatus::Pending, quality_mean: None, quality_p5: None,
             target_override: Some(95.0),
+            ..Default::default()
         };
         assert_eq!(super::effective_target(&item, 94.0), 95.0);
         item.target_override = None;
@@ -3492,11 +4356,23 @@ mod tests {
                 input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(), rel_subpath: None,
                 status: super::QueueStatus::Pending, quality_mean: None, quality_p5: None,
                 target_override: Some(95.0),
+                format_override: Some(2),
+                preset_override: Some(5),
+                film_grain_override: Some((FilmGrainMode::Fixed(12), 12)),
+                ten_bit_override: Some(false),
+                audio_codec_override: Some(1),
+                stereo_3d_override: Some(stereo3d::Stereo3dSetting::Tab),
+                track_selection: Some(tracks::TrackSelection {
+                    audio: Some(vec![0, 2]), subs: Some(vec![]), ext_subs: Some(vec![1]),
+                    ext_audio: None, chapters: Some(false), attachments: Some(true),
+                }),
+                ..Default::default()
             },
             super::QueueItem {
                 input_path: "b.mkv".into(), output_path: "b.av1.mkv".into(), rel_subpath: None,
                 status: super::QueueStatus::Pending, quality_mean: None, quality_p5: None,
                 target_override: None,
+                ..Default::default()
             },
         ];
         super::save_queue_state(&items);
@@ -3504,7 +4380,74 @@ mod tests {
         assert_eq!(loaded.len(), 2, "both items must persist");
         assert_eq!(loaded[0].target_override, Some(95.0), "override must survive the roundtrip");
         assert_eq!(loaded[1].target_override, None, "absent override must stay None");
+        // Every new per-item override survives the roundtrip …
+        assert_eq!(loaded[0].format_override, Some(2));
+        assert_eq!(loaded[0].preset_override, Some(5));
+        assert_eq!(loaded[0].film_grain_override, Some((FilmGrainMode::Fixed(12), 12)));
+        assert_eq!(loaded[0].ten_bit_override, Some(false));
+        assert_eq!(loaded[0].audio_codec_override, Some(1));
+        assert_eq!(loaded[0].stereo_3d_override, Some(stereo3d::Stereo3dSetting::Tab));
+        let ts = loaded[0].track_selection.as_ref().expect("track selection must roundtrip");
+        assert_eq!(ts.audio, Some(vec![0, 2]));
+        assert_eq!(ts.subs, Some(vec![]));
+        assert_eq!(ts.ext_subs, Some(vec![1]));
+        assert_eq!(ts.ext_audio, None);
+        assert_eq!(ts.chapters, Some(false));
+        assert_eq!(ts.attachments, Some(true));
+        // … and an item written without them (legacy queue_state.json shape) loads all-None.
+        assert_eq!(loaded[1].format_override, None);
+        assert_eq!(loaded[1].preset_override, None);
+        assert_eq!(loaded[1].film_grain_override, None);
+        assert_eq!(loaded[1].ten_bit_override, None);
+        assert_eq!(loaded[1].audio_codec_override, None);
+        assert_eq!(loaded[1].stereo_3d_override, None);
+        assert_eq!(loaded[1].track_selection, None);
         let _ = std::fs::remove_file(crate::embed::exe_dir().join("queue_state.json"));
+    }
+
+    #[test]
+    fn effective_overrides_fall_back_to_globals() {
+        // Unset overrides inherit the global value; set overrides win.
+        let it = super::QueueItem::default();
+        assert_eq!(super::effective_preset(&it, 3), 3);
+        assert_eq!(super::effective_ten_bit(&it, true), true);
+        assert_eq!(super::effective_audio_idx(&it, 1), 1);
+        assert_eq!(super::effective_stereo3d(&it, stereo3d::Stereo3dSetting::Auto), stereo3d::Stereo3dSetting::Auto);
+        assert!(matches!(super::effective_grain(&it, &FilmGrainMode::Auto, 8), FilmGrainMode::Auto));
+        let mut it2 = super::QueueItem::default();
+        it2.preset_override = Some(5);
+        it2.ten_bit_override = Some(false);
+        it2.audio_codec_override = Some(2);
+        it2.stereo_3d_override = Some(stereo3d::Stereo3dSetting::Sbs);
+        it2.film_grain_override = Some((FilmGrainMode::Fixed(20), 20));
+        assert_eq!(super::effective_preset(&it2, 3), 5);
+        assert_eq!(super::effective_ten_bit(&it2, true), false);
+        assert_eq!(super::effective_audio_idx(&it2, 1), 2);
+        assert_eq!(super::effective_stereo3d(&it2, stereo3d::Stereo3dSetting::Auto), stereo3d::Stereo3dSetting::Sbs);
+        assert!(matches!(super::effective_grain(&it2, &FilmGrainMode::Auto, 8), FilmGrainMode::Fixed(20)));
+        // A global Fixed level materialises when there is no per-item override.
+        assert!(matches!(super::effective_grain(&it, &FilmGrainMode::Fixed(7), 7), FilmGrainMode::Fixed(7)));
+    }
+
+    #[test]
+    fn format_override_recomputes_output_path() {
+        // An item with format_override=Some(1) (mp4) gets a .mp4 output even when the global
+        // format is "Original" (0); without an override the passed global idx is used.
+        let dir = std::env::temp_dir().join("chunkenc_fmt_override_test");
+        std::fs::create_dir_all(&dir).ok();
+        let input = dir.join("movie.mkv");
+        let mut it = super::QueueItem {
+            input_path: input.clone(),
+            output_path: PathBuf::new(),
+            ..Default::default()
+        };
+        it.format_override = Some(1); // mp4
+        let out = super::item_output_path(&it, 0, false, &None);
+        assert_eq!(out.extension().and_then(|e| e.to_str()), Some("mp4"), "format_override must drive the output container: {out:?}");
+        it.format_override = None;
+        let out2 = super::item_output_path(&it, 0, false, &None);
+        assert_eq!(out2.extension().and_then(|e| e.to_str()), Some("mkv"), "Original must keep the source container: {out2:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3532,7 +4475,7 @@ mod tests {
     #[test]
     fn dry_run_plan_reports_settings_probes_and_disk_for_any_input() {
         let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let app = super::Av1App::new(&ctx);
+        let app = super::ChunkEncoderApp::new(&ctx);
         let dir = std::env::temp_dir().join(format!("chunkenc_dryrun_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3569,83 +4512,227 @@ mod tests {
 
     #[test]
     fn quality_grid_sliders_aligned_and_10bit_right_of_target() {
-        // The Target slider and the Min bitrate slider live in column 2 behind fixed-width cells
-        // (TARGET_CELL_W), so they must start at the same x; 10-bit sits in column 3, right of
-        // the Target cell, without overflowing the panel.
+        // FILE DEFAULTS 4-column grid, one cell per column (mirrors draw_controls): the Target
+        // slider (row 1, col 2) and the Min bitrate slider (row 2, col 2) sit behind fixed-width
+        // TARGET_CELL_W cells, so they must start at the same x; Tracks sits in col 3 above the
+        // Film grain combo; the Audio combo (row 1, col 4) and the 3D combo (row 2, col 4) must
+        // share the same x; nothing may overflow the card.
         let mut target = 94.0f32;
         let mut floor = 60.0f32;
-        let mut ten = false;
         let mut minb = false;
-        let mut metric_idx = 0usize;
+        let mut fmt_idx = 0usize;
+        let mut audio_idx = 0usize;
+        let mut pre_idx = 0usize;
+        let mut fg_idx = 2usize;
+        let mut td_idx = 0usize;
         let mut x_target = f32::NAN;
         let mut x_floor = f32::NAN;
-        let mut x_10bit = f32::NAN;
-        let mut right_target = f32::NAN;
-        let mut y_metric = f32::NAN;
-        let mut y_10bit = f32::NAN;
+        let mut right_target_slider = f32::NAN;
+        let mut x_tracks = f32::NAN;
+        let mut x_fg = f32::NAN;
+        let mut x_audio = f32::NAN;
+        let mut audio_right = f32::NAN;
+        let mut x_3d = f32::NAN;
         // The first grid frame is a hidden sizing pass, so run two frames and assert on the
         // second one's settled layout.
         let ctx = egui::Context::default();
         for _ in 0..2 {
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let card_inner = 824.0f32; // FILE DEFAULTS card inner width at the minimum window
                 let mut child = ui.new_child(
-                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 200.0))),
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(card_inner, 120.0))),
                 );
                 child.spacing_mut().slider_width = SLIDER_W;
-                egui::Grid::new("test_quality_grid").num_columns(3).spacing(egui::vec2(GRID_GAP_MIN, 6.0)).min_row_height(26.0).show(&mut child, |g| {
+                egui::Grid::new("test_file_defaults_grid").num_columns(4).spacing(egui::vec2(GRID_GAP_MIN, 6.0)).min_row_height(26.0).show(&mut child, |g| {
+                    // Row 1, col 1: Format.
                     g.horizontal(|r| {
                         r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                        r.add_sized(egui::Vec2::new(QUALITY_LABEL_W, 26.0), egui::Label::new("Metric"));
-                        let resp = egui::ComboBox::from_id_salt("test_metric")
-                            .show_index(r, &mut metric_idx, METRIC_LABELS.len(), |i| egui::RichText::new(METRIC_LABELS[i]));
-                        y_metric = resp.rect.center().y;
+                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Format"));
+                        egui::ComboBox::from_id_salt("test_fmt")
+                            .width(76.0).wrap_mode(egui::TextWrapMode::Truncate)
+                            .show_index(r, &mut fmt_idx, CONTAINERS.len(), |i| egui::RichText::new(CONTAINERS[i]));
                     });
+                    // Row 1, col 2: Target.
                     g.horizontal(|r| {
                         r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
                         r.add_sized(egui::Vec2::new(TARGET_CELL_W, 26.0), egui::Label::new("Target"));
                         let s = r.add(egui::Slider::new(&mut target, 70.0..=99.0).fixed_decimals(1));
                         x_target = s.rect.min.x;
-                        right_target = s.rect.max.x;
+                        right_target_slider = s.rect.max.x;
                         r.label(egui::RichText::new("High"));
                     });
-                    g.horizontal(|r| {
-                        r.with_layout(egui::Layout::left_to_right(egui::Align::Center), |w| {
-                            w.set_min_height(26.0);
-                            let resp = w.add(egui::Checkbox::new(&mut ten, "10-bit"));
-                            x_10bit = resp.rect.min.x;
-                            y_10bit = resp.rect.center().y;
-                        });
-                    });
-                    g.end_row();
+                    // Row 1, col 3: Tracks (the slot that replaced 10-bit; mirrors draw_controls).
                     g.horizontal(|r| {
                         r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
-                        r.add_sized(egui::Vec2::new(QUALITY_LABEL_W, 26.0), egui::Label::new("Film grain"));
+                        r.add_sized(egui::Vec2::new(QUALITY_LABEL_W, 26.0), egui::Label::new("Tracks"));
+                        let rect = egui::Rect::from_min_size(r.cursor().min, egui::vec2(96.0, 24.0));
+                        let mut child = r.new_child(egui::UiBuilder::new().max_rect(rect));
+                        let trk_resp = child.menu_button("All streams", |_ui| {});
+                        x_tracks = trk_resp.response.rect.min.x;
                     });
+                    // Row 1, col 4: Audio.
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Audio"));
+                        let aresp = egui::ComboBox::from_id_salt("test_audio")
+                            .width(76.0).wrap_mode(egui::TextWrapMode::Truncate)
+                            .show_index(r, &mut audio_idx, AUDIO_CODEC_OPTIONS.len(), |i| egui::RichText::new(AUDIO_CODEC_OPTIONS[i]));
+                        x_audio = aresp.rect.min.x;
+                        audio_right = aresp.rect.max.x;
+                    });
+                    g.end_row();
+                    // Row 2, col 1: Preset.
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Preset"));
+                        egui::ComboBox::from_id_salt("test_preset")
+                            .width(96.0).wrap_mode(egui::TextWrapMode::Truncate)
+                            .show_index(r, &mut pre_idx, crate::config::PRESET_LABELS.len(), |i| egui::RichText::new(crate::config::PRESET_LABELS[i]));
+                    });
+                    // Row 2, col 2: Min bitrate.
                     g.horizontal(|r| {
                         r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
                         r.add_sized(egui::Vec2::new(TARGET_CELL_W, 26.0), egui::Checkbox::new(&mut minb, "Min bitrate"));
                         let s = r.add(egui::Slider::new(&mut floor, 10.0..=100.0));
                         x_floor = s.rect.min.x;
                     });
+                    // Row 2, col 3: Film grain (layout mirror).
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(QUALITY_LABEL_W, 26.0), egui::Label::new("Film grain"));
+                        let fg_resp = egui::ComboBox::from_id_salt("test_fg")
+                            .width(96.0).wrap_mode(egui::TextWrapMode::Truncate)
+                            .show_index(r, &mut fg_idx, 3, |i| egui::RichText::new(["Off", "Auto (ISO)", "Fixed"][i]));
+                        x_fg = fg_resp.rect.min.x;
+                    });
+                    // Row 2, col 4: 3D.
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("3D"));
+                        let tres = egui::ComboBox::from_id_salt("test_3d")
+                            .width(76.0).wrap_mode(egui::TextWrapMode::Truncate)
+                            .show_index(r, &mut td_idx, stereo3d::STEREO_3D_LABELS.len(), |i| egui::RichText::new(stereo3d::STEREO_3D_LABELS[i]));
+                        x_3d = tres.rect.min.x;
+                    });
                     g.end_row();
                 });
             });
         }
         assert!((x_target - x_floor).abs() <= 1.0, "Target slider x={x_target} vs Min bitrate slider x={x_floor}");
-        assert!(x_10bit > right_target, "10-bit (x={x_10bit}) must sit right of the Target slider (ends {right_target})");
-        assert!((y_metric - y_10bit).abs() <= 1.0, "10-bit centre y={y_10bit} vs Metric cell centre y={y_metric}");
+        assert!(right_target_slider > 0.0, "Target slider was not placed");
+        assert!((x_tracks - x_fg).abs() <= 1.0, "Tracks control x={x_tracks} vs Film grain combo x={x_fg} must align (same column)");
+        assert!((x_audio - x_3d).abs() <= 1.0, "Audio combo x={x_audio} vs 3D combo x={x_3d} must align (same column)");
+        assert!(audio_right <= 824.0, "Audio column overflows the FILE DEFAULTS card: right={}", audio_right);
+    }
+
+    #[test]
+    fn encoder_combo_is_strictly_135px_and_session_row_fits_the_card() {
+        // Reproduce the real GLOBAL ENGINE grid with the real constants, one cell per column
+        // (mirrors draw_controls): the closed Encoder button must be exactly 135 pt — wide
+        // enough for the shortened "SVT-AV1 (SW)" label with no truncation — and both rows
+        // must share the same column x-positions without overflowing the card.
+        let ctx = egui::Context::default();
+        let mut idx = 6usize; // D3D12VA (GPU) — the longest catalogue label, not detected
+        let mut worker_idx = 0usize;
+        let mut metric_idx = 0usize;
+        let mut ten = false;
+        let mut btn_w = f32::NAN;
+        let mut x_enc = f32::NAN;
+        let mut x_metric = f32::NAN;
+        let mut x_workers = f32::NAN;
+        let mut workers_right = f32::NAN;
+        // The first grid frame is a hidden sizing pass; assert on the settled second frame.
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let card_inner = 347.0f32; // GLOBAL ENGINE card inner width at the minimum window
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(card_inner, 80.0))),
+                );
+                egui::Grid::new("enc_width_grid").num_columns(2).spacing(egui::vec2(GRID_GAP_MIN, 6.0)).min_row_height(26.0).show(&mut child, |g| {
+                    // Row 1, cell 1: Encoder.
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Encoder"));
+                        let resp = egui::ComboBox::from_id_salt("enc_width_test")
+                            .width(135.0)
+                            .wrap_mode(egui::TextWrapMode::Truncate)
+                            .show_index(r, &mut idx, 10, |i| {
+                                egui::RichText::new(super::encoder_entry_label("D3D12VA (GPU)", i != 3))
+                            });
+                        btn_w = resp.rect.width();
+                        x_enc = resp.rect.min.x;
+                    });
+                    // Row 1, cell 2: Workers.
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Workers"));
+                        let wresp = egui::ComboBox::from_id_salt("enc_width_workers")
+                            .width(82.0)
+                            .show_index(r, &mut worker_idx, super::WORKER_OPTIONS.len(), |i| {
+                                egui::RichText::new(["Auto", "1", "2", "3", "4", "6", "8"][i])
+                            });
+                        x_workers = wresp.rect.min.x;
+                        workers_right = wresp.rect.max.x;
+                    });
+                    g.end_row();
+                    // Row 2, cell 1: Metric.
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Metric"));
+                        let mresp = egui::ComboBox::from_id_salt("enc_width_metric")
+                            .width(135.0)
+                            .show_index(r, &mut metric_idx, 3, |i| {
+                                egui::RichText::new(["VMAF", "XPSNR", "SSIM"][i])
+                            });
+                        x_metric = mresp.rect.min.x;
+                    });
+                    // Row 2, cell 2: 10-bit (the session-level slot that replaced Tracks).
+                    // Empty label cell mirrors draw_controls (checkbox aligns under Workers).
+                    g.horizontal(|r| {
+                        r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
+                        r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new(""));
+                        r.add(egui::Checkbox::new(&mut ten, "10-bit"));
+                    });
+                    g.end_row();
+                });
+            });
+        }
+        assert!((btn_w - 135.0).abs() < 0.75, "closed Encoder button must be strictly 135 px, got {}", btn_w);
+        assert!((x_enc - x_metric).abs() <= 1.0, "Encoder combo x={x_enc} vs Metric combo x={x_metric} must align (same column)");
+        assert!(
+            (x_workers - x_enc - (OUTPUT_LABEL_W + CELL_SPACING_X + 135.0 + GRID_GAP_MIN)).abs() <= 2.0,
+            "Workers combo x={x_workers} must start one column after the Encoder combo x={x_enc}"
+        );
+        assert!(workers_right <= 347.0, "Workers column overflows the GLOBAL ENGINE card: right={}", workers_right);
     }
 
     #[test]
     fn panels_fit_at_min_window_width() {
-        // At the 1260px minimum window width both grids must fit inside their half-width cards
-        // even at the minimum column gap: the dynamic gap formula only ever adds space.
-        let avail = 1260.0 - 16.0; // CentralPanel default margins
-        let inner = ((avail - 8.0 - PANEL_GAP) / 2.0) - 2.0 * (CARD_MARGIN + 1.0); // borders + inner margins per side
-        let col_gap = ((inner - QUALITY_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
-        assert!(QUALITY_MIN_W + 2.0 * col_gap <= inner, "quality grid overflows: {} + 2*{col_gap} > {inner}", QUALITY_MIN_W);
-        let col_gap_o = ((inner - OUTPUT_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
-        assert!(OUTPUT_MIN_W + 2.0 * col_gap_o <= inner, "output grid overflows: {} + 2*{col_gap_o} > {inner}", OUTPUT_MIN_W);
+        // At the 1260px minimum window width both cards (GLOBAL ENGINE and FILE DEFAULTS)
+        // must fit inside their slot even at the minimum column gap: the dynamic gap formula
+        // only ever adds space. GLOBAL ENGINE takes ~31% of the pair's width (min 345 px
+        // outer); FILE DEFAULTS takes the rest.
+        let total: f32 = 1260.0 - 16.0; // CentralPanel default margins
+        let left_outer = (total * LEFT_CARD_FRAC).max(LEFT_CARD_MIN_OUTER);
+        let right_outer = total - left_outer - PANEL_GAP;
+        // The pair must span exactly the group width, so the right border of FILE DEFAULTS
+        // sits flush with the Source/Output, Queue, progress bar and console rows.
+        assert!(
+            (left_outer + PANEL_GAP + right_outer - total).abs() < 0.01,
+            "card pair width {left_outer} + {PANEL_GAP} + {right_outer} != {total}"
+        );
+        let left_inner = left_outer - 2.0 * (CARD_MARGIN + 1.0);
+        let right_inner = right_outer - 2.0 * (CARD_MARGIN + 1.0);
+        // 2-column grid: one internal gap.
+        let col_gap = ((left_inner - SESSION_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
+        assert!(SESSION_MIN_W + col_gap <= left_inner, "GLOBAL ENGINE card overflows: {} + {col_gap} > {left_inner}", SESSION_MIN_W);
+        // 4-column grid: three internal gaps (epsilon absorbs float rounding of the clamp).
+        let col_gap_o = ((right_inner - FILE_MIN_W) / 3.0).clamp(GRID_GAP_MIN, GRID_GAP_MAX);
+        assert!(
+            FILE_MIN_W + 3.0 * col_gap_o <= right_inner + 0.5,
+            "FILE DEFAULTS card overflows: {} + 3*{col_gap_o} > {right_inner}",
+            FILE_MIN_W
+        );
     }
 
     #[test]
@@ -3761,6 +4848,7 @@ mod tests {
             hide_ffmpeg_cmds: true,
             audio_codec_idx: 2,
             stereo_3d: stereo3d::Stereo3dSetting::Sbs,
+            track_filter: tracks::TrackFilter { keep_all: false, langs: vec!["ita".to_string()], chapters: false, attachments: true },
         };
         save_settings(&p);
         let loaded = load_settings().expect("settings.json not written");
@@ -3914,9 +5002,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    fn test_app() -> Av1App {
+    fn test_app() -> ChunkEncoderApp {
         let ctx = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let app = Av1App::new(&ctx);
+        let app = ChunkEncoderApp::new(&ctx);
         // Start with an empty queue regardless of any state persisted by other tests.
         let _ = std::fs::remove_file(embed::exe_dir().join("queue_state.json"));
         *app.queue.lock().unwrap() = Vec::new();
@@ -3967,6 +5055,7 @@ mod tests {
                 quality_mean: None,
                 quality_p5: None,
                 target_override: None,
+                ..Default::default()
             });
         }
         assert!(app.start_queue());
@@ -4024,6 +5113,7 @@ mod tests {
             quality_mean: None,
             quality_p5: None,
             target_override: None,
+            ..Default::default()
         });
         assert!(!app.start_queue(), "all items auto-skipped: the queue must not start");
         let q = app.queue.lock().unwrap();
@@ -4053,6 +5143,7 @@ mod tests {
             quality_mean: None,
             quality_p5: None,
             target_override: None,
+            ..Default::default()
         });
         app.queue.lock().unwrap().push(QueueItem {
             input_path: PathBuf::from(&input),
@@ -4062,6 +5153,7 @@ mod tests {
             quality_mean: None,
             quality_p5: None,
             target_override: None,
+            ..Default::default()
         });
         assert!(app.start_queue());
         // Wait for the worker to finish the full queue (two sequential full encodes).

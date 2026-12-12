@@ -2,6 +2,19 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.98 (2026-12-12)
+
+### Added
+- **Control panel split into GLOBAL ENGINE and FILE DEFAULTS cards.** Session-wide settings (Encoder, parallel Workers, quality Metric, 10-bit) live in the GLOBAL ENGINE card; the per-output defaults (Format, Target quality + Min bitrate, Tracks, Film grain, Preset, Audio, 3D Mode) live in the FILE DEFAULTS card, laid out as aligned grid columns with equal heights.
+- **Persistent per-item Options window.** Every pending queue row has an "Options…" button ("Options*" when the item carries overrides) that opens a window with per-file Format / Preset / Film grain / Audio / 3D overrides plus that file's real stream list; unlike a dropdown it stays open while you change settings and closes via Close, the window × or Esc. Overrides persist in `queue_state.json` and a Format change recomputes the output extension immediately.
+- **Real stream selection (new `src/tracks.rs`).** Audio/subtitle streams are labelled with index, language, codec, channels and title (`#1 [ita] dts 6ch — Italiano`); external `.srt`/`.ass`/audio sidecars are listed alongside; Chapters and MKV Attachments flags; per-language filtering across a batch queue (unchecking a language drops "Keep all tracks" while keeping the rest checked). Selections persist in `settings.json` (`track_filter`) and `queue_state.json`.
+- **`crash.log` diagnostics.** Panics append the message, code location and backtrace to `crash.log` next to the executable, in both GUI and headless runs.
+- **Screenshot regeneration hook.** `CHUNKENCODER_SHOT=<name>` seeds a deterministic demo state, waits for the lazy probes to settle and captures the window to `assets/screenshot-<name>.png` (Windows; BitBlt + GetDIBits, no new runtime dependencies).
+
+### Changed
+- Queue rows show the effective per-item VMAF target and the "Options…" button; completed rows report the quality summary as `VMAF=<mean> p5=<p5>`.
+- README screenshots and the IT/EN manuals are refreshed for the new UI (manuals regenerate as v0.98); CI workflow (`.github/workflows/ci.yml`) runs the test suite on Windows with a pinned FFmpeg-Builds static ffmpeg.
+
 ## v0.97 (2026-12-10)
 
 ### Added

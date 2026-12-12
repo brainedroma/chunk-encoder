@@ -595,11 +595,12 @@ dependencies = [
 
 [[package]]
 name = "chunk-encoder"
-version = "0.97.0"
+version = "0.98.0"
 dependencies = [
  "eframe",
  "embed-resource",
  "image",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",

@@ -1,6 +1,6 @@
 [package]
 name = "chunk-encoder"
-version = "0.97.0"
+version = "0.98.0"
 edition = "2024"
 description = "Closed-loop per-scene AV1 encoder with VMAF/XPSNR/SSIM quality targeting, auto film grain, external subtitle/audio muxing, 3D SBS/TAB and Blu-ray BDMV/MVC support — GUI and headless CLI."
 license = "MIT"
@@ -15,7 +15,8 @@ eframe = { version = "0.37", features = ["glow"] }
 rfd = "0.18"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["ico"] }
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"

@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned FFmpeg-Builds static GPL win64 build used to run the test suite.
+  # The vendor/ffmpeg*.exe + ffprobe*.exe binaries are gitignored (too large for git),
+  # so CI downloads them here and places them in vendor/ where build.rs picks them up.
+  # Bump these two values together to move the CI ffmpeg to a newer FFmpeg-Builds release.
+  FFMPEG_RELEASE_TAG: autobuild-2026-12-12-12-49
+  FFMPEG_ASSET: ffmpeg-N-129927-g09108af8f4-win64-gpl.zip
+
+jobs:
+  test-windows:
+    name: Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache downloaded ffmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: vendor/ffmpeg.exe
+          key: ffmpeg-${{ runner.os }}-${{ env.FFMPEG_RELEASE_TAG }}-${{ env.FFMPEG_ASSET }}
+
+      - name: Download ffmpeg + ffprobe into vendor/
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$env:FFMPEG_RELEASE_TAG/$env:FFMPEG_ASSET"
+          $zip = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
+          Write-Host "Downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $extract = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $ff = Get-ChildItem -Path $extract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $fp = Get-ChildItem -Path $extract -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ff -or -not $fp) { throw "ffmpeg.exe / ffprobe.exe not found inside the archive" }
+          Copy-Item $ff.FullName "vendor/ffmpeg.exe" -Force
+          Copy-Item $fp.FullName "vendor/ffprobe.exe" -Force
+          & "vendor/ffmpeg.exe" -version | Select-Object -First 1
+
+      - name: Run test suite
+        run: cargo test --release

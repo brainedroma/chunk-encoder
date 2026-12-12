@@ -1313,7 +1313,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
 
 /// Encode an explicit list of ChunkRanges in parallel with per-chunk verification and closed-loop
 /// retry, then join via concat demuxer and remux with the source's non-video streams into `output`.
-    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String], lookback_s: f64, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection, audio_src: &str, bd_root: Option<&std::path::Path>) -> ChunkRunResult {
+    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String], lookback_s: f64, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection, audio_src: &str, bd_root: Option<&std::path::Path>, tracks: Option<&crate::tracks::ResolvedTracks>) -> ChunkRunResult {
     let wd_owner = new_workdir(output);
     let wd = wd_owner.path.clone();
     let n = ranges.len();
@@ -1804,7 +1804,7 @@ Ok(sc) => {
 
     // `audio_src` is the original source (audio/subtitles/chapters + .srt discovery); for
     // MVC sources `input` is the stacked intermediate and carries no audio at all.
-    let ok = join_and_remux(&combined, audio_src, output, log, cancelled, registry, hdr, audio_codec, audio_bitrate, stereo, bd_root);
+    let ok = join_and_remux(&combined, audio_src, output, log, cancelled, registry, hdr, audio_codec, audio_bitrate, stereo, bd_root, tracks);
     // Remove the working directory only on success; failed/cancelled runs keep their
     // chunk artifacts so a later run can resume instead of re-encoding.
     if ok { wd_owner.finish(); }
@@ -2030,7 +2030,7 @@ fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &st
 /// `bd_root` is the Blu-ray folder root when the source is a BD: external subtitle/audio
 /// discovery then covers the root folder and its parent (matched against the root's name)
 /// instead of the working file's folder.
-fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, hdr: &crate::ffmpeg::HdrMetadata, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection, bd_root: Option<&std::path::Path>) -> bool {
+fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, hdr: &crate::ffmpeg::HdrMetadata, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection, bd_root: Option<&std::path::Path>, tracks: Option<&crate::tracks::ResolvedTracks>) -> bool {
     let ff = embed::ffmpeg_path();
     let ext = output.rsplit_once('.').map(|(_, p)| p.to_lowercase()).unwrap_or_default();
 
@@ -2049,6 +2049,14 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
     } else {
         crate::subtitles::discover_external_subtitles(std::path::Path::new(input))
     };
+    // Per-file track selection: drop deselected external subtitle files BEFORE the
+    // empty/container filters, so selection indices (discovery order) stay meaningful.
+    let discovered_subs: Vec<crate::subtitles::ExternalSubtitle> = discovered_subs
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| tracks.and_then(|t| t.ext_subs.as_ref()).map(|keep| keep.contains(i)).unwrap_or(true))
+        .map(|(_, s)| s)
+        .collect();
     let all_ext_subs: Vec<crate::subtitles::ExternalSubtitle> = discovered_subs
         .into_iter()
         .filter(|s| {
@@ -2085,6 +2093,13 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
     } else {
         crate::external_audio::discover_external_audio(std::path::Path::new(input))
     };
+    // Same deselection filter for external audio files (indices in discovery order).
+    let discovered_audio: Vec<crate::external_audio::ExternalAudio> = discovered_audio
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| tracks.and_then(|t| t.ext_audio.as_ref()).map(|keep| keep.contains(i)).unwrap_or(true))
+        .map(|(_, a)| a)
+        .collect();
     let all_ext_audio: Vec<crate::external_audio::ExternalAudio> = discovered_audio
         .into_iter()
         .filter(|a| {
@@ -2127,13 +2142,42 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
     // a malformed file fails at input-open time, so attaching it to the fallback attempts too
     // would make them fail as well — instead they degrade to the embedded-only / audio-only /
     // video-only chains without ever touching the bad file.
-    let mut candidates: Vec<Vec<String>> = vec![
-        vec!["-map".into(), "1:a?".into(), "-map".into(), "1:s?".into(), "-map".into(), "1:t?".into(), "-map_chapters".into(), "1".into()],
-        vec!["-map".into(), "1:a?".into(), "-map".into(), "1:s?".into(), "-map_chapters".into(), "1".into()],
-        vec!["-map".into(), "1:a?".into(), "-map_chapters".into(), "1".into()],
-        vec!["-map_chapters".into(), "1".into()],
-        Vec::new(),
-    ];
+    // With an explicit track selection the maps are built from it (one `-map 1:a:<n>?` per kept
+    // audio ordinal, `1:s:<n>?` per kept subtitle, `1:t?` for attachments, `-map_chapters 1`
+    // for chapters — each omitted when deselected); `None` fields keep the `?` keep-all form.
+    // Without a selection the historical keep-all chain is used unchanged.
+    let mut candidates: Vec<Vec<String>> = match tracks {
+        None => vec![
+            vec!["-map".into(), "1:a?".into(), "-map".into(), "1:s?".into(), "-map".into(), "1:t?".into(), "-map_chapters".into(), "1".into()],
+            vec!["-map".into(), "1:a?".into(), "-map".into(), "1:s?".into(), "-map_chapters".into(), "1".into()],
+            vec!["-map".into(), "1:a?".into(), "-map_chapters".into(), "1".into()],
+            vec!["-map_chapters".into(), "1".into()],
+            Vec::new(),
+        ],
+        Some(t) => {
+            // One `-map` pair per category: keep-all (`1:a?`) when the field is None, otherwise
+            // exactly the selected ordinals (`1:a:0?` …). The `?` keeps a missing stream from
+            // failing the attempt, so the fallback chain still degrades gracefully.
+            let cat_maps = |ordinals: &Option<Vec<usize>>, kind: char| -> Vec<String> {
+                let mut v = Vec::new();
+                match ordinals {
+                    None => { v.push("-map".into()); v.push(format!("1:{kind}?")); }
+                    Some(list) => for k in list { v.push("-map".into()); v.push(format!("1:{kind}:{k}?")); },
+                }
+                v
+            };
+            let audio_maps = cat_maps(&t.audio, 'a');
+            let sub_maps = cat_maps(&t.subs, 's');
+            let attach_maps: Vec<String> = if t.attachments { vec!["-map".into(), "1:t?".into()] } else { Vec::new() };
+            let chap_maps: Vec<String> = if t.chapters { vec!["-map_chapters".into(), "1".into()] } else { Vec::new() };
+            // Same degradation order as the keep-all chain: full -> drop subs -> audio(+chapters)
+            // -> chapters only -> video only.
+            let mut full = audio_maps.clone(); full.extend(sub_maps.clone()); full.extend(attach_maps.clone()); full.extend(chap_maps.clone());
+            let mut no_subs = audio_maps.clone(); no_subs.extend(attach_maps.clone()); no_subs.extend(chap_maps.clone());
+            let mut audio_ch = audio_maps.clone(); audio_ch.extend(chap_maps.clone());
+            vec![full, no_subs, audio_ch, chap_maps, Vec::new()]
+        }
+    };
     let ea = all_ext_audio.len();
     if ea > 0 {
         // External audio inputs follow the combined (0) and source (1) inputs; map each one
@@ -2168,7 +2212,7 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
 }
 
 /// Encode the entire input at a CRF (no trim), then remux non-video streams into `output`.
-pub fn encode_whole_file(input: &str, audio_src: &str, output: &str, encoder: &str, crf: u32, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], grain_level: u32, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection, bd_root: Option<&std::path::Path>) -> bool {
+pub fn encode_whole_file(input: &str, audio_src: &str, output: &str, encoder: &str, crf: u32, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], grain_level: u32, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection, bd_root: Option<&std::path::Path>, tracks: Option<&crate::tracks::ResolvedTracks>) -> bool {
     let wd_owner = new_workdir(output);
     let wd = wd_owner.path.clone();
     let ff = embed::ffmpeg_path();
@@ -2226,7 +2270,7 @@ pub fn encode_whole_file(input: &str, audio_src: &str, output: &str, encoder: &s
     } else {
         crate::ffmpeg::log_push(log, format!("[WHOLE] Resuming from cached combined video ({} bytes)", cache_len));
     }
-    let ok = join_and_remux(&combined, audio_src, output, log, cancelled, registry, hdr, audio_codec, audio_bitrate, stereo, bd_root);
+    let ok = join_and_remux(&combined, audio_src, output, log, cancelled, registry, hdr, audio_codec, audio_bitrate, stereo, bd_root, tracks);
     if ok { wd_owner.finish(); }
     ok
 }
@@ -2385,7 +2429,7 @@ use std::sync::{Arc, Mutex};
 
         // Mirror the app's default target-quality -> CRF mapping.
         let crf = crate::chunk_encode::quality_to_crf(90.0);
-        let ok = crate::chunk_encode::encode_whole_file(&input, &input, &output, "libsvtav1", crf, &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 0, "copy", 0, &crate::stereo3d::Detection::off(), None);
+        let ok = crate::chunk_encode::encode_whole_file(&input, &input, &output, "libsvtav1", crf, &log, None, None, false, &crate::ffmpeg::HdrMetadata::default(), &[], 0, "copy", 0, &crate::stereo3d::Detection::off(), None, None);
         let dump = if !ok {
             log.lock().unwrap()
                 .entries
@@ -2608,7 +2652,7 @@ use std::sync::{Arc, Mutex};
             .unwrap_or(0.0);
 
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress.clone(), 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress.clone(), 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2679,7 +2723,7 @@ use std::sync::{Arc, Mutex};
         // Second run over the same ranges must resume from the cached chunks and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2776,7 +2820,7 @@ use std::sync::{Arc, Mutex};
         // VMAF verification) and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2823,7 +2867,7 @@ use std::sync::{Arc, Mutex};
 
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2899,7 +2943,7 @@ use std::sync::{Arc, Mutex};
         // re-persisted with a real score.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None,
+            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))

@@ -24,12 +24,13 @@
 ![ChunkEncoder main window](assets/screenshot-main.png)
 
 *The main window — source &amp; output rows (single file, folder batch or **BD Folder…**),
-quality &amp; output panels, batch queue and live console.*
+the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.*
 
 - **Source / Output** — file, folder or Blu-ray folder; external subtitles &amp; audio tracks are discovered and previewed automatically.
-- **Quality** — encoder (SVT-AV1 / AOM / NVENC / QSV), speed tier, target VMAF 70–99 or XPSNR/SSIM, auto film grain, 10-bit, bitrate floor.
+- **GLOBAL ENGINE** — session-wide settings: encoder (SVT-AV1 / AOM / NVENC / QSV), parallel workers, quality metric (VMAF 70–99 / XPSNR / SSIM) and 10-bit.
+- **FILE DEFAULTS** — defaults applied to every output: Format, Target + Min bitrate, Tracks, Film grain, Preset, Audio and 3D.
 - **Output** — container (original / MKV / MP4 / WebM), auto-naming, per-job log file.
-- **Queue &amp; console** — drag &amp; drop to queue, per-item VMAF override, color-coded live log.
+- **Queue &amp; console** — drag &amp; drop to queue, per-item VMAF override, a persistent **Options…** window for per-file Format / Preset / Film grain / Audio / 3D plus real stream filtering, color-coded live log.
 
 ## Why closed-loop?
 
@@ -37,7 +38,7 @@ quality &amp; output panels, batch queue and live console.*
 |---|---|
 | 🎯 **Quality you can name** | Scene-aware chunking plus binary-search encoding against VMAF, XPSNR or SSIM: every chunk converges to your target (70–99) instead of guessing one global CRF. |
 | 🎞️ **Auto film grain** | Noise is measured per chunk and synthesized into the SVT-AV1 encode — grain-true output without the bitrate tax of raw grain. |
-| 💬 **Tracks just work** | External `.srt`/`.ass` subtitles and extra audio tracks found next to the source are auto-discovered and muxed in, with graceful per-container fallback. |
+| 💬 **Tracks just work** | External `.srt`/`.ass` subtitles and extra audio tracks found next to the source are auto-discovered and muxed in, with graceful per-container fallback. The **Tracks** menu picks the exact streams to keep (index, language, codec, channels, title), filters by language across the whole queue, and preserves chapters &amp; MKV attachments (fonts, cover art). |
 | 🕶️ **3D &amp; Blu-ray** | SBS / TAB stereo packing with correct `stereo_mode` metadata and SAR/DAR. Blu-ray folder (BDMV) sources — 2D and 3D MVC rips decoded through the bundled JM pipeline into Full-SBS / Full-TAB; the longest playlist is auto-selected (override with `--bd-playlist`), chapters &amp; audio preserved. |
 | 🖥️ **GUI + headless CLI** | Same engine everywhere: batch queue with resume &amp; instant restart, `--dry-run` planning, per-item quality overrides, full automation via flags. |
 | 📦 **Self-contained** | Every release ships a custom static FFmpeg (SVT-AV1, libvmaf, libbluray…) and the JM MVC reference decoder. One zip — nothing to install. |
@@ -47,8 +48,10 @@ quality &amp; output panels, batch queue and live console.*
 ![Batch queue with completed and pending items](assets/screenshot-queue.png)
 
 *Completed items keep their size-reduction summary and measured VMAF (mean / p5); pending items
-can carry a **per-item VMAF override**. The queue survives restarts and Ctrl+C — continue with
-`--resume` or the Resume button.*
+can carry a **per-item VMAF override** and open the persistent **Options…** window (Format,
+Preset, Film grain, Audio, 3D + stream filtering) — it stays open while you change settings and
+closes with Close / × / Esc. The queue survives restarts and Ctrl+C — continue with `--resume`
+or the Resume button.*
 
 ## Watch it work
 
@@ -81,7 +84,7 @@ encoded, measured with libvmaf and re-tried until it meets the target.*
 
 ## Download & quick start
 
-**[⬇ Download v0.97 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v0.97)** —
+**[⬇ Download v0.98 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v0.98)** —
 unpack and run: no installer, no dependencies.
 
 ```
@@ -95,11 +98,12 @@ chunk-encoder --cli --resume --no-skip-existing
 Run `chunk-encoder --cli -h` for the full option list (`--format`, `--metric`, `--floor`,
 `--workers`, `--film-grain`, `--10bit/--8bit`, `--stereo-3d`, `--bd-playlist`, …). Defaults are
 read from `settings.json` next to the executable; the queue persists in `queue_state.json` for
-`--resume`. Exit codes: `0` = all successful, `1` = error or cancellation.
+`--resume`. Exit codes: `0` = all successful, `1` = error or cancellation; panics append to
+`crash.log` next to the executable, so headless crashes stay diagnosable.
 
 ## Build from source
 
-Requires a Rust toolchain with edition 2024 support (rustc 1.100 or newer was used for v0.97).
+Requires a Rust toolchain with edition 2024 support (rustc 1.100 or newer was used for v0.98).
 
 ```
 cargo build --release
@@ -121,16 +125,16 @@ See `vendor/README.md` for decoder resolution order and licenses.
 
 ## Documentation
 
-- 📖 **Manual** — [English](ChunkEncoder_Manual_v0.97_EN.pdf) · [Italiano](ChunkEncoder_Manual_v0.97_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
-- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v0.97
+- 📖 **Manual** — [English](ChunkEncoder_Manual_v0.98_EN.pdf) · [Italiano](ChunkEncoder_Manual_v0.98_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
+- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v0.98
 - ⚖️ **[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)** — bundled FFmpeg (GPL v3, separate program), JM MVC decoder, Rust crates
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `src/` | Rust sources: `main.rs` (GUI + CLI), `engine.rs` (workflow orchestration), `chunk_encode.rs` (closed-loop chunk pipeline), `bluray.rs` (BDMV/MPLS), `mvc.rs` / `stereo3d.rs` (3D), `ffmpeg.rs`, `quality.rs`, `analyze.rs`, `report.rs`, … |
-| `assets/` | README images (icon, screenshots) |
+| `src/` | Rust sources: `main.rs` (GUI + CLI), `engine.rs` (workflow orchestration), `chunk_encode.rs` (closed-loop chunk pipeline), `tracks.rs` (stream &amp; sidecar probing), `bluray.rs` (BDMV/MPLS), `mvc.rs` / `stereo3d.rs` (3D), `ffmpeg.rs`, `quality.rs`, `analyze.rs`, `report.rs`, … |
+| `assets/` | README images (icon, screenshots — regenerate with `CHUNKENCODER_SHOT=main` / `CHUNKENCODER_SHOT=queue`) |
 | `vendor/` | Bundled runtime binaries and the JM decoder builder (see `vendor/README.md`) |
 | `make_manual.py` | Generates the versioned PDF manuals (IT + EN) |
 | `bench_charts.py` | Regenerates the benchmark charts used in the manuals |

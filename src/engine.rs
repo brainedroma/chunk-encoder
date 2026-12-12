@@ -91,6 +91,10 @@ pub fn run_workflow(
     audio_bitrate: u32,
     stereo_3d: crate::stereo3d::Stereo3dSetting,
     bd_playlist: Option<u32>,
+    // SESSION-level default track-filter rule (keep-all preserves the historical remux).
+    track_filter: &crate::tracks::TrackFilter,
+    // Per-file explicit track override (queue items); `None` for single-file mode.
+    track_item: Option<&crate::tracks::TrackSelection>,
 ) -> EngineResult {
     let start = std::time::Instant::now();
     // 0. Blu-ray folder source: detect the BDMV root, select the playlist (explicit
@@ -141,6 +145,36 @@ pub fn run_workflow(
         None => original_input.clone(),
     };
     let input: &str = &input_owned;
+
+    // Track filtering: fold the SESSION filter and the per-file override into one explicit
+    // remux selection. With the keep-all default and no override this stays None, and the
+    // remux then keeps its historical keep-all maps byte-for-byte.
+    let resolved_tracks: Option<crate::tracks::ResolvedTracks> = if track_filter.keep_all && track_item.is_none() {
+        None
+    } else {
+        let tracks = crate::tracks::probe_tracks(std::path::Path::new(input), log, cancelled, registry);
+        // External files are discovered exactly like join_and_remux discovers them (BD extras
+        // from the disc root, sidecar files next to the source), so the selection indices the
+        // UI shows match the remux-time ordering.
+        let (sub_langs, aud_langs) = match &bd_root {
+            Some(root) => {
+                let (s, a) = crate::bluray::discover_bd_extras(root);
+                (s.iter().map(|x| x.language.clone()).collect::<Vec<String>>(), a.iter().map(|x| x.language.clone()).collect::<Vec<String>>())
+            }
+            None => {
+                let s = crate::subtitles::discover_external_subtitles(std::path::Path::new(input));
+                let a = crate::external_audio::discover_external_audio(std::path::Path::new(input));
+                (s.iter().map(|x| x.language.clone()).collect::<Vec<String>>(), a.iter().map(|x| x.language.clone()).collect::<Vec<String>>())
+            }
+        };
+        let r = crate::tracks::resolve(track_filter, track_item, &tracks, &sub_langs, &aud_langs);
+        let fmt_sel = |v: &Option<Vec<usize>>| match v { None => "all".to_string(), Some(x) => format!("{x:?}") };
+        crate::ffmpeg::log_push(log, format!(
+            "[TRACKS] remux selection: audio={} subs={} ext_subs={} ext_audio={} chapters={} attachments={}",
+            fmt_sel(&r.audio), fmt_sel(&r.subs), fmt_sel(&r.ext_subs), fmt_sel(&r.ext_audio), r.chapters, r.attachments,
+        ));
+        Some(r)
+    };
     // 1. Probe source (for display + fallback duration).
     let src = ffmpeg::probe_stream_info(input, log, cancelled, registry);
     let src_avg_bps = src.as_ref().map(|s| {
@@ -364,7 +398,7 @@ pub fn run_workflow(
         scene_crf.push(crf);
         crate::ffmpeg::log_push(log, "[PHASE] Encoding entire file".to_string());
         { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding entire file".into(); }
-        let ok = chunk_encode::encode_whole_file(&video_input, input, output, &encoder, crf, log, cancelled, registry, ten_bit, &hdr, &preset_args, 0, audio_codec, audio_bitrate, &stereo, bd_root.as_deref());
+        let ok = chunk_encode::encode_whole_file(&video_input, input, output, &encoder, crf, log, cancelled, registry, ten_bit, &hdr, &preset_args, 0, audio_codec, audio_bitrate, &stereo, bd_root.as_deref(), resolved_tracks.as_ref());
         if ok {
             ok_passes += 1;
         }
@@ -410,7 +444,7 @@ pub fn run_workflow(
          crate::ffmpeg::log_push(log, "[PHASE] Encoding & checking scenes".to_string());
          { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding & checking scenes".into(); }
             let res = chunk_encode::run_chunked(
-                &video_input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s, audio_codec, audio_bitrate, &stereo, input, bd_root.as_deref(),
+                &video_input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s, audio_codec, audio_bitrate, &stereo, input, bd_root.as_deref(), resolved_tracks.as_ref(),
             );
         if res.ok {
             ok_passes += 1;
