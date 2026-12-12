@@ -8,6 +8,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep test concurrency low: on the 4-vCPU runner the full suite oversubscribes the CPU
+  # when it runs 4-way parallel, and CPU-starved ffprobe frame queries then intermittently
+  # come back empty (flaky fixture tests). probe_frames retries once as well.
+  RUST_TEST_THREADS: "2"
   # Pinned FFmpeg-Builds static GPL win64 build used to run the test suite.
   # The vendor/ffmpeg*.exe + ffprobe*.exe binaries are gitignored (too large for git),
   # so CI downloads them here and places them in vendor/ where build.rs picks them up.

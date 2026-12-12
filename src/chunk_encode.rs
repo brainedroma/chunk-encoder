@@ -333,7 +333,18 @@ pub fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<
         "-of".into(), "json".into(),
     ];
     let (_ok, stdout, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
-    let json = stdout;
+    let mut json = stdout;
+    // Transient probe failures (CPU-starved runners, antivirus interference with freshly
+    // written files) can yield an empty frame list even though the file is fine; retry once
+    // before giving up.
+    if json.trim().is_empty() && file.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let (_, retry_stdout, _) =
+            crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
+        if !retry_stdout.trim().is_empty() {
+            json = retry_stdout;
+        }
+    }
     if json.trim().is_empty() {
         return vec![];
     }
