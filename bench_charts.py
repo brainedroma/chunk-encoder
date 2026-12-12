@@ -5,7 +5,7 @@
 
 Uses the bundled ffmpeg (vendor/ffmpeg.exe) and a source video (tA.mp4) found via the
 CHUNK_BENCH_DIR environment variable (defaults to this script's directory).
-Outputs manual_chart_quality.png / manual_chart_presets.png next to this script.
+Outputs assets/manual_chart_quality.png / assets/manual_chart_presets.png.
 """
 import os
 import re
@@ -153,7 +153,7 @@ def main():
     ax.set_title("Measured quality vs file size (SVT-AV1, preset 8)", pad=16)
     ax.set_ylim(min(70.0, min(vmaf)) - 4, 100)
     fig.tight_layout()
-    fig.savefig(os.path.join(HERE, "manual_chart_quality.png"))
+    fig.savefig(os.path.join(HERE, "assets", "manual_chart_quality.png"))
     plt.close(fig)
 
     # --- Chart 2: preset frontier at constant perceptual quality (VMAF 94) ---
@@ -262,7 +262,7 @@ def main():
     ax.set_title("Speed vs compression by preset tier (SVT-AV1, constant VMAF 94)")
     ax.margins(x=0.15, y=0.22)
     fig.tight_layout()
-    fig.savefig(os.path.join(HERE, "manual_chart_presets.png"))
+    fig.savefig(os.path.join(HERE, "assets", "manual_chart_presets.png"))
     plt.close(fig)
 
     if os.path.exists(CLIP):

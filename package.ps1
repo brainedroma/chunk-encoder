@@ -171,8 +171,8 @@ if (Test-Path $vendorReadme) {
 # Ship the versioned user manuals and changelog inside every release zip; regenerate the
 # manuals if missing. make_manual.py reads the version from Cargo.toml (already bumped above)
 # and writes ChunkEncoder_Manual_v<VER>_IT.pdf / _EN.pdf, removing stale older-version PDFs.
-$ManualIt = Join-Path $Root ("ChunkEncoder_Manual_v{0}_IT.pdf" -f $displayVersion)
-$ManualEn = Join-Path $Root ("ChunkEncoder_Manual_v{0}_EN.pdf" -f $displayVersion)
+$ManualIt = Join-Path $Root ("assets\ChunkEncoder_Manual_v{0}_IT.pdf" -f $displayVersion)
+$ManualEn = Join-Path $Root ("assets\ChunkEncoder_Manual_v{0}_EN.pdf" -f $displayVersion)
 if (-not (Test-Path $ManualIt) -or -not (Test-Path $ManualEn)) {
     Write-Host "Regenerating user manuals via make_manual.py ..."
     python (Join-Path $Root "make_manual.py") 2>&1 | Out-Null

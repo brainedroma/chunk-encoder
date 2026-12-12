@@ -126,7 +126,7 @@ See `vendor/README.md` for decoder resolution order and licenses.
 
 ## Documentation
 
-- 📖 **Manual** — [English](ChunkEncoder_Manual_v0.98_EN.pdf) · [Italiano](ChunkEncoder_Manual_v0.98_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
+- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v0.98_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v0.98_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
 - 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v0.98
 - ⚖️ **[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)** — bundled FFmpeg (GPL v3, separate program), JM MVC decoder, Rust crates
 
@@ -135,7 +135,7 @@ See `vendor/README.md` for decoder resolution order and licenses.
 | Path | Contents |
 |---|---|
 | `src/` | Rust sources: `main.rs` (GUI + CLI), `engine.rs` (workflow orchestration), `chunk_encode.rs` (closed-loop chunk pipeline), `tracks.rs` (stream &amp; sidecar probing), `bluray.rs` (BDMV/MPLS), `mvc.rs` / `stereo3d.rs` (3D), `ffmpeg.rs`, `quality.rs`, `analyze.rs`, `report.rs`, … |
-| `assets/` | README images (icon, screenshots — regenerate with `CHUNKENCODER_SHOT=main` / `CHUNKENCODER_SHOT=queue`) |
+| `assets/` | Images and generated docs: icon, screenshots (regenerate with `CHUNKENCODER_SHOT=main` / `CHUNKENCODER_SHOT=queue`), manual charts (`bench_charts.py`) and manual PDFs (`make_manual.py`) |
 | `vendor/` | Bundled runtime binaries and the JM decoder builder (see `vendor/README.md`) |
 | `make_manual.py` | Generates the versioned PDF manuals (IT + EN) |
 | `bench_charts.py` | Regenerates the benchmark charts used in the manuals |
