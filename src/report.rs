@@ -90,6 +90,16 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
         let retries = result.chunks.iter().filter(|o| o.attempts > 1).count();
         let extra_attempts: usize = result.chunks.iter().map(|o| o.attempts.saturating_sub(1)).sum();
         s.push_str(&format!("  Chunks requiring retry: {} ({} extra attempts)\n", retries, extra_attempts));
+        let mut reasons: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for o in result.chunks.iter() {
+            for r in &o.retry_reasons {
+                *reasons.entry(r.clone()).or_insert(0) += 1;
+            }
+        }
+        if !reasons.is_empty() {
+            let listing = reasons.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ");
+            s.push_str(&format!("  Retry reasons (primary, per failed attempt): {listing}\n"));
+        }
         let first_ok = result.chunks.iter().filter(|o| o.first_attempt_accepted).count();
         s.push_str(&format!("  Chunks accepted on first attempt: {}\n", first_ok));
         let total_chunks = result.chunks.len();
@@ -250,6 +260,7 @@ mod tests {
                     grain_level: 3,
                     attempts: 1,
                     first_attempt_accepted: true,
+                    retry_reasons: Vec::new(),
                 },
                 crate::chunk_encode::ChunkOutcome {
                     file_size: 10_000_000,
@@ -258,6 +269,7 @@ mod tests {
                     grain_level: 3,
                     attempts: 2,
                     first_attempt_accepted: false,
+                    retry_reasons: vec!["quality".to_string()],
                 },
             ],
             external_subtitles: vec![
@@ -296,6 +308,7 @@ mod tests {
         // Per-chunk CRF / retry / grain statistics.
         assert!(content.contains("CRF range used: 16 - 20"), "missing CRF range");
         assert!(content.contains("Chunks requiring retry: 1 (1 extra attempts)"), "missing retry stats");
+        assert!(content.contains("Retry reasons (primary, per failed attempt): quality=1"), "missing retry reasons breakdown");
         assert!(content.contains("Chunks accepted on first attempt: 1"), "missing first-attempt stat");
         assert!(content.contains("Chunks with film grain: 2/2"), "missing film grain count");
         assert!(content.contains("Avg film grain (on grained chunks): 3.0"), "missing avg film grain");

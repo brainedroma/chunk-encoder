@@ -428,6 +428,7 @@ pub fn run_workflow(
               grain_level: if film_grain_mode.is_on() { 1 } else { 0 },
               attempts: 1,
               first_attempt_accepted: ok,
+              retry_reasons: Vec::new(),
           });
      } else {
         // Closed-loop per-chunk encoding with perceptual verification + retry (inside run_chunked).

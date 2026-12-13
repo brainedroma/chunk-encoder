@@ -1111,6 +1111,9 @@ pub struct ChunkOutcome {
     pub attempts: usize,
     /// True when the chunk was accepted on its very first encode attempt.
     pub first_attempt_accepted: bool,
+    /// Primary reason of every failed attempt of this chunk ("quality", "bitrate-floor" or
+    /// "p5"), in attempt order — feeds the report's retry breakdown.
+    pub retry_reasons: Vec<String>,
 }
 
 /// Result of running the chunked encode+verify loop over all scenes.
@@ -1460,6 +1463,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     let mut best_enc: Option<PathBuf> = None;
                     let mut did_accept = false;
                     let mut attempts = 0usize;
+                    let mut retry_reasons: Vec<String> = Vec::new();
                     let mut cur_crf = r.crf as f64;
                     // CRF of the attempt that produced the current best result — persisted with the
                     // chunk so state.json and the report never carry a CRF from a later, discarded retry.
@@ -1657,6 +1661,11 @@ Ok(sc) => {
                                         best_enc = Some(enc_path.clone());
                                         best_crf = cur_crf;
                                     }
+        // Classify the failed attempt for the report's retry breakdown (primary
+        // reason): quality deficit first, then the bitrate floor, then p5.
+        let q_fail = if a == 0 { m < target_quality - tol } else { m < target_quality };
+        let reason = if q_fail { "quality" } else if !met_bits { "bitrate-floor" } else { "p5" };
+        retry_reasons.push(reason.to_string());
                                       let step = adaptive_retry_step(m, p, target_quality, met_bits);
                                       let next_crf = (cur_crf - step).clamp(HARD_CRF_FLOOR, 52.0);
                                       // Anti-duplicate guard: once CRF has hit HARD_CRF_FLOOR the next value clamps back to the
@@ -1748,6 +1757,7 @@ Ok(sc) => {
                         grain_level: grain,
                         attempts,
                         first_attempt_accepted: did_accept && attempts <= 1,
+                        retry_reasons,
                     });
                 }
             });
