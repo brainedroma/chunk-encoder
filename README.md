@@ -85,7 +85,7 @@ encoded, measured with libvmaf and re-tried until it meets the target.*
 
 ## Download & quick start
 
-**[⬇ Download v0.99 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v0.99)** —
+**[⬇ Download v0.99.1 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v0.99.1)** —
 unpack and run: no installer, no dependencies.
 
 ```
