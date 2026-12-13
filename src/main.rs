@@ -1273,8 +1273,14 @@ pub struct ChunkEncoderApp {
     // the last item settles, and is restored when the next run starts.
     queue_run_active: bool,
     title_notice: bool,
-    // Row index currently hovered by a queue drag (drop-target highlight).
-    drop_hover: Option<usize>,
+    // Manual drag-reorder state for queue rows (egui's widget-drag semantics proved too
+    // fragile here): the row dragged last, the row currently hovered as drop target, and the
+    // painted rects used to hit-test press/release positions.
+    drag_from: Option<PathBuf>,
+    drag_to: Option<PathBuf>,
+    row_rects: std::collections::HashMap<PathBuf, egui::Rect>,
+    // Rects of the buttons inside a row (×, Options, Retry) that must not start a drag.
+    no_drag_rects: Vec<(PathBuf, egui::Rect)>,
     // Screenshot mode (CHUNKENCODER_SHOT=<name>): (name, frames drawn, start time) — once the
     // UI has settled (lazy probes included) the window is captured to assets/ and the app exits.
     shot: Option<(String, u32, std::time::Instant)>,
@@ -1460,7 +1466,10 @@ impl ChunkEncoderApp {
             last_folder: saved_prefs.last_folder.clone(),
             queue_run_active: false,
             title_notice: false,
-            drop_hover: None,
+            drag_from: None,
+            drag_to: None,
+            row_rects: std::collections::HashMap::new(),
+            no_drag_rects: Vec::new(),
             shot: None,
             batch_dir_dialog: None,
             saved_prefs,
@@ -1532,12 +1541,20 @@ impl ChunkEncoderApp {
             target_override: Some(90.0),
             ..Default::default()
         };
+        // A failed row at the bottom: failed items sink to the end and get a Retry button.
+        let busted = QueueItem {
+            input_path: PathBuf::from("broken.mkv"),
+            output_path: PathBuf::from("broken.av1.mkv"),
+            status: QueueStatus::Failed("ffmpeg exited with -22".to_string()),
+            ..Default::default()
+        };
         if let Ok(mut q) = self.queue.lock() {
             q.clear();
             q.push(trip);
             q.push(demo);
+            q.push(busted);
         }
-        if shot == "queue" || shot == "options" {
+        if shot == "options" {
             self.open_options_item = Some(PathBuf::from("demo.mkv"));
         }
         self.shot = Some((shot, 0, std::time::Instant::now()));
@@ -2062,6 +2079,11 @@ impl ChunkEncoderApp {
             if let Some((name, frames, started)) = self.shot.as_mut() {
                 *frames += 1;
                 ui.ctx().request_repaint();
+                if *frames <= 5 {
+                    // The capture grabs the window's screen region: keep it on top while the
+                    // shot settles so overlapping windows never end up in the PNG.
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
                 let elapsed = started.elapsed().as_secs_f64();
                 if *frames >= 10 && elapsed >= 2.5 {
                     let name = name.clone();
@@ -3004,6 +3026,43 @@ impl ChunkEncoderApp {
                 }
             });
             if count > 0 {
+                // Manual drag-reorder: egui's widget-drag hit-testing proved unreliable for
+                // these rows, so press/release positions are hit-tested against the row rects
+                // painted on the previous frame.
+                self.no_drag_rects.clear();
+                if let Some(p) = c.ctx().input(|i| i.pointer.latest_pos()) {
+                    let pressed = c.ctx().input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+                    let released = c.ctx().input(|i| i.pointer.any_released());
+                    if pressed {
+                        let over = self.row_rects.iter().find(|(_, r)| r.contains(p)).map(|(k, _)| k.clone());
+                        let on_button = self
+                            .no_drag_rects
+                            .iter()
+                            .any(|(rp, r)| Some(rp) == over.as_ref() && r.contains(p));
+                        if let Some(path) = over {
+                            if !on_button { self.drag_from = Some(path); }
+                        }
+                    } else if released {
+                        if let Some(from) = self.drag_from.take() {
+                            self.drag_to = None;
+                            let to = self.row_rects.iter().find(|(_, r)| r.contains(p)).map(|(k, _)| k.clone());
+                            if let Some(to) = to {
+                                if to != from {
+                                    let mut q = self.queue.lock().unwrap();
+                                    if let Some(si) = q.iter().position(|it| it.input_path == from) {
+                                        if let Some(ti) = q.iter().position(|it| it.input_path == to) {
+                                            let item = q.remove(si);
+                                            q.insert(ti, item);
+                                            save_queue_state(&q);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if self.drag_from.is_some() {
+                        self.drag_to = self.row_rects.iter().find(|(_, r)| r.contains(p)).map(|(k, _)| k.clone());
+                    }
+                }
                 let items = self.queue.lock().unwrap().clone();
                 egui::ScrollArea::vertical()
                     .id_salt("queue_scroll")
@@ -3011,51 +3070,27 @@ impl ChunkEncoderApp {
                     .auto_shrink([false, true])
                     .show(c, |inner| {
                         for (idx, it) in items.iter().enumerate() {
-                            // Drop zone: releasing a dragged row here reorders the queue. The
-                            // highlight uses the previous frame's hover (one-frame lag is fine).
-                            let dragging = egui::DragAndDrop::has_payload_of_type::<usize>(inner.ctx());
-                            let zone_fill = if dragging && self.drop_hover == Some(idx) {
-                                Color32::from_rgba_unmultiplied(255, 170, 60, 36)
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let zone_frame = egui::Frame::NONE.fill(zone_fill).inner_margin(1.0);
-                            let (zone_inner, dropped) = inner.dnd_drop_zone::<usize, _>(zone_frame, |ui| {
+                            let highlight = self.drag_from.is_some()
+                                && self.drag_to.as_ref() == Some(&it.input_path)
+                                && self.drag_from.as_ref() != Some(&it.input_path);
+                            let frame = egui::Frame::NONE
+                                .fill(if highlight {
+                                    Color32::from_rgba_unmultiplied(255, 170, 60, 40)
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .inner_margin(1.0);
+                            let row = frame.show(inner, |ui| {
                                 ui.horizontal(|h| {
-                                    // Grip: drag source that carries this row's index.
-                                    let grip = h.add(
-                                        egui::Label::new(RichText::new("⋮⋮").weak())
-                                            .sense(egui::Sense::drag()),
-                                    );
-                                    if grip.drag_started() {
-                                        egui::DragAndDrop::set_payload(h.ctx(), idx);
-                                    }
-                                    grip.on_hover_text("Drag to reorder the queue.");
+                                    h.label(RichText::new("⋮⋮").weak())
+                                        .on_hover_text("Drag the row to reorder the queue.");
                                     Self::queue_row_body(h, self, it, &items, idx);
-                                });
+                                })
                             });
-                            self.drop_hover = if zone_inner.response.hovered() && dragging {
-                                Some(idx)
-                            } else if self.drop_hover == Some(idx) {
-                                None
-                            } else {
-                                self.drop_hover
-                            };
-                            if let Some(from) = dropped {
-                                let from = *from;
-                                if from != idx && from < items.len() {
-                                    let mut q = self.queue.lock().unwrap();
-                                    if from < q.len() {
-                                        let item = q.remove(from);
-                                        let at = idx.min(q.len());
-                                        q.insert(at, item);
-                                    }
-                                    save_queue_state(&q);
-                                }
-                            }
+                            self.row_rects.insert(it.input_path.clone(), row.response.rect);
                             // Keep the running item visible while it encodes.
                             if matches!(it.status, QueueStatus::Running) {
-                                zone_inner.response.scroll_to_me(Some(egui::Align::Center));
+                                row.response.scroll_to_me(Some(egui::Align::Center));
                             }
                         }
                     });
@@ -3080,13 +3115,14 @@ impl ChunkEncoderApp {
             QueueStatus::Failed(_) => ("Failed", Color32::from_rgb(235, 90, 90)),
             QueueStatus::Cancelled => ("Cancelled", Color32::from_rgb(150, 150, 150)),
         };
-        if h.add_enabled(
-            matches!(it.status, QueueStatus::Pending),
-            egui::Button::new("×").min_size(Vec2::new(22.0, 22.0)),
-        )
-        .on_hover_text("Remove this item from the queue.")
-        .clicked()
-        {
+        let remove_resp = h
+            .add_enabled(
+                matches!(it.status, QueueStatus::Pending),
+                egui::Button::new("×").min_size(Vec2::new(22.0, 22.0)),
+            )
+            .on_hover_text("Remove this item from the queue.");
+        self_.no_drag_rects.push((it.input_path.clone(), remove_resp.rect));
+        if remove_resp.clicked() {
             let path = it.input_path.clone();
             let mut q = self_.queue.lock().unwrap();
             q.retain(|it2| it2.input_path != path);
@@ -3144,6 +3180,7 @@ impl ChunkEncoderApp {
             let label = RichText::new(opts_label).small();
             let label = if is_folder_master { label.color(Color32::from_rgb(255, 170, 60)) } else { label };
             let resp = h.button(label).on_hover_text(opts_tip);
+            self_.no_drag_rects.push((path.clone(), resp.rect));
             if resp.clicked() {
                 if is_open {
                     self_.open_options_item = None;
@@ -3155,7 +3192,27 @@ impl ChunkEncoderApp {
                 }
             }
         } else {
-            h.add_enabled(false, egui::Button::new(RichText::new(opts_label).small())).on_hover_text(opts_tip);
+            let resp = h
+                .add_enabled(false, egui::Button::new(RichText::new(opts_label).small()))
+                .on_hover_text(opts_tip);
+            self_.no_drag_rects.push((it.input_path.clone(), resp.rect));
+        }
+        // Failed items get an explicit re-queue button: the item goes back to Pending keeping
+        // its overrides, so its options can be adjusted before trying again.
+        if matches!(it.status, QueueStatus::Failed(_)) {
+            let path = it.input_path.clone();
+            let resp = h
+                .button(RichText::new("Retry").small())
+                .on_hover_text("Put this item back in the queue (Pending) so you can adjust its options and encode it again.");
+            self_.no_drag_rects.push((path.clone(), resp.rect));
+            if resp.clicked() {
+                let mut q = self_.queue.lock().unwrap();
+                if let Some(it2) = q.iter_mut().find(|x| x.input_path == path) {
+                    it2.status = QueueStatus::Pending;
+                }
+                save_queue_state(&q);
+                self_.drag_from = None;
+            }
         }
         if let Some(msg) = match &it.status {
             QueueStatus::Done(m) => Some(m.clone()),
@@ -3887,6 +3944,12 @@ fn run_queue_worker(
                 it.status = status;
                 it.quality_mean = quality_mean;
                 it.quality_p5 = quality_p5;
+            }
+            // Failed items sink to the bottom of the queue: once the run settles they form a
+            // visible "problem list" instead of sitting among the finished items.
+            if matches!(q[idx].status, QueueStatus::Failed(_)) {
+                let item = q.remove(idx);
+                q.push(item);
             }
             save_queue_state(&q);
         }
@@ -5521,6 +5584,36 @@ mod tests {
     }
 
     #[test]
+    fn queue_row_drag_reorders_on_release() {
+        // Press row 0, drag over row 1, release: the queue order must swap. The drag is
+        // hit-tested manually (see draw_queue_panel), so this exercises the real logic.
+        let mut app = test_app();
+        let p0 = fixture_output("drag0.mkv");
+        let p1 = fixture_output("drag1.mkv");
+        app.queue.lock().unwrap().push(QueueItem {
+            input_path: p0.clone(), output_path: "o0".into(), ..Default::default()
+        });
+        app.queue.lock().unwrap().push(QueueItem {
+            input_path: p1.clone(), output_path: "o1".into(), ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        // Frame 1 paints the rows and fills row_rects.
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.draw_queue_panel(ui));
+        let r0 = *app.row_rects.get(&p0).expect("row0 painted");
+        let r1 = *app.row_rects.get(&p1).expect("row1 painted");
+        let mk = |events: Vec<egui::Event>| egui::RawInput { events, ..Default::default() };
+        let _ = ctx.run_ui(mk(vec![
+            egui::Event::PointerMoved(r0.center()),
+            egui::Event::PointerButton { pos: r0.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::default() },
+        ]), |ui| app.draw_queue_panel(ui));
+        let _ = ctx.run_ui(mk(vec![egui::Event::PointerMoved(r1.center())]), |ui| app.draw_queue_panel(ui));
+        let _ = ctx.run_ui(mk(vec![
+            egui::Event::PointerButton { pos: r1.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::default() },
+        ]), |ui| app.draw_queue_panel(ui));
+        let order: Vec<PathBuf> = app.queue.lock().unwrap().iter().map(|it| it.input_path.clone()).collect();
+        assert_eq!(order, vec![p1, p0], "releasing on the other row must swap the order");
+    }
+
     fn queue_append_filters_video_extensions_and_dedupes() {
         let mut app = test_app();
         let p_mp4 = fixture_output("tA.mp4");
@@ -5983,3 +6076,5 @@ mod tests {
         assert!((src_input_x - out_input_x).abs() < 1.0, "inputs misaligned between rows (src={} out={})", src_input_x, out_input_x);
     }
 }
+
+
