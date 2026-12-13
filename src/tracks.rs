@@ -110,8 +110,10 @@ pub struct ResolvedTracks {
 }
 
 /// Normalize a language tag: lowercase, empty/`und`/`none`/`mul`/`unknown`/`zxx` collapse to
-/// `"und"`, and common two-letter codes expand to their ISO-639-2/B three-letter form so filter
-/// tokens (`ita`, `eng`, `und`) match regardless of how ffprobe spelled the tag.
+/// `"und"`, common two-letter codes expand, and ISO-639-2/B bibliographic forms (`fre`, `chi`,
+/// `ger`, `dut` — what the Matroska muxer writes) canonicalise to their ISO-639-2/T terminological
+/// forms (`fra`, `zho`, `deu`, `nld` — what disc metadata and the UI use) so filter tokens
+/// (`ita`, `eng`, `und`) match regardless of how the tag was spelled.
 pub fn norm_lang(l: &str) -> String {
     let l = l.trim().to_ascii_lowercase();
     match l.as_str() {
@@ -125,9 +127,16 @@ pub fn norm_lang(l: &str) -> String {
         "ru" => "rus".to_string(),
         "ja" => "jpn".to_string(),
         "ko" => "kor".to_string(),
-        "zh" => "chi".to_string(),
+        "zh" => "zho".to_string(),
         "ar" => "ara".to_string(),
         "nl" => "nld".to_string(),
+        // Canonicalise ISO-639-2/B bibliographic codes to their 639-2/T terminological form:
+        // the Matroska muxer writes the B forms (fre, chi, ger, dut) while disc metadata and the
+        // UI use the T forms (fra, zho, deu, nld), so a language filter must compare them equal.
+        "fre" => "fra".to_string(),
+        "chi" => "zho".to_string(),
+        "ger" => "deu".to_string(),
+        "dut" => "nld".to_string(),
         other => other.to_string(),
     }
 }
@@ -351,6 +360,28 @@ mod tests {
         assert_eq!(norm_lang("mul"), "und");
         assert_eq!(norm_lang("ita"), "ita");
         assert_eq!(norm_lang("de"), "deu");
+    }
+
+    #[test]
+    fn norm_lang_canonicalizes_matroska_b_codes_to_t() {
+        // The Matroska muxer writes ISO-639-2/B forms while disc metadata and the UI use the
+        // 639-2/T forms; both must normalise to one token so a language filter still matches.
+        assert_eq!(norm_lang("fre"), "fra");
+        assert_eq!(norm_lang("fra"), "fra");
+        assert_eq!(norm_lang("fr"), "fra");
+        assert_eq!(norm_lang("chi"), "zho");
+        assert_eq!(norm_lang("zho"), "zho");
+        assert_eq!(norm_lang("zh"), "zho");
+        assert_eq!(norm_lang("ger"), "deu");
+        assert_eq!(norm_lang("dut"), "nld");
+        // Unaffected codes pass through untouched.
+        assert_eq!(norm_lang("eng"), "eng");
+        assert_eq!(norm_lang("spa"), "spa");
+        assert_eq!(norm_lang("kor"), "kor");
+        assert_eq!(norm_lang("tha"), "tha");
+        // And a B-form track matches a T-form filter token.
+        assert!(crate::tracks::lang_matches("fre", &["fra".to_string()]));
+        assert!(crate::tracks::lang_matches("chi", &["zho".to_string()]));
     }
 
     #[test]

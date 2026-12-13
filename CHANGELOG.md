@@ -25,6 +25,12 @@ All entries below are reconstructed from git history (one release per commit, ta
   bundled AC-3 core correctly share one language). On a real disc the audio resolves to
   `eng/eng/eng/eng/fra/fra/tha` and the subtitles to `eng/eng/zho/.../kor/spa/tha/...` instead
   of all `(und)`.
+- **The extracted MKV carries the languages.** BD extraction now writes the resolved per-stream
+  languages into the working MKV (`-metadata:s:a/<n> language=…`), so the final output keeps them
+  (players label the tracks) and the encode-time language filter sees real languages instead of
+  `(und)`. `norm_lang` canonicalises the ISO-639-2/B codes the Matroska muxer writes (`fre`,
+  `chi`, `ger`, `dut`) to their 639-2/T forms (`fra`, `zho`, `deu`, `nld`) so a language filter
+  matches regardless of which form a tag uses.
 - CLI `--dry-run` reports the same auto-selection ("auto (richest)") and now also dumps the
   resolved BD audio/subtitle tracks with their languages; `--bd-playlist` override unchanged.
 

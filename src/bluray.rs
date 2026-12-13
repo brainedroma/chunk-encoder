@@ -567,9 +567,18 @@ pub fn write_chapters_file(marks: &[BdMark], duration_secs: f64, path: &Path) ->
 }
 
 /// Build the extraction command for one playlist: `-playlist <N> -i "bluray:<root>"` plus the
-/// optional chapters input, `-map 0 -c copy` into the working MKV. Pure function so tests can
-/// assert the exact argument construction.
-pub fn extraction_args(root: &Path, number: u32, chapters: Option<&Path>, work: &Path) -> Vec<String> {
+/// optional chapters input, `-map 0 -c copy` into the working MKV. The resolved internal track
+/// languages (`audio_langs` / `sub_langs`, in stream order) are written as per-stream metadata
+/// because the `bluray:` demuxer reports none — the engine's language filter and the final remux
+/// then see real languages. Pure function so tests can assert the exact argument construction.
+pub fn extraction_args(
+    root: &Path,
+    number: u32,
+    chapters: Option<&Path>,
+    work: &Path,
+    audio_langs: &[String],
+    sub_langs: &[String],
+) -> Vec<String> {
     let mut a: Vec<String> = vec![
         crate::embed::ffmpeg_path().to_string_lossy().into(),
         "-hide_banner".into(),
@@ -586,6 +595,18 @@ pub fn extraction_args(root: &Path, number: u32, chapters: Option<&Path>, work: 
         a.extend(["-map".into(), "0".into()]);
     }
     a.extend(["-c".into(), "copy".into()]);
+    for (i, lang) in audio_langs.iter().enumerate() {
+        if !lang.is_empty() && lang != "und" {
+            a.push(format!("-metadata:s:a:{i}"));
+            a.push(format!("language={lang}"));
+        }
+    }
+    for (j, lang) in sub_langs.iter().enumerate() {
+        if !lang.is_empty() && lang != "und" {
+            a.push(format!("-metadata:s:s:{j}"));
+            a.push(format!("language={lang}"));
+        }
+    }
     a.push(work.display().to_string());
     a
 }
@@ -724,7 +745,20 @@ pub fn extract_playlist(
         Some(cp)
     };
 
-    let args = extraction_args(root, sel.number, chapters.as_deref(), &work);
+    // Resolve the internal track languages (the bluray: demuxer reports none) so the working
+    // MKV carries them: the engine's language filter and the final remux then see real languages.
+    let bd_tracks = probe_bd_playlist_streams(root, &sel, log, cancelled, registry);
+    let audio_langs: Vec<String> = bd_tracks
+        .iter()
+        .filter(|t| t.kind == crate::tracks::TrackKind::Audio)
+        .map(|t| t.language.clone())
+        .collect();
+    let sub_langs: Vec<String> = bd_tracks
+        .iter()
+        .filter(|t| t.kind == crate::tracks::TrackKind::Subtitle)
+        .map(|t| t.language.clone())
+        .collect();
+    let args = extraction_args(root, sel.number, chapters.as_deref(), &work, &audio_langs, &sub_langs);
     let (ok, _stdout, _stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
     if !ok || std::fs::metadata(&work).map(|m| m.len()).unwrap_or(0) == 0 {
         // The bluray protocol failed (e.g. the playlist is below libbluray's 180 s title
@@ -1130,7 +1164,7 @@ mod tests {
     fn extraction_args_contain_selection_mapping_and_work_file() {
         let root = Path::new("G:/bd/TEST_MOVIE");
         let work = Path::new("G:/out/.av1_bd_TEST_MOVIE.mkv");
-        let a = extraction_args(root, 888, None, work);
+        let a = extraction_args(root, 888, None, work, &[], &[]);
         let joined = a.join(" ");
         assert!(joined.contains("-playlist 888"), "missing playlist flag: {joined}");
         assert!(joined.contains("bluray:G:/bd/TEST_MOVIE"), "missing bluray url: {joined}");
@@ -1139,10 +1173,25 @@ mod tests {
         assert!(!joined.contains("-map_chapters"), "chapters mapped without a file: {joined}");
         // With chapters: the ffmetadata input + -map_chapters 1.
         let cp = Path::new("G:/out/.av1_bd_TEST_MOVIE.chapters.ffmetadata");
-        let b = extraction_args(root, 888, Some(cp), work);
+        let b = extraction_args(root, 888, Some(cp), work, &[], &[]);
         let jb = b.join(" ");
         assert!(jb.contains("-map_chapters 1"), "missing chapter mapping: {jb}");
         assert!(jb.contains(&cp.display().to_string()), "missing chapters input: {jb}");
+    }
+
+    #[test]
+    fn extraction_args_writes_internal_track_languages() {
+        let root = Path::new("G:/bd/TEST_MOVIE");
+        let work = Path::new("G:/out/.av1_bd_TEST_MOVIE.mkv");
+        let audio = vec!["eng".to_string(), "ita".to_string(), "und".to_string()];
+        let subs = vec!["eng".to_string()];
+        let a = extraction_args(root, 888, None, work, &audio, &subs);
+        let joined = a.join(" ");
+        assert!(joined.contains("-metadata:s:a:0 language=eng"), "audio 0 language: {joined}");
+        assert!(joined.contains("-metadata:s:a:1 language=ita"), "audio 1 language: {joined}");
+        // "und" carries no language and is skipped, leaving the stream indices intact.
+        assert!(!joined.contains("-metadata:s:a:2"), "und audio skipped: {joined}");
+        assert!(joined.contains("-metadata:s:s:0 language=eng"), "sub 0 language: {joined}");
     }
 
     #[test]
