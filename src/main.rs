@@ -250,13 +250,11 @@ struct QueueItem {
     stereo_3d_override: Option<stereo3d::Stereo3dSetting>,
     /// Per-file explicit track selection; `None` = the SESSION Tracks filter applies.
     track_selection: Option<tracks::TrackSelection>,
-    /// "Apply to folder" (Encoding defaults section): this item is the folder master for the
-    /// per-file encoding overrides — every change is pushed to the other Pending items that
-    /// share its source directory, and their Options popups are disabled while the flag is on.
-    folder_sync_enc: bool,
-    /// "Apply to folder" (Streams section): the track selection is pushed to every Pending item
-    /// from the same folder whose probed track layout matches (see [`tracks::fingerprint`]).
-    folder_sync_streams: bool,
+    /// "Apply to folder": this item is the master of its source folder — every Pending item
+    /// from the same directory follows its encoding overrides and its track selection (the
+    /// track selection only propagates to items whose probed layout matches); while on, the
+    /// other items' Options stay read-only.
+    folder_sync: bool,
 }
 
 /// Effective target VMAF for a queue item: the per-item override when set, otherwise the
@@ -317,8 +315,7 @@ fn options_active(item: &QueueItem) -> bool {
         || item.audio_codec_override.is_some()
         || item.stereo_3d_override.is_some()
         || item.track_selection.is_some()
-        || item.folder_sync_enc
-        || item.folder_sync_streams
+        || item.folder_sync
 }
 
 /// Human-readable summary of the active overrides for the Options button tooltip.
@@ -338,8 +335,7 @@ fn options_summary(item: &QueueItem) -> String {
     if let Some(i) = item.audio_codec_override { parts.push(format!("Audio {}", AUDIO_CODEC_OPTIONS[i.min(AUDIO_CODEC_OPTIONS.len() - 1)])); }
     if let Some(s) = &item.stereo_3d_override { parts.push(format!("3D {s:?}")); }
     if item.track_selection.is_some() { parts.push("tracks".to_string()); }
-    if item.folder_sync_enc { parts.push("folder enc sync".to_string()); }
-    if item.folder_sync_streams { parts.push("folder streams sync".to_string()); }
+    if item.folder_sync { parts.push("folder sync".to_string()); }
     parts.join(", ")
 }
 
@@ -349,7 +345,7 @@ fn folder_master<'a>(items: &'a [QueueItem], folder: &std::path::Path) -> Option
     items.iter().find(|it| {
         matches!(it.status, QueueStatus::Pending)
             && it.input_path.parent() == Some(folder)
-            && (it.folder_sync_enc || it.folder_sync_streams)
+            && it.folder_sync
     })
 }
 
@@ -862,8 +858,7 @@ fn save_queue_state(items: &[QueueItem]) {
         if let Some(s) = &it.stereo_3d_override { m.insert("stereo_3d_override".into(), serde_json::to_value(s).unwrap_or(serde_json::Value::Null)); }
         if let Some(t) = &it.track_selection { m.insert("track_selection".into(), serde_json::to_value(t).unwrap_or(serde_json::Value::Null)); }
         // "Apply to folder" flags: only written when on, so old queue_state.json files stay clean.
-        if it.folder_sync_enc { m.insert("folder_sync_enc".into(), serde_json::json!(true)); }
-        if it.folder_sync_streams { m.insert("folder_sync_streams".into(), serde_json::json!(true)); }
+        if it.folder_sync { m.insert("folder_sync".into(), serde_json::json!(true)); }
         m
             })
             .collect::<Vec<_>>(),
@@ -909,10 +904,13 @@ fn load_queue_state() -> Vec<QueueItem> {
         let audio_codec_override = item.get("audio_codec_override").and_then(|x| x.as_u64()).map(|n| n as usize);
         let stereo_3d_override = item.get("stereo_3d_override").and_then(|x| serde_json::from_value::<stereo3d::Stereo3dSetting>(x.clone()).ok());
         let track_selection = item.get("track_selection").and_then(|x| serde_json::from_value::<tracks::TrackSelection>(x.clone()).ok());
-        let folder_sync_enc = item.get("folder_sync_enc").and_then(|x| x.as_bool()).unwrap_or(false);
-        let folder_sync_streams = item.get("folder_sync_streams").and_then(|x| x.as_bool()).unwrap_or(false);
+        // Single "folder_sync" flag since 0.99.1; older queue_state.json files carry the two
+        // per-section flags — either of them being on keeps the unified flag on.
+        let folder_sync = item.get("folder_sync").and_then(|x| x.as_bool()).unwrap_or(false)
+            || item.get("folder_sync_enc").and_then(|x| x.as_bool()).unwrap_or(false)
+            || item.get("folder_sync_streams").and_then(|x| x.as_bool()).unwrap_or(false);
         if let (Some(ip), Some(op)) = (input_path, output_path) {
-            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5, target_override, format_override, preset_override, film_grain_override, ten_bit_override, audio_codec_override, stereo_3d_override, track_selection, folder_sync_enc, folder_sync_streams });
+            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5, target_override, format_override, preset_override, film_grain_override, ten_bit_override, audio_codec_override, stereo_3d_override, track_selection, folder_sync });
         }
     }
     out
@@ -1821,8 +1819,7 @@ impl ChunkEncoderApp {
                 audio_codec_override: None,
                 stereo_3d_override: None,
                 track_selection: None,
-                folder_sync_enc: false,
-                folder_sync_streams: false,
+                folder_sync: false,
             });
         }
         self.persist_queue();
@@ -2146,12 +2143,8 @@ impl ChunkEncoderApp {
                         }
                     }
                     win.show(ctx, |ui| {
-                        self.draw_item_options(ui, &path);
-                        ui.add_space(6.0);
-                        if ui.button(RichText::new("Close").small()).clicked() {
-                            self.open_options_item = None;
-                        }
-                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        let close = self.draw_item_options(ui, &path);
+                        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                             self.open_options_item = None;
                         }
                     });
@@ -3046,7 +3039,6 @@ impl ChunkEncoderApp {
                 // Manual drag-reorder: egui's widget-drag hit-testing proved unreliable for
                 // these rows, so press/release positions are hit-tested against the row rects
                 // painted on the previous frame.
-                self.no_drag_rects.clear();
                 if let Some(p) = c.ctx().input(|i| i.pointer.latest_pos()) {
                     let pressed = c.ctx().input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
                     let released = c.ctx().input(|i| i.pointer.any_released());
@@ -3077,6 +3069,9 @@ impl ChunkEncoderApp {
                         }
                     }
                 }
+                // Re-arm the button rects after the press check: the check above uses the
+                // previous frame's rects, so presses on row buttons never start a drag.
+                self.no_drag_rects.clear();
                 let items = self.queue.lock().unwrap().clone();
                 // Insertion indicator: while dragging, the first row whose vertical center
                 // is below the pointer is where the dragged row would land.
@@ -3312,15 +3307,15 @@ impl ChunkEncoderApp {
     /// pick its exact stream selection. Overrides left unset stay None (they inherit the
     /// GLOBAL ENGINE values). The stream list is probed on a background thread the first time
     /// the window opens, so dropping a folder of many files never blocks the UI.
-    fn draw_item_options(&mut self, ui: &mut egui::Ui, path: &std::path::Path) {
+    fn draw_item_options(&mut self, ui: &mut egui::Ui, path: &std::path::Path) -> bool {
         // Effective current values (override ?? global); the clone keeps the queue lock from
         // being held across widget calls.
-        let (fmt_idx, preset_idx, grain, audio_idx, stereo_idx, folder_sync_enc, folder_sync_streams, target_ovr) = {
+        let (fmt_idx, preset_idx, grain, audio_idx, stereo_idx, folder_sync, target_ovr) = {
             let q = self.queue.lock().unwrap();
             match q.iter().find(|it| it.input_path == path) {
                 None => {
                     ui.label(RichText::new("Item removed from the queue.").small());
-                    return;
+                    return false;
                 }
                 Some(it) => (
                     it.format_override.unwrap_or(self.format_idx),
@@ -3334,8 +3329,7 @@ impl ChunkEncoderApp {
                         Some(stereo3d::Stereo3dSetting::Tab) => 3,
                         None => self.stereo_3d_idx,
                     },
-                    it.folder_sync_enc,
-                    it.folder_sync_streams,
+                    it.folder_sync,
                     it.target_override,
                 ),
             }
@@ -3346,14 +3340,8 @@ impl ChunkEncoderApp {
         let mut vmaf_sel = vmaf_cur;
         let (grain_mode, grain_level) = grain;
         ui.set_min_width(240.0);
-        let mut folder_enc = folder_sync_enc;
-        let enc_prev = folder_enc;
-        let mut folder_streams = folder_sync_streams;
-        ui.horizontal(|r| {
-            r.strong("Encoding defaults");
-            r.add_space(10.0);
-            r.checkbox(&mut folder_enc, "Apply to folder").on_hover_text("Push this item's encoding overrides (Format, Preset, Film grain, Audio, 3D) to every other pending item from the same folder. The other items' Options stay read-only until the checkbox is cleared.");
-        });
+        let mut folder_sync = folder_sync;
+        ui.strong("Encoding defaults");
         ui.add_space(2.0);
         // Effective-current selections; the change handlers run after the grid so every
         // widget has settled. Format changes also re-derive this item's output path.
@@ -3485,11 +3473,10 @@ impl ChunkEncoderApp {
         }
         // "Apply to folder" (Encoding defaults): persist the toggle and push this item's
         // overrides to the rest of its folder whenever the section changed or the toggle flipped.
-        if enc_changed || folder_enc != enc_prev {
+        if enc_changed {
             let mut q = self.queue.lock().unwrap();
             if let Some(it) = q.iter_mut().find(|x| x.input_path == path) {
-                it.folder_sync_enc = folder_enc;
-                if folder_enc {
+                if it.folder_sync {
                     let m = it.clone();
                     propagate_folder_enc(&mut q, &m, self.format_idx, self.add_av1_suffix, &self.batch_output_dir);
                 }
@@ -3500,12 +3487,7 @@ impl ChunkEncoderApp {
         // the GLOBAL ENGINE → Tracks menu.
         ui.add_space(4.0);
         ui.separator();
-        let streams_prev = folder_streams;
-        ui.horizontal(|r| {
-            r.strong("Streams");
-            r.add_space(10.0);
-            r.checkbox(&mut folder_streams, "Apply to folder").on_hover_text("Push this item's track selection to every other pending item from the same folder whose probed track layout matches (same streams, languages, codecs). Items with a different layout are skipped and reported in the console.");
-        });
+        ui.strong("Streams");
         let probe = self.track_probe_cache.get(path).cloned();
         let probing = self.track_probe_rx.as_ref().map(|(p, _)| p == path).unwrap_or(false);
         if probe.is_none() && !probing {
@@ -3538,13 +3520,8 @@ impl ChunkEncoderApp {
         }
         // "Apply to folder" (Streams): persist the toggle and (re)run the background sync that
         // pushes this selection to the folder items with a matching track layout.
-        if streams_sel_changed || folder_streams != streams_prev {
-            {
-                let mut q = self.queue.lock().unwrap();
-                if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.folder_sync_streams = folder_streams; }
-                save_queue_state(&q);
-            }
-            if folder_streams { self.trigger_folder_streams_sync(path.to_path_buf()); }
+        if streams_sel_changed && folder_sync {
+            self.trigger_folder_streams_sync(path.to_path_buf());
         }
         // "Reset to defaults" clears every override of this item (streams included).
         if reset_all {
@@ -3562,6 +3539,34 @@ impl ChunkEncoderApp {
             }
             save_queue_state(&q);
         }
+        // Bottom row: the single "Apply to folder" checkbox, right-aligned, next to Close.
+        // Switching it on makes this item the master of its source folder: the encoding
+        // overrides and the track selection are pushed to the other pending items right away
+        // (the track selection only to items whose probed layout matches).
+        ui.add_space(6.0);
+        let mut close = false;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |r| {
+            if r
+                .checkbox(&mut folder_sync, "Apply to folder")
+                .on_hover_text("Make this item the master of its source folder: the other pending items from the same directory follow its encoding overrides and its track selection (the track selection only to items whose probed track layout matches; the others are skipped and reported in the console). Their Options stay read-only while this is on.")
+                .changed()
+            {
+                {
+                    let mut q = self.queue.lock().unwrap();
+                    if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.folder_sync = folder_sync; }
+                    if folder_sync {
+                        if let Some(m) = q.iter().find(|x| x.input_path == path).cloned() {
+                            propagate_folder_enc(&mut q, &m, self.format_idx, self.add_av1_suffix, &self.batch_output_dir);
+                        }
+                    }
+                    save_queue_state(&q);
+                }
+                if folder_sync { self.trigger_folder_streams_sync(path.to_path_buf()); }
+            }
+            r.add_space(10.0);
+            close = r.button(RichText::new("Close").small()).clicked();
+        });
+        close
     }
     fn draw_progress_bar(&mut self, s: &mut Ui) {
         // Read live progress without blocking: fall back to the last cached snapshot when the
@@ -4930,17 +4935,21 @@ mod tests {
             ..Default::default()
         };
         assert!(!super::options_active(&item), "clean item is not active");
-        item.folder_sync_enc = true;
-        assert!(super::options_active(&item), "folder enc sync marks the item active");
-        item.folder_sync_enc = false;
-        item.folder_sync_streams = true;
-        assert!(super::options_active(&item), "folder streams sync marks the item active");
-        // The flags survive the queue_state.json roundtrip; absent keys stay false.
+        item.folder_sync = true;
+        assert!(super::options_active(&item), "folder sync marks the item active");
+        // The flag survives the queue_state.json roundtrip.
         super::save_queue_state(std::slice::from_ref(&item));
         let loaded = super::load_queue_state();
         assert_eq!(loaded.len(), 1);
-        assert!(loaded[0].folder_sync_streams, "flag must persist");
-        assert!(!loaded[0].folder_sync_enc, "untouched flag must stay false");
+        assert!(loaded[0].folder_sync, "flag must persist");
+        // Legacy per-section flags from older queue_state.json files keep it on.
+        let _ = std::fs::write(
+            embed::exe_dir().join("queue_state.json"),
+            "[{\"input_path\":\"b.mkv\",\"output_path\":\"b.mkv\",\"folder_sync_enc\":true}]",
+        );
+        let loaded = super::load_queue_state();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].folder_sync, "legacy enc flag migrates to the unified one");
     }
 
     #[test]
@@ -4948,7 +4957,7 @@ mod tests {
         let items = vec![
             super::QueueItem {
                 input_path: "s1/ep01.mkv".into(), output_path: "o1".into(),
-                folder_sync_enc: true, ..Default::default()
+                folder_sync: true, ..Default::default()
             },
             super::QueueItem {
                 input_path: "s1/ep02.mkv".into(), output_path: "o2".into(),
@@ -4956,13 +4965,13 @@ mod tests {
             },
             super::QueueItem {
                 input_path: "s2/ep01.mkv".into(), output_path: "o3".into(),
-                folder_sync_streams: true, ..Default::default()
+                folder_sync: true, ..Default::default()
             },
             // A finished item keeps its flag but must not command the folder anymore.
             super::QueueItem {
                 input_path: "s3/ep01.mkv".into(), output_path: "o4".into(),
                 status: super::QueueStatus::Done("ok".into()),
-                folder_sync_enc: true, ..Default::default()
+                folder_sync: true, ..Default::default()
             },
         ];
         let m = super::folder_master(&items, std::path::Path::new("s1")).expect("s1 master");
