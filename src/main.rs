@@ -628,6 +628,8 @@ struct SavedPrefs {
     /// SESSION-level default track-filter rule (persisted as "track_filter"; absent keys in
     /// older settings.json fall back to the keep-all default).
     track_filter: tracks::TrackFilter,
+    /// Last folder used in a file/folder dialog; the next dialog opens there when it still exists.
+    last_folder: String,
 }
 
 /// Theme selection for the window. `Auto` follows the operating system's preferred color scheme at
@@ -694,6 +696,7 @@ fn load_settings() -> Option<SavedPrefs> {
         track_filter: v.get("track_filter")
             .and_then(|x| serde_json::from_value::<tracks::TrackFilter>(x.clone()).ok())
             .unwrap_or_default(),
+        last_folder: v.get("last_folder").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
     })
 }
 
@@ -740,6 +743,7 @@ fn save_settings(p: &SavedPrefs) {
         "audio_codec_idx": p.audio_codec_idx,
         "stereo_3d_mode": serde_json::to_value(p.stereo_3d).unwrap_or(serde_json::Value::String("auto".into())),
         "track_filter": serde_json::to_value(&p.track_filter).unwrap_or(serde_json::Value::Null),
+        "last_folder": p.last_folder,
     });
     let _ = write_text_atomic(&path, &serde_json::to_string_pretty(&json).unwrap_or_default());
 }
@@ -1263,6 +1267,14 @@ pub struct ChunkEncoderApp {
     options_anchor: Option<egui::Rect>,
     // False until the anchor position has been applied once (allows dragging afterwards).
     options_posed: bool,
+    // Last folder used in a dialog; new dialogs open there (persisted in settings.json).
+    last_folder: String,
+    // True while a queue run is in flight; the window title flashes a completion summary when
+    // the last item settles, and is restored when the next run starts.
+    queue_run_active: bool,
+    title_notice: bool,
+    // Row index currently hovered by a queue drag (drop-target highlight).
+    drop_hover: Option<usize>,
     // Screenshot mode (CHUNKENCODER_SHOT=<name>): (name, frames drawn, start time) — once the
     // UI has settled (lazy probes included) the window is captured to assets/ and the app exits.
     shot: Option<(String, u32, std::time::Instant)>,
@@ -1362,6 +1374,7 @@ impl ChunkEncoderApp {
                         audio_codec_idx: 0,
                         stereo_3d: stereo3d::Stereo3dSetting::Auto,
                         track_filter: tracks::TrackFilter::default(),
+                        last_folder: String::new(),
                     },
                 ),
             };
@@ -1444,6 +1457,10 @@ impl ChunkEncoderApp {
             open_options_item: None,
             options_anchor: None,
             options_posed: false,
+            last_folder: saved_prefs.last_folder.clone(),
+            queue_run_active: false,
+            title_notice: false,
+            drop_hover: None,
             shot: None,
             batch_dir_dialog: None,
             saved_prefs,
@@ -1799,7 +1816,7 @@ impl ChunkEncoderApp {
     /// Open the multi-file picker on a background thread; the selection arrives via mpsc and is
     /// handled in ui() the same way as source/output dialogs.
     fn choose_files(&mut self, ctx: &egui::Context) {
-        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let dir = self.dialog_start_dir();
         let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<PathBuf>>>();
         self.queue_dialog = Some(rx);
         std::thread::spawn(move || {
@@ -1817,7 +1834,7 @@ impl ChunkEncoderApp {
     /// scanned recursively (via expand_drop_paths) and its videos are queued with their relative
     /// subfolder structure preserved.
     fn choose_folder(&mut self, ctx: &egui::Context) {
-        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let dir = self.dialog_start_dir();
         let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
         self.queue_folder_dialog = Some(rx);
         std::thread::spawn(move || {
@@ -1833,7 +1850,7 @@ impl ChunkEncoderApp {
     /// Open the folder picker for "BD Folder…" on a background thread; the selected folder is
     /// checked for a BDMV structure and, when recognized, becomes the single-file source.
     fn choose_bd_folder(&mut self, ctx: &egui::Context) {
-        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let dir = self.dialog_start_dir();
         let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
         self.bd_folder_dialog = Some(rx);
         std::thread::spawn(move || {
@@ -1844,6 +1861,20 @@ impl ChunkEncoderApp {
             let _ = tx.send(p);
         });
         ctx.request_repaint();
+    }
+
+    /// Starting directory for file/folder dialogs: the last folder used, when it still exists,
+    /// otherwise the current directory.
+    fn dialog_start_dir(&self) -> PathBuf {
+        if !self.last_folder.is_empty() && PathBuf::from(&self.last_folder).is_dir() {
+            return PathBuf::from(&self.last_folder);
+        }
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    /// Remember the folder a dialog resolved to, so the next dialog opens there.
+    fn remember_folder(&mut self, folder: &std::path::Path) {
+        self.last_folder = folder.display().to_string();
     }
 
     /// Remove finished items only (terminal_only=true) or every item (terminal_only=false).
@@ -1902,6 +1933,9 @@ impl ChunkEncoderApp {
             .filter(|it| matches!(it.status, QueueStatus::Pending))
             .count();
         if pending == 0 { return false; }
+        // Arm the completion notice: the window title flashes the summary when the last item
+        // settles (see the queue polling block in ui()).
+        self.queue_run_active = true;
         self.encode_started_at = Some(std::time::Instant::now());
         self.final_elapsed = None;
         self.final_summary = None;
@@ -1991,6 +2025,28 @@ impl ChunkEncoderApp {
             self.poll_startup_probes();
             // Same for the lazy per-item track probes opened from the queue "Options..." popups.
             if self.track_probe_rx.is_some() { self.poll_track_probes(); }
+            // Queue-run completion notice: flash the window title with the ok/failed counts when
+            // the last item settles; a new run restores the plain title.
+            if self.title_notice && self.queue_run_active {
+                self.title_notice = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("ChunkEncoder {}", display_version())));
+            }
+            if self.queue_run_active {
+                let (done, failed, active) = {
+                    let q = self.queue.lock().unwrap();
+                    (
+                        q.iter().filter(|it| matches!(it.status, QueueStatus::Done(_))).count(),
+                        q.iter().filter(|it| matches!(it.status, QueueStatus::Failed(_))).count(),
+                        q.iter().any(|it| matches!(it.status, QueueStatus::Pending | QueueStatus::Running)),
+                    )
+                };
+                if !active {
+                    self.queue_run_active = false;
+                    self.title_notice = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                        "✔ ChunkEncoder {} — queue completed: {} ok / {} failed", display_version(), done, failed)));
+                }
+            }
             if ctx.input(|i| i.viewport().close_requested()) {
                 self.cancelled.store(true, Ordering::Relaxed);
                 if let Some(reg) = &self.cancel_registry { crate::ffmpeg::kill_active(reg); }
@@ -2105,6 +2161,7 @@ impl ChunkEncoderApp {
                     _ => stereo3d::Stereo3dSetting::Auto,
                 },
                 track_filter: self.track_filter.clone(),
+                last_folder: self.last_folder.clone(),
             };
             if self.saved_prefs != prefs {
                 self.saved_prefs = prefs;
@@ -2146,6 +2203,9 @@ impl ChunkEncoderApp {
             if let Some(rx) = self.queue_dialog.take() {
                 match rx.try_recv() {
                     Ok(Some(paths)) => {
+                        if let Some(first) = paths.first() {
+                            if let Some(parent) = first.parent() { self.remember_folder(parent); }
+                        }
                         self.append_to_queue(&paths.iter().map(|p| (p.clone(), None)).collect::<Vec<_>>());
                         ctx.request_repaint();
                     }
@@ -2161,6 +2221,7 @@ impl ChunkEncoderApp {
             if let Some(rx) = self.queue_folder_dialog.take() {
                 match rx.try_recv() {
                     Ok(Some(dir)) => {
+                        self.remember_folder(&dir);
                         self.append_to_queue(&expand_drop_paths(&[dir]));
                         ctx.request_repaint();
                     }
@@ -2176,6 +2237,7 @@ impl ChunkEncoderApp {
             if let Some(rx) = self.bd_folder_dialog.take() {
                 match rx.try_recv() {
                     Ok(Some(dir)) => {
+                        self.remember_folder(&dir);
                         match crate::bluray::detect_bluray_root(&dir) {
                             Some(root) => self.set_source_from_path(&root.to_string_lossy()),
                             None => crate::ffmpeg::log_warning(&self.shared_log, format!(
@@ -2197,6 +2259,7 @@ impl ChunkEncoderApp {
             if let Some(rx) = self.batch_dir_dialog.take() {
                 match rx.try_recv() {
                     Ok(Some(p)) => {
+                        self.remember_folder(&p);
                         self.batch_output_dir = Some(p);
                         self.sync_outputs_to_format();
                         ctx.request_repaint();
@@ -2947,98 +3010,161 @@ impl ChunkEncoderApp {
                     .max_height(155.0)
                     .auto_shrink([false, true])
                     .show(c, |inner| {
-                        for it in items.iter() {
-                            let (badge, color) = match &it.status {
-                                QueueStatus::Pending => ("Pending", Color32::from_rgb(235, 195, 80)),
-                                QueueStatus::Running => ("Running", Color32::from_rgb(120, 180, 235)),
-                                QueueStatus::Done(_) => ("Done", Color32::from_rgb(90, 220, 120)),
-                                QueueStatus::Failed(_) => ("Failed", Color32::from_rgb(235, 90, 90)),
-                                QueueStatus::Cancelled => ("Cancelled", Color32::from_rgb(150, 150, 150)),
+                        for (idx, it) in items.iter().enumerate() {
+                            // Drop zone: releasing a dragged row here reorders the queue. The
+                            // highlight uses the previous frame's hover (one-frame lag is fine).
+                            let dragging = egui::DragAndDrop::has_payload_of_type::<usize>(inner.ctx());
+                            let zone_fill = if dragging && self.drop_hover == Some(idx) {
+                                Color32::from_rgba_unmultiplied(255, 170, 60, 36)
+                            } else {
+                                Color32::TRANSPARENT
                             };
-                            let row_resp = inner.horizontal(|h| {
-                                if h.add_enabled(
-                                    matches!(it.status, QueueStatus::Pending),
-                                    egui::Button::new("×").min_size(Vec2::new(22.0, 22.0)),
-                                )
-                                .on_hover_text("Remove this item from the queue.")
-                                .clicked()
-                                {
-                                    let path = it.input_path.clone();
-                                    let mut q = self.queue.lock().unwrap();
-                                    q.retain(|it2| it2.input_path != path);
-                                    save_queue_state(&q);
-                                    h.ctx().request_repaint();
-                                }
-                                h.add_space(4.0);
-                                h.label(RichText::new(badge).color(color));
-                                h.add_space(8.0);
-                                h.label(RichText::new(
-                                    it.output_path
-                                        .file_name()
-                                        .and_then(|f| f.to_str())
-                                        .unwrap_or("?")
-                                        .to_string(),
-                                ).monospace());
-                                // Per-file "Options…" panel (Pending items only): toggles a
-                                // persistent, auto-sized window (rendered in ChunkEncoderApp::ui)
-                                // so picking a nested ComboBox entry never auto-closes it. Shows
-                                // "Options*" once anything is overridden.
-                                let opts_pending = matches!(it.status, QueueStatus::Pending);
-                                let opts_active = options_active(&it);
-                                let opts_label = if opts_active { "Options*" } else { "Options…" };
-                                // "Apply to folder" master state: when another Pending item from
-                                // the same folder holds the checkbox, this row's Options are
-                                // read-only (the master commands the folder); the master's own
-                                // button is highlighted so the group's owner is visible.
-                                let folder = it.input_path.parent();
-                                let folder_master_path = folder.and_then(|f| folder_master(&items, f)).map(|m| m.input_path.clone());
-                                let controlled_by = folder_master_path.as_ref()
-                                    .filter(|m| *m != &it.input_path)
-                                    .and_then(|m| m.file_name().map(|f| f.to_string_lossy().into_owned()));
-                                let is_folder_master = folder_master_path.as_ref().map(|m| *m == it.input_path).unwrap_or(false);
-                                let opts_tip = if let Some(m) = &controlled_by {
-                                    format!("Options controlled by {m} (its \"Apply to folder\" is on). Open that item's Options to change the folder's settings.")
-                                } else if opts_active {
-                                    format!("Per-file overrides active ({}). Click to review or reset them.", options_summary(&it))
-                                } else {
-                                    "Per-file options: override this item's Format / Preset / Film grain / Audio / 3D defaults and pick its exact audio, subtitle, sidecar, chapter and attachment streams. Unset values inherit the GLOBAL ENGINE settings.".to_string()
-                                };
-                                if opts_pending && controlled_by.is_none() {
-                                    let path = it.input_path.clone();
-                                    let is_open = self.open_options_item.as_deref() == Some(path.as_path());
-                                    let label = RichText::new(opts_label).small();
-                                    let label = if is_folder_master { label.color(Color32::from_rgb(255, 170, 60)) } else { label };
-                                    let resp = h.button(label).on_hover_text(opts_tip);
-                                    if resp.clicked() {
-                                        if is_open {
-                                            self.open_options_item = None;
-                                        } else {
-                                            self.open_options_item = Some(path);
-                                            // Anchor the window next to the button that opened it.
-                                            self.options_anchor = Some(resp.rect);
-                                            self.options_posed = false;
-                                        }
+                            let zone_frame = egui::Frame::NONE.fill(zone_fill).inner_margin(1.0);
+                            let (zone_inner, dropped) = inner.dnd_drop_zone::<usize, _>(zone_frame, |ui| {
+                                ui.horizontal(|h| {
+                                    // Grip: drag source that carries this row's index.
+                                    let grip = h.add(
+                                        egui::Label::new(RichText::new("⋮⋮").weak())
+                                            .sense(egui::Sense::drag()),
+                                    );
+                                    if grip.drag_started() {
+                                        egui::DragAndDrop::set_payload(h.ctx(), idx);
                                     }
-                                } else {
-                                    h.add_enabled(false, egui::Button::new(RichText::new(opts_label).small())).on_hover_text(opts_tip);
-                                }
-                                if let Some(msg) = match &it.status {
-                                    QueueStatus::Done(m) => Some(m.clone()),
-                                    QueueStatus::Failed(m) => Some(m.clone()),
-                                    _ => None,
-                                } {
-                                    h.add_space(4.0);
-                                    h.label(RichText::new(msg).color(Color32::from_rgb(150, 150, 150)));
-                                }
+                                    grip.on_hover_text("Drag to reorder the queue.");
+                                    Self::queue_row_body(h, self, it, &items, idx);
+                                });
                             });
+                            self.drop_hover = if zone_inner.response.hovered() && dragging {
+                                Some(idx)
+                            } else if self.drop_hover == Some(idx) {
+                                None
+                            } else {
+                                self.drop_hover
+                            };
+                            if let Some(from) = dropped {
+                                let from = *from;
+                                if from != idx && from < items.len() {
+                                    let mut q = self.queue.lock().unwrap();
+                                    if from < q.len() {
+                                        let item = q.remove(from);
+                                        let at = idx.min(q.len());
+                                        q.insert(at, item);
+                                    }
+                                    save_queue_state(&q);
+                                }
+                            }
                             // Keep the running item visible while it encodes.
                             if matches!(it.status, QueueStatus::Running) {
-                                row_resp.response.scroll_to_me(Some(egui::Align::Center));
+                                zone_inner.response.scroll_to_me(Some(egui::Align::Center));
                             }
                         }
                     });
             }
         });
+    }
+
+    /// One queue row: remove button, status badge, filename, live progress when running, the
+    /// Options… button (with the folder-master logic) and any terminal status message.
+    #[allow(clippy::too_many_arguments)]
+    fn queue_row_body(
+        h: &mut egui::Ui,
+        self_: &mut ChunkEncoderApp,
+        it: &QueueItem,
+        items: &[QueueItem],
+        _idx: usize,
+    ) {
+        let (badge, color) = match &it.status {
+            QueueStatus::Pending => ("Pending", Color32::from_rgb(235, 195, 80)),
+            QueueStatus::Running => ("Running", Color32::from_rgb(120, 180, 235)),
+            QueueStatus::Done(_) => ("Done", Color32::from_rgb(90, 220, 120)),
+            QueueStatus::Failed(_) => ("Failed", Color32::from_rgb(235, 90, 90)),
+            QueueStatus::Cancelled => ("Cancelled", Color32::from_rgb(150, 150, 150)),
+        };
+        if h.add_enabled(
+            matches!(it.status, QueueStatus::Pending),
+            egui::Button::new("×").min_size(Vec2::new(22.0, 22.0)),
+        )
+        .on_hover_text("Remove this item from the queue.")
+        .clicked()
+        {
+            let path = it.input_path.clone();
+            let mut q = self_.queue.lock().unwrap();
+            q.retain(|it2| it2.input_path != path);
+            save_queue_state(&q);
+            h.ctx().request_repaint();
+        }
+        h.add_space(4.0);
+        h.label(RichText::new(badge).color(color));
+        h.add_space(8.0);
+        h.label(RichText::new(
+            it.output_path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or("?")
+                .to_string(),
+        ).monospace());
+        // Live per-file progress while this row is the running one.
+        if matches!(it.status, QueueStatus::Running) {
+            if let Ok(p) = self_.progress.try_lock() {
+                h.add_space(6.0);
+                h.label(RichText::new(format!(
+                    "{:.0}% — ETA {}",
+                    p.fraction() * 100.0,
+                    fmt_duration(p.eta_secs),
+                )).color(Color32::from_rgb(120, 180, 235)));
+            }
+        }
+        // Per-file "Options…" panel (Pending items only): toggles a
+        // persistent, auto-sized window (rendered in ChunkEncoderApp::ui)
+        // so picking a nested ComboBox entry never closes it. Shows
+        // "Options*" once anything is overridden.
+        let opts_pending = matches!(it.status, QueueStatus::Pending);
+        let opts_active = options_active(it);
+        let opts_label = if opts_active { "Options*" } else { "Options…" };
+        // "Apply to folder" master state: when another Pending item from
+        // the same folder holds the checkbox, this row's Options are
+        // read-only (the master commands the folder); the master's own
+        // button is highlighted so the group's owner is visible.
+        let folder = it.input_path.parent();
+        let folder_master_path = folder.and_then(|f| folder_master(items, f)).map(|m| m.input_path.clone());
+        let controlled_by = folder_master_path.as_ref()
+            .filter(|m| *m != &it.input_path)
+            .and_then(|m| m.file_name().map(|f| f.to_string_lossy().into_owned()));
+        let is_folder_master = folder_master_path.as_ref().map(|m| *m == it.input_path).unwrap_or(false);
+        let opts_tip = if let Some(m) = &controlled_by {
+            format!("Options controlled by {m} (its \"Apply to folder\" is on). Open that item's Options to change the folder's settings.")
+        } else if opts_active {
+            format!("Per-file overrides active ({}). Click to review or reset them.", options_summary(it))
+        } else {
+            "Per-file options: override this item's Format / Preset / Film grain / Audio / 3D defaults and pick its exact audio, subtitle, sidecar, chapter and attachment streams. Unset values inherit the GLOBAL ENGINE settings.".to_string()
+        };
+        if opts_pending && controlled_by.is_none() {
+            let path = it.input_path.clone();
+            let is_open = self_.open_options_item.as_deref() == Some(path.as_path());
+            let label = RichText::new(opts_label).small();
+            let label = if is_folder_master { label.color(Color32::from_rgb(255, 170, 60)) } else { label };
+            let resp = h.button(label).on_hover_text(opts_tip);
+            if resp.clicked() {
+                if is_open {
+                    self_.open_options_item = None;
+                } else {
+                    self_.open_options_item = Some(path);
+                    // Anchor the window next to the button that opened it.
+                    self_.options_anchor = Some(resp.rect);
+                    self_.options_posed = false;
+                }
+            }
+        } else {
+            h.add_enabled(false, egui::Button::new(RichText::new(opts_label).small())).on_hover_text(opts_tip);
+        }
+        if let Some(msg) = match &it.status {
+            QueueStatus::Done(m) => Some(m.clone()),
+            QueueStatus::Failed(m) => Some(m.clone()),
+            _ => None,
+        } {
+            h.add_space(4.0);
+            h.label(RichText::new(msg).color(Color32::from_rgb(150, 150, 150)));
+        }
     }
 
     /// Per-item "Options…" window: override any FILE DEFAULTS value for this queued item and
@@ -5231,6 +5357,7 @@ mod tests {
             audio_codec_idx: 2,
             stereo_3d: stereo3d::Stereo3dSetting::Sbs,
             track_filter: tracks::TrackFilter { keep_all: false, langs: vec!["ita".to_string()], chapters: false, attachments: true },
+            last_folder: "G:\\videos\\season1".to_string(),
         };
         save_settings(&p);
         let loaded = load_settings().expect("settings.json not written");
