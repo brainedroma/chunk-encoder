@@ -2,7 +2,7 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
-## Unreleased
+## v0.99 (2026-12-13)
 
 ### Blu-ray: selection by track richness + real track selection (2026-12-13)
 

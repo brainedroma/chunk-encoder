@@ -85,7 +85,7 @@ encoded, measured with libvmaf and re-tried until it meets the target.*
 
 ## Download & quick start
 
-**[⬇ Download v0.98 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v0.98)** —
+**[⬇ Download v0.99 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v0.99)** —
 unpack and run: no installer, no dependencies.
 
 ```
@@ -104,7 +104,7 @@ read from `settings.json` next to the executable; the queue persists in `queue_s
 
 ## Build from source
 
-Requires a Rust toolchain with edition 2024 support (rustc 1.100 or newer was used for v0.98).
+Requires a Rust toolchain with edition 2024 support (rustc 1.100 or newer was used for v0.99).
 
 ```
 cargo build --release
@@ -126,8 +126,8 @@ See `vendor/README.md` for decoder resolution order and licenses.
 
 ## Documentation
 
-- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v0.98_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v0.98_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
-- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v0.98
+- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v0.99_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v0.99_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
+- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v0.99
 - ⚖️ **[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)** — bundled FFmpeg (GPL v3, separate program), JM MVC decoder, Rust crates
 
 ## Repository layout
