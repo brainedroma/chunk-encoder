@@ -1134,9 +1134,12 @@ pub struct ChunkEncoderApp {
     /// (e.g. "Italiano (ac3)"), shown alongside the .srt preview line.
     detected_audio: Vec<String>,
     // Blu-ray folder state: the playlists detected on the current BD source (empty when the
-    // source is not a BD folder) and the playlist dropdown selection index (0 = auto/longest).
+    // source is not a BD folder) and the playlist dropdown selection index (0 = auto/richest).
     bd_playlists: Vec<crate::bluray::BdPlaylist>,
     bd_playlist_idx: usize,
+    /// Playlist number whose streams are currently listed in `source_probe` (BD sources only).
+    /// Used to re-probe the Tracks stream list when the user switches the selected playlist.
+    bd_tracks_for: Option<u32>,
     /// True when the current BD source carries an SSIF dependent view (3D MVC disc).
     bd_is_3d: bool,
     /// CLI `--bd-playlist <N>` override: forces this playlist number for every BD job
@@ -1348,6 +1351,7 @@ impl ChunkEncoderApp {
             detected_audio: Vec::new(),
             bd_playlists: Vec::new(),
             bd_playlist_idx: 0,
+            bd_tracks_for: None,
             bd_is_3d: false,
             bd_playlist_force: None,
             bd_folder_dialog: None,
@@ -1585,8 +1589,8 @@ impl ChunkEncoderApp {
     /// Append files to the batch queue: keeps video containers, dedupes by input path, and
     /// auto-generates the output path using the selected format (original = keep the source's
     /// own container), under the batch output directory (preserving subfolders) when one is set.
-    /// The Blu-ray playlist selected in the source-card dropdown: `None` = auto (the longest
-    /// playlist, matching ffmpeg's bluray: selection); otherwise the dropdown's playlist number.
+    /// The Blu-ray playlist selected in the source-card dropdown: `None` = auto (the richest
+    /// candidate — most audio+subtitle streams); otherwise the dropdown's playlist number.
     /// The CLI `--bd-playlist` override takes precedence over the dropdown.
     fn selected_bd_playlist(&self) -> Option<u32> {
         if let Some(n) = self.bd_playlist_force {
@@ -2059,10 +2063,15 @@ impl ChunkEncoderApp {
             if self.source_path != self.probed_source_path {
                 self.probed_source_path = self.source_path.clone();
                 let bd_root = crate::bluray::detect_bluray_root(std::path::Path::new(&self.source_path));
-                // Blu-ray folder: enumerate the disc's playlists and reset the selection to
-                // auto (longest); probe the bluray: URL instead of the folder itself.
+                // Blu-ray folder: enumerate the disc's playlists, probe the long feature
+                // candidates' track richness, rank them (richest first) and reset the selection
+                // to auto; probe the bluray: URL instead of the folder itself.
                 self.bd_playlists = match &bd_root {
-                    Some(root) => crate::bluray::list_playlists(root),
+                    Some(root) => {
+                        let pl = crate::bluray::list_playlists(root);
+                        let enriched = crate::bluray::enrich_playlists(root, &pl, &self.shared_log, None, None);
+                        crate::bluray::rank_playlists(&enriched)
+                    }
                     None => Vec::new(),
                 };
                 self.bd_playlist_idx = 0;
@@ -2081,11 +2090,18 @@ impl ChunkEncoderApp {
                 };
                 // Probe the loaded source: feeds the detailed stream-selection list of the
                 // GLOBAL ENGINE → Tracks menu and the discovered-language list of the quick
-                // language toggles. probe_item handles both plain files and Blu-ray folders
-                // (sidecar discovery); a BD folder's internal streams resolve at encode time.
+                // language toggles. For a BD folder the internal streams are listed through the
+                // bluray: protocol for the selected (auto = richest candidate) playlist, so the
+                // Tracks menu works for Blu-ray sources too; sidecar discovery is unchanged.
                 self.source_track_selection = None;
+                self.bd_tracks_for = None;
                 if !self.source_path.trim().is_empty() && std::fs::metadata(&self.source_path).is_ok() {
-                    let pi = tracks::probe_item(std::path::Path::new(&self.source_path), &self.shared_log, None, None);
+                    let mut pi = tracks::probe_item(std::path::Path::new(&self.source_path), &self.shared_log, None, None);
+                    if let (Some(root), Some(top)) = (&bd_root, self.bd_playlists.first()) {
+                        let top_num = top.number;
+                        pi.tracks = crate::bluray::probe_bd_playlist_streams(root, top_num, &self.shared_log, None, None);
+                        self.bd_tracks_for = Some(top_num);
+                    }
                     for t in &pi.tracks {
                         merge_languages(&mut self.discovered_languages, &t.language);
                     }
@@ -2095,7 +2111,7 @@ impl ChunkEncoderApp {
                 }
                 // The bluray: protocol stream reports an unreliable duration (the demuxer only
                 // sees the opening packets); replace it with the MPLS playlist duration
-                // (auto = the longest playlist) so the source-info badge stays truthful.
+                // (auto = the richest candidate) so the source-info badge stays truthful.
                 if bd_root.is_some()
                     && let (Some(info), Some(pl)) = (self.source_info.as_mut(), crate::bluray::select_playlist(&self.bd_playlists, None)) {
                         info.duration = pl.duration_secs;
@@ -2120,6 +2136,23 @@ impl ChunkEncoderApp {
                 } else {
                     self.detected_subs = Vec::new();
                     self.detected_audio = Vec::new();
+                }
+            }
+            // BD source: when the user switches the selected playlist, re-probe its stream list
+            // so the Tracks menu reflects the newly selected playlist (auto = richest candidate).
+            if !self.bd_playlists.is_empty() {
+                if let Some(root) = crate::bluray::detect_bluray_root(std::path::Path::new(&self.source_path)) {
+                    let sel_num = self
+                        .selected_bd_playlist()
+                        .or_else(|| self.bd_playlists.first().map(|p| p.number));
+                    if let Some(n) = sel_num {
+                        if self.bd_tracks_for != Some(n) {
+                            if let Some(pi) = self.source_probe.as_mut() {
+                                pi.tracks = crate::bluray::probe_bd_playlist_streams(&root, n, &self.shared_log, None, None);
+                            }
+                            self.bd_tracks_for = Some(n);
+                        }
+                    }
                 }
             }
             if self.busy.load(Ordering::Relaxed) { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
@@ -2216,7 +2249,7 @@ impl ChunkEncoderApp {
                         .on_hover_text("Pick the source file in a file dialog.");
                     if browse_resp.clicked() { self.choose_source(inner.ctx()); }
                     let bd_resp = inner.add(egui::Button::new("BD Folder...").min_size(egui::Vec2::new(second_w, cb_box_h)))
-                        .on_hover_text("Pick a Blu-ray folder (a directory containing BDMV/index.bdmv). The longest playlist (main movie) is selected automatically; 3D MVC discs route through the MVC pipeline.");
+                        .on_hover_text("Pick a Blu-ray folder (a directory containing BDMV/index.bdmv). The playlist with the richest audio+subtitle tracks (the main movie) is selected automatically; 3D MVC discs route through the MVC pipeline.");
                     if bd_resp.clicked() { self.choose_bd_folder(inner.ctx()); }
                 });
             });
@@ -2225,7 +2258,7 @@ impl ChunkEncoderApp {
                 s.horizontal(|h| {
                     h.with_layout(egui::Layout::left_to_right(Align::Center), |inner| {
                         inner.add_sized(egui::Vec2::new(label_col_w, cb_box_h), egui::Label::new("BD playlist").halign(Align::Min))
-                            .on_hover_text("Playlists found on the Blu-ray folder. Auto selects the longest one (the main movie), matching ffmpeg's bluray: behaviour.");
+                            .on_hover_text("Playlists found on the Blu-ray folder. Auto selects the playlist with the richest audio+subtitle track list (the main movie); likely candidates are ranked on top with their track counts.");
                         let bd3d_tag = if self.bd_is_3d { "  ·  3D disc (SSIF)" } else { "" };
                         let sel_label = match self.bd_playlist_idx {
                             0 => match crate::bluray::select_playlist(&self.bd_playlists, None) {
@@ -2241,10 +2274,17 @@ impl ChunkEncoderApp {
                             .selected_text(sel_label)
                             .width(300.0)
                             .show_ui(inner, |ui| {
-                                ui.selectable_value(&mut self.bd_playlist_idx, 0, "Auto (longest playlist)".to_string());
+                                ui.selectable_value(&mut self.bd_playlist_idx, 0, "Auto (richest playlist)".to_string());
                                 ui.separator();
                                 for (i, p) in self.bd_playlists.iter().enumerate() {
-                                    ui.selectable_value(&mut self.bd_playlist_idx, i + 1, format!("{:05} — {}", p.number, crate::bluray::fmt_bd_duration(p.duration_secs)));
+                                    // The top candidate (what Auto picks) is starred; probed
+                                    // candidates show their audio/subtitle track counts.
+                                    let mark = if i == 0 { "★ " } else { "   " };
+                                    let label = match p.richness {
+                                        Some((a, s)) => format!("{mark}{:05} — {} — {}A/{}S", p.number, crate::bluray::fmt_bd_duration(p.duration_secs), a, s),
+                                        None => format!("{mark}{:05} — {}", p.number, crate::bluray::fmt_bd_duration(p.duration_secs)),
+                                    };
+                                    ui.selectable_value(&mut self.bd_playlist_idx, i + 1, label);
                                 }
                             });
                         if self.bd_playlist_idx > self.bd_playlists.len() {
@@ -3764,7 +3804,7 @@ Options:
     --stereo-3d <auto|off|sbs|tab>   3D stereoscopy: auto-detect or force SBS/TAB packing
                            (propagates stereo_mode metadata + SAR/DAR to the output)
     --bd-playlist <N|auto> Blu-ray folder playlist to encode (e.g. 888); auto = the
-                            longest playlist (main movie), the default
+                            richest playlist (main movie), the default
    --no-av1-suffix          Do not append the .av1 suffix to auto-generated output names
   --no-skip-existing       Re-encode even if the output file already exists
   -h, --help               Show this help and exit
@@ -3847,12 +3887,19 @@ fn dry_run_plan(app: &ChunkEncoderApp, input: &std::path::Path, output: &std::pa
     let mut s = String::new();
     s.push_str(&format!("=== DRY RUN: {} ===\n", input.display()));
     // Blu-ray folder: detect the disc, enumerate its playlists and resolve the selection the
-    // same way the engine will (explicit --bd-playlist or the longest playlist). The bluray:
-    // URL replaces the folder path for every probe below.
+    // same way the engine will (explicit --bd-playlist, or auto = the richest candidate). The
+    // bluray: URL replaces the folder path for every probe below.
     let bd_root = crate::bluray::detect_bluray_root(input);
     let (bd_playlists, bd_sel, probe_target) = match &bd_root {
         Some(root) => {
             let pls = crate::bluray::list_playlists(root);
+            // Match the engine: auto-selection ranks by feature richness, so probe the long
+            // candidates before selecting; an explicit --bd-playlist needs no probing.
+            let pls = if app.bd_playlist_force.is_none() {
+                crate::bluray::enrich_playlists(root, &pls, &app.shared_log, None, None)
+            } else {
+                pls
+            };
             let sel = crate::bluray::select_playlist(&pls, app.bd_playlist_force).cloned();
             (pls, sel, crate::bluray::bd_input_url(root))
         }
@@ -3879,7 +3926,7 @@ fn dry_run_plan(app: &ChunkEncoderApp, input: &std::path::Path, output: &std::pa
                     "{:05} ({}) — {}",
                     p.number,
                     crate::bluray::fmt_bd_duration(p.duration_secs),
-                    if app.bd_playlist_force.is_some() { "explicit (--bd-playlist)" } else { "auto (longest)" }
+                    if app.bd_playlist_force.is_some() { "explicit (--bd-playlist)" } else { "auto (richest)" }
                 ),
                 None => "(no playlists found)".to_string(),
             }

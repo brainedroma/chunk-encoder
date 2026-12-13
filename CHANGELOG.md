@@ -2,6 +2,26 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## Unreleased
+
+### Blu-ray: selection by track richness + real track selection (2026-12-13)
+
+- **Auto picks the movie by track richness, not by duration.** The old heuristic ("longest
+  playlist = main movie") selects the background loop on discs that carry one (e.g. a 4h33m
+  menu loop over a 2h25m movie). The playlist with the most audio+subtitle tracks among the
+  long candidates (≥ 10 min) is now selected instead; ties break to the longest, then the
+  lowest number. Verified on a real UHD disc: auto moved from the 1-audio/0-subtitle
+  background loop (00020) to the 7-audio/14-subtitle movie (00800).
+- **Playlist dropdown reordered:** likely feature candidates are listed on top annotated with
+  their track counts (`★ 00800 — 2h25m02s — 7A/14S`), the rest below in numeric order.
+  Dual-cut discs (theatrical + extended) show both versions at the top.
+- **Track selection works for BD folders:** the selected playlist's internal streams are
+  listed through the `bluray:` protocol, so GLOBAL ENGINE → Tracks (and the quick language
+  toggles) reflect the chosen playlist's real audio/subtitle tracks. Switching the playlist
+  in the dropdown re-probes the track list.
+- CLI `--dry-run` reports the same auto-selection ("auto (richest)"); `--bd-playlist`
+  override unchanged.
+
 ## v0.98 (2026-12-12)
 
 ### Added

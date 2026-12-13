@@ -22,6 +22,11 @@ use std::sync::atomic::AtomicBool;
 /// Blu-ray ticks-per-second: MPLS/CLPI time fields are counted in 1/45000 s units.
 pub const BD_TICKS_PER_SEC: f64 = 45000.0;
 
+/// Minimum duration (seconds) for a playlist to count as a main-feature candidate. Shorter
+/// playlists (menus, trailers, sub-10-minute background loops) are never auto-selected and are
+/// listed below the candidates in the playlist dropdown.
+pub const CANDIDATE_MIN_SECS: f64 = 600.0;
+
 /// One `.mpls` playlist discovered under `BDMV/PLAYLIST` (or its BACKUP fallback).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BdPlaylist {
@@ -35,6 +40,10 @@ pub struct BdPlaylist {
     pub marks: Vec<BdMark>,
     /// The playlist's clips in order, with their trimmed In/Out spans (45 kHz ticks).
     pub clips: Vec<BdClip>,
+    /// `(audio, subtitle)` stream counts probed through the `bluray:` protocol for feature-
+    /// candidate ranking. `None` = not probed (short playlists are never candidates; with no
+    /// probed richness anywhere, auto-selection falls back to the longest playlist).
+    pub richness: Option<(usize, usize)>,
 }
 
 /// A PlayListMark entry usable as a chapter: reference play item (0-based) + time in seconds.
@@ -216,6 +225,7 @@ pub fn list_playlists(root: &Path) -> Vec<BdPlaylist> {
                     file_name,
                     marks,
                     clips,
+                    richness: None,
                 });
             }
         }
@@ -228,27 +238,160 @@ pub fn list_playlists(root: &Path) -> Vec<BdPlaylist> {
 }
 
 /// Select the playlist to encode: the explicit `number` when given (None when the disc has no
-/// such playlist), otherwise the longest one (lowest number wins ties — deterministic).
+/// such playlist), otherwise the main-feature candidate with the richest audio+subtitle track
+/// list (ties: longest, then lowest number). When no playlist carries a probed `richness` — e.g.
+/// a caller that did not run [`enrich_playlists`] — this falls back to the longest playlist, so
+/// the historical behaviour is preserved.
 pub fn select_playlist(playlists: &[BdPlaylist], number: Option<u32>) -> Option<&BdPlaylist> {
     if let Some(n) = number {
         return playlists.iter().find(|p| p.number == n);
     }
-    let mut best: Option<&BdPlaylist> = None;
-    for p in playlists {
-        match best {
-            None => best = Some(p),
-            Some(b) => {
-                // Longest wins; ties resolve to the lower playlist number regardless of the
-                // input order, so the selection is deterministic.
-                if p.duration_secs > b.duration_secs
-                    || (p.duration_secs == b.duration_secs && p.number < b.number)
-                {
-                    best = Some(p);
+    // A probed candidate beats an unprobed one; among probed playlists the richest wins, then
+    // the longest, then the lowest number. With nothing probed this reduces to longest/lowest.
+    fn better(p: &BdPlaylist, b: &BdPlaylist) -> bool {
+        match (p.richness, b.richness) {
+            (Some((pa, ps)), Some((ba, bs))) => {
+                let (pr, br) = (pa + ps, ba + bs);
+                if pr != br {
+                    return pr > br;
                 }
             }
+            (Some(_), None) => return true,
+            (None, Some(_)) => return false,
+            (None, None) => {}
+        }
+        if p.duration_secs != b.duration_secs {
+            return p.duration_secs > b.duration_secs;
+        }
+        p.number < b.number
+    }
+    let mut best: Option<&BdPlaylist> = None;
+    for p in playlists {
+        if best.map(|b| better(p, b)).unwrap_or(true) {
+            best = Some(p);
         }
     }
     best
+}
+
+/// Probe one playlist's `(audio, subtitle)` stream counts through the `bluray:` protocol. A
+/// header-level ffprobe (no decode); `None` when the probe fails. The real movie carries many
+/// audio/subtitle tracks while a background loop carries few, which is what ranks candidates.
+pub fn probe_playlist_richness(
+    root: &Path,
+    number: u32,
+    log: &crate::ffmpeg::CmdLog,
+    cancelled: Option<&AtomicBool>,
+    registry: Option<&crate::ffmpeg::ProcessRegistry>,
+) -> Option<(usize, usize)> {
+    let ff = crate::embed::ffprobe_path();
+    let mut args: Vec<String> = vec![
+        ff.to_string_lossy().into(),
+        "-v".into(),
+        "error".into(),
+        "-playlist".into(),
+        number.to_string(),
+        "-show_entries".into(),
+        "stream=codec_type".into(),
+        "-of".into(),
+        "json".into(),
+    ];
+    args.extend(["-i".into(), bd_input_url(root)]);
+    let (ok, stdout, _stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
+    if !ok || stdout.trim().is_empty() {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_str(&stdout).ok()?;
+    let mut audio = 0usize;
+    let mut sub = 0usize;
+    if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
+        for st in streams {
+            match st.get("codec_type").and_then(|v| v.as_str()) {
+                Some("audio") => audio += 1,
+                Some("subtitle") => sub += 1,
+                _ => {}
+            }
+        }
+    }
+    Some((audio, sub))
+}
+
+/// Fill `richness` for every playlist at least [`CANDIDATE_MIN_SECS`] long (the feature
+/// candidates). Short playlists are left `None` — probing them would only cost time. Returns a
+/// new list; the input is untouched.
+pub fn enrich_playlists(
+    root: &Path,
+    playlists: &[BdPlaylist],
+    log: &crate::ffmpeg::CmdLog,
+    cancelled: Option<&AtomicBool>,
+    registry: Option<&crate::ffmpeg::ProcessRegistry>,
+) -> Vec<BdPlaylist> {
+    playlists
+        .iter()
+        .map(|p| {
+            let mut q = p.clone();
+            if p.duration_secs >= CANDIDATE_MIN_SECS {
+                q.richness = probe_playlist_richness(root, p.number, log, cancelled, registry);
+            }
+            q
+        })
+        .collect()
+}
+
+/// Reorder playlists for the dropdown: long feature candidates first — richest audio+subtitle
+/// list first, then longest, then lowest number — followed by everything else by playlist
+/// number. Pure (no I/O); expects [`enrich_playlists`] to have run so candidates carry richness.
+pub fn rank_playlists(playlists: &[BdPlaylist]) -> Vec<BdPlaylist> {
+    let mut top: Vec<BdPlaylist> = playlists
+        .iter()
+        .filter(|p| p.duration_secs >= CANDIDATE_MIN_SECS)
+        .cloned()
+        .collect();
+    let mut rest: Vec<BdPlaylist> = playlists
+        .iter()
+        .filter(|p| p.duration_secs < CANDIDATE_MIN_SECS)
+        .cloned()
+        .collect();
+    top.sort_by(|a, b| {
+        let ra = a.richness.map(|(x, y)| x + y).unwrap_or(0);
+        let rb = b.richness.map(|(x, y)| x + y).unwrap_or(0);
+        rb.cmp(&ra)
+            .then(b.duration_secs.partial_cmp(&a.duration_secs).unwrap_or(Ordering::Equal))
+            .then(a.number.cmp(&b.number))
+    });
+    rest.sort_by_key(|p| p.number);
+    top.extend(rest);
+    top
+}
+
+/// List one playlist's streams (codec, language, title, forced) through the `bluray:` protocol
+/// so the Tracks menu can offer real stream selection for a Blu-ray source. Parsed with
+/// `tracks::parse_probe_json`, so the ordinals match the extracted working MKV the remux maps.
+pub fn probe_bd_playlist_streams(
+    root: &Path,
+    number: u32,
+    log: &crate::ffmpeg::CmdLog,
+    cancelled: Option<&AtomicBool>,
+    registry: Option<&crate::ffmpeg::ProcessRegistry>,
+) -> Vec<crate::tracks::TrackInfo> {
+    let ff = crate::embed::ffprobe_path();
+    let mut args: Vec<String> = vec![
+        ff.to_string_lossy().into(),
+        "-v".into(),
+        "error".into(),
+        "-playlist".into(),
+        number.to_string(),
+        "-show_entries".into(),
+        "stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=forced".into(),
+        "-of".into(),
+        "json".into(),
+    ];
+    args.extend(["-i".into(), bd_input_url(root)]);
+    let (ok, stdout, _stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
+    if !ok || stdout.trim().is_empty() {
+        return Vec::new();
+    }
+    crate::tracks::parse_probe_json(&stdout)
 }
 
 /// True when the disc carries SSIF dependent-view streams (3D MVC Blu-ray).
@@ -420,6 +563,13 @@ pub fn extract_playlist(
         ));
     }
     crate::ffmpeg::log_push(log, format!("[BD] Blu-ray folder: {}", root.display()));
+    // Auto-selection ranks candidates by feature richness (most audio+subtitle streams), so
+    // probe the long playlists before selecting; an explicit --bd-playlist needs no probing.
+    let playlists = if playlist_number.is_none() {
+        enrich_playlists(root, &playlists, log, cancelled, registry)
+    } else {
+        playlists
+    };
     let table = playlists
         .iter()
         .map(|p| format!("{:05} ({})", p.number, fmt_bd_duration(p.duration_secs)))
@@ -789,11 +939,11 @@ mod tests {
     #[test]
     fn select_playlist_picks_longest_and_honors_override() {
         let playlists = vec![
-            BdPlaylist { number: 0, duration_secs: 200.0, file_name: "00000.mpls".into(), marks: vec![], clips: vec![] },
-            BdPlaylist { number: 888, duration_secs: 320.0, file_name: "00888.mpls".into(), marks: vec![], clips: vec![] },
-            BdPlaylist { number: 1234, duration_secs: 5.0, file_name: "01234.mpls".into(), marks: vec![], clips: vec![] },
+            BdPlaylist { number: 0, duration_secs: 200.0, file_name: "00000.mpls".into(), marks: vec![], clips: vec![], richness: None },
+            BdPlaylist { number: 888, duration_secs: 320.0, file_name: "00888.mpls".into(), marks: vec![], clips: vec![], richness: None },
+            BdPlaylist { number: 1234, duration_secs: 5.0, file_name: "01234.mpls".into(), marks: vec![], clips: vec![], richness: None },
         ];
-        // Auto: the longest.
+        // No richness probed anywhere: auto falls back to the longest.
         assert_eq!(select_playlist(&playlists, None).map(|p| p.number), Some(888));
         // Explicit override wins over the longest.
         assert_eq!(select_playlist(&playlists, Some(0)).map(|p| p.number), Some(0));
@@ -802,11 +952,42 @@ mod tests {
         assert_eq!(select_playlist(&playlists, Some(9999)), None);
         // Tie: lowest number wins (deterministic).
         let tie = vec![
-            BdPlaylist { number: 7, duration_secs: 100.0, file_name: "00007.mpls".into(), marks: vec![], clips: vec![] },
-            BdPlaylist { number: 3, duration_secs: 100.0, file_name: "00003.mpls".into(), marks: vec![], clips: vec![] },
+            BdPlaylist { number: 7, duration_secs: 100.0, file_name: "00007.mpls".into(), marks: vec![], clips: vec![], richness: None },
+            BdPlaylist { number: 3, duration_secs: 100.0, file_name: "00003.mpls".into(), marks: vec![], clips: vec![], richness: None },
         ];
         assert_eq!(select_playlist(&tie, None).map(|p| p.number), Some(3));
         assert_eq!(select_playlist(&[], None), None);
+    }
+
+    #[test]
+    fn select_playlist_prefers_richest_candidate_over_longest() {
+        // The background loop is longest but track-poor; the movie is richer. Auto must pick
+        // the movie, not the longest playlist.
+        let bg = BdPlaylist { number: 20, duration_secs: (4 * 3600 + 33 * 60) as f64, file_name: "00020.mpls".into(), marks: vec![], clips: vec![], richness: Some((1, 0)) };
+        let movie = BdPlaylist { number: 800, duration_secs: (2 * 3600 + 25 * 60) as f64, file_name: "00800.mpls".into(), marks: vec![], clips: vec![], richness: Some((7, 14)) };
+        let extra = BdPlaylist { number: 300, duration_secs: 300.0, file_name: "00300.mpls".into(), marks: vec![], clips: vec![], richness: None };
+        let playlists = vec![bg.clone(), movie.clone(), extra.clone()];
+        assert_eq!(select_playlist(&playlists, None).map(|p| p.number), Some(800));
+        // A probed candidate beats an unprobed one even when the unprobed one is longest.
+        let mut unprobed_long = bg.clone();
+        unprobed_long.richness = None;
+        unprobed_long.duration_secs = (9 * 3600) as f64;
+        assert_eq!(select_playlist(&vec![unprobed_long, movie.clone()], None).map(|p| p.number), Some(800));
+        // Explicit override still wins over the richest.
+        assert_eq!(select_playlist(&playlists, Some(20)).map(|p| p.number), Some(20));
+    }
+
+    #[test]
+    fn rank_playlists_puts_richest_long_candidates_on_top() {
+        let movie = BdPlaylist { number: 800, duration_secs: 8700.0, file_name: "00800.mpls".into(), marks: vec![], clips: vec![], richness: Some((7, 14)) };
+        let bg = BdPlaylist { number: 20, duration_secs: 16396.0, file_name: "00020.mpls".into(), marks: vec![], clips: vec![], richness: Some((1, 0)) };
+        let short = BdPlaylist { number: 300, duration_secs: 300.0, file_name: "00300.mpls".into(), marks: vec![], clips: vec![], richness: None };
+        let tiny = BdPlaylist { number: 1, duration_secs: 1.0, file_name: "00001.mpls".into(), marks: vec![], clips: vec![], richness: None };
+        // Input in numerical order; output must lead with the rich movie, then the poor long
+        // background, then the short extras by number.
+        let ranked = rank_playlists(&vec![tiny.clone(), short.clone(), bg.clone(), movie.clone()]);
+        let numbers: Vec<u32> = ranked.iter().map(|p| p.number).collect();
+        assert_eq!(numbers, vec![800, 20, 1, 300]);
     }
 
     // ------------------------------------------------------------ arguments / naming
@@ -1055,6 +1236,7 @@ mod tests {
                 BdClip { name: "00000".into(), in_ticks: 0, out_ticks: 45000 },
                 BdClip { name: "99999".into(), in_ticks: 0, out_ticks: 45000 }, // missing file
             ],
+            richness: None,
         };
         assert_eq!(playlist_size_bytes(&dir, &pl), 1234 + 567);
     }
