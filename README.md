@@ -22,8 +22,6 @@
 
 ## At a glance
 
-![ChunkEncoder main window](assets/screenshot-main.png)
-
 *The main window — source &amp; output rows (single file, folder batch or **BD Folder…**),
 the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.*
 
@@ -45,8 +43,6 @@ the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.
 | 📦 **Self-contained** | Every release ships a custom static FFmpeg (SVT-AV1, libvmaf, libbluray…) and the JM MVC reference decoder. One zip — nothing to install. |
 
 ## The queue
-
-![Batch queue with completed and pending items](assets/screenshot-queue.png)
 
 *Completed items keep their size-reduction summary and measured VMAF (mean / p5); pending items
 can carry a **per-item VMAF override** and open the persistent **Options…** window (Format,
