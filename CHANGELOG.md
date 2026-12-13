@@ -2,6 +2,37 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.99.1 (2026-12-13)
+
+A usability and interface-cleanup release: the batch queue becomes folder-aware, drag-reorderable and self-explanatory, while the options UI gets tighter and the reports more transparent.
+
+### Queue: folder-aware operations ("Apply to folder")
+- **One item can command its whole source folder.** Two "Apply to folder" checkboxes (Encoding defaults / Streams) turn an item into the folder's master: its encoding overrides (Format, Preset, Film grain, Audio, 3D, VMAF target) and its track selection propagate to every pending item from the same folder. Track selection only propagates to items whose probed track layout matches (stream fingerprint); mismatched items are skipped and the console reports how many were applied vs skipped. Unchecking releases the folder; items keep their last values.
+- While a folder is mastered, the other items' Options buttons are read-only (the tooltip names the master); the master's button is highlighted so the group's owner is obvious.
+
+### Queue: drag & drop reorder
+- Rows reorder by dragging (press anywhere on a row except its buttons). An orange insertion line shows exactly where the row will land and the dragged row carries the highlight; the order is persisted and drives the worker.
+
+### Queue: status, focus and feedback
+- **Failed items sink to the bottom** of the queue and carry a **Retry** button: one click re-queues them as Pending (keeping their overrides) so options can be adjusted before trying again.
+- The running row shows **its own percentage and ETA** instead of only the global bar.
+- The running row is force-centred **only while the queue stays idle for 60 s**, so the list can be scrolled or reordered during an encode and the view re-follows automatically once you stop.
+- The window **title flashes a completion summary** ("queue completed: N ok / M failed") when the last item settles.
+- The Options window **opens next to the button** that opened it instead of top-left over the queue.
+- Polish: no text selection while dragging, optically centred delete/grip glyphs, uniform combo widths in the Options popup.
+
+### Options: per-item VMAF moved inside
+- The per-row VMAF dropdown became a **"VMAF" row in Options → Encoding defaults** (right after Format), part of the section covered by "Apply to folder". The queue rows stay clean.
+
+### Dialogs and outputs
+- File/folder dialogs **reopen in the last folder used**.
+- With a batch output directory, **each source folder writes under `<base>/<source folder name>`**, so series stay separate automatically.
+
+### Reports, CI and manual
+- The report gains a **retry-reason breakdown** per failed attempt (`quality`, `bitrate-floor`, `p5`), so retry tuning can be driven by data.
+- CI actions bumped to Node-24 targets (`actions/checkout` v7, `actions/cache` v6); the Node-20 deprecation warning is gone.
+- Manual: Blu-ray playlist selection documented as richness-based with resolved track languages (v0.99 follow-up), plus **bitrate-floor guidance for low-resolution/low-quality sources** — the default VMAF model rescales small sources to 1080p before comparing and scores optimistically on them, so the floor is the safety net there.
+
 ## v0.99 (2026-12-13)
 
 ### Blu-ray: selection by track richness + real track selection (2026-12-13)
