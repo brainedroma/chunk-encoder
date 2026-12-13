@@ -2580,7 +2580,7 @@ impl ChunkEncoderApp {
                 let flagged = crate::ffmpeg::mp4_incompatible_codecs(&info.audio_codecs, &info.subtitle_codecs);
                 if !flagged.is_empty() {
                     s.horizontal(|h| {
-                        h.label(RichText::new(format!(
+                        Self::row_label(h, RichText::new(format!(
                             "MP4 compatibility: source codecs ({}) are not natively supported by MP4 and may be converted or dropped",
                             flagged.join(", ")
                         )).color(Color32::from_rgb(180, 83, 9)));
@@ -2613,7 +2613,7 @@ impl ChunkEncoderApp {
         // the final remux (container/codec aware), so they are always carried.
         if !self.detected_audio.is_empty() {
             s.horizontal(|h| {
-                h.label(RichText::new(format!(
+                Self::row_label(h, RichText::new(format!(
                     "{} external audio detected: {} — will be muxed into the output",
                     self.detected_audio.len(), self.detected_audio.join(", ")
                 )).color(Color32::from_rgb(22, 101, 52)));
@@ -2626,7 +2626,7 @@ impl ChunkEncoderApp {
         {
             let fallback = crate::config::default_encoder(&self.available_encoders);
             s.horizontal(|h| {
-                h.label(RichText::new(format!(
+                Self::row_label(h, RichText::new(format!(
                     "Selected encoder ({}) is not available in this ffmpeg build — the job will fall back to '{}'",
                     encs[self.encoder_idx].label, fallback
                 )).color(Color32::from_rgb(180, 83, 9)));
@@ -2958,7 +2958,7 @@ impl ChunkEncoderApp {
         };
         frame.show(s, |c| {
             c.horizontal_wrapped(|h| {
-                h.label(RichText::new(format!("Queue ({} done / {} total)", completed, count)).strong());
+                Self::row_label(h, RichText::new(format!("Queue ({} done / {} total)", completed, count)).strong());
                 h.add_space(8.0);
                 h.separator();
                 // Batch output directory (optional): set the destination for queued outputs;
@@ -3081,9 +3081,21 @@ impl ChunkEncoderApp {
                                 })
                                 .inner_margin(1.0);
                             let row = frame.show(inner, |ui| {
+                                // Vertically centered row: the × button and the drag grip sit on
+                                // the same optical line as the texts.
                                 ui.horizontal(|h| {
-                                    h.label(RichText::new("⋮⋮").weak())
+                                    // Grip: fixed 22 px cell with the glyph painted optically centered,
+                                    // matching the × button height.
+                                    let (_, grip_rect) = h.allocate_space(egui::vec2(14.0, 22.0));
+                                    h.interact(grip_rect, h.make_persistent_id(("grip", idx)), egui::Sense::hover())
                                         .on_hover_text("Drag the row to reorder the queue.");
+                                    h.painter().text(
+                                        grip_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "⋮",
+                                        egui::FontId::proportional(11.0),
+                                        h.visuals().weak_text_color.unwrap_or(Color32::GRAY),
+                                    );
                                     Self::queue_row_body(h, self, it, &items, idx);
                                 })
                             });
@@ -3096,6 +3108,11 @@ impl ChunkEncoderApp {
                     });
             }
         });
+    }
+
+    /// Non-selectable row label: dragging a queue row must not select its texts.
+    fn row_label(h: &mut egui::Ui, text: egui::RichText) -> egui::Response {
+        h.add(egui::Label::new(text).selectable(false))
     }
 
     /// One queue row: remove button, status badge, filename, live progress when running, the
@@ -3130,24 +3147,27 @@ impl ChunkEncoderApp {
             h.ctx().request_repaint();
         }
         h.add_space(4.0);
-        h.label(RichText::new(badge).color(color));
+        Self::row_label(h, RichText::new(badge).color(color));
         h.add_space(8.0);
-        h.label(RichText::new(
+        Self::row_label(
+            h,
+            RichText::new(
             it.output_path
                 .file_name()
                 .and_then(|f| f.to_str())
                 .unwrap_or("?")
                 .to_string(),
-        ).monospace());
+            ).monospace(),
+        );
         // Live per-file progress while this row is the running one.
         if matches!(it.status, QueueStatus::Running) {
             if let Ok(p) = self_.progress.try_lock() {
                 h.add_space(6.0);
-                h.label(RichText::new(format!(
+                Self::row_label(h, RichText::new(format!(
                     "{:.0}% — ETA {}",
                     p.fraction() * 100.0,
                     fmt_duration(p.eta_secs),
-                )).color(Color32::from_rgb(120, 180, 235)));
+                )).color(Color32::from_rgb(120, 180, 235)),);
             }
         }
         // Per-file "Options…" panel (Pending items only): toggles a
@@ -3220,7 +3240,7 @@ impl ChunkEncoderApp {
             _ => None,
         } {
             h.add_space(4.0);
-            h.label(RichText::new(msg).color(Color32::from_rgb(150, 150, 150)));
+            Self::row_label(h, RichText::new(msg).color(Color32::from_rgb(150, 150, 150)));
         }
     }
 
