@@ -3064,12 +3064,33 @@ impl ChunkEncoderApp {
                     }
                 }
                 let items = self.queue.lock().unwrap().clone();
+                // Insertion indicator: while dragging, the first row whose vertical center
+                // is below the pointer is where the dragged row would land.
+                let mut insert_at: Option<usize> = None;
+                if self.drag_from.is_some() {
+                    if let Some(p) = c.ctx().input(|i| i.pointer.latest_pos()) {
+                        for (i, it) in items.iter().enumerate() {
+                            if self.row_rects.get(&it.input_path).is_some_and(|r| p.y < r.center().y) {
+                                insert_at = Some(i);
+                                break;
+                            }
+                        }
+                        if insert_at.is_none() {
+                            insert_at = Some(items.len());
+                        }
+                    }
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("queue_scroll")
                     .max_height(155.0)
                     .auto_shrink([false, true])
                     .show(c, |inner| {
                         for (idx, it) in items.iter().enumerate() {
+                            if insert_at == Some(idx) {
+                                let w = inner.available_size_before_wrap().x;
+                                let (_, lr) = inner.allocate_space(egui::vec2(w, 3.0));
+                                inner.painter().rect_filled(lr, 1.5, Color32::from_rgb(255, 170, 60));
+                            }
                             let highlight = self.drag_from.is_some()
                                 && self.drag_to.as_ref() == Some(&it.input_path)
                                 && self.drag_from.as_ref() != Some(&it.input_path);
@@ -3102,8 +3123,23 @@ impl ChunkEncoderApp {
                             self.row_rects.insert(it.input_path.clone(), row.response.rect);
                             // Keep the running item visible while it encodes.
                             if matches!(it.status, QueueStatus::Running) {
-                                row.response.scroll_to_me(Some(egui::Align::Center));
+                                // Keep the running row centred only for the first minute of a
+                                // run: afterwards the user must be free to scroll (or reorder)
+                                // while the encode continues.
+                                let recent = self
+                                    .progress
+                                    .try_lock()
+                                    .map(|p| p.queue_started_at.map_or(true, |t| t.elapsed().as_secs_f64() < 60.0))
+                                    .unwrap_or(false);
+                                if recent {
+                                    row.response.scroll_to_me(Some(egui::Align::Center));
+                                }
                             }
+                        }
+                        if insert_at == Some(items.len()) && !items.is_empty() {
+                            let w = inner.available_size_before_wrap().x;
+                            let (_, lr) = inner.allocate_space(egui::vec2(w, 3.0));
+                            inner.painter().rect_filled(lr, 1.5, Color32::from_rgb(255, 170, 60));
                         }
                     });
             }
@@ -3132,14 +3168,24 @@ impl ChunkEncoderApp {
             QueueStatus::Failed(_) => ("Failed", Color32::from_rgb(235, 90, 90)),
             QueueStatus::Cancelled => ("Cancelled", Color32::from_rgb(150, 150, 150)),
         };
-        let remove_resp = h
-            .add_enabled(
-                matches!(it.status, QueueStatus::Pending),
-                egui::Button::new("×").min_size(Vec2::new(22.0, 22.0)),
-            )
-            .on_hover_text("Remove this item from the queue.");
-        self_.no_drag_rects.push((it.input_path.clone(), remove_resp.rect));
-        if remove_resp.clicked() {
+        // Delete cell: fixed 22 px with the × painted optically centred (the glyph sits
+        // high in small fonts otherwise); only Pending items can be removed.
+        let (remove_id, remove_rect) = h.allocate_space(Vec2::new(22.0, 22.0));
+        let remove_resp = h.interact(remove_rect, remove_id, egui::Sense::click());
+        self_.no_drag_rects.push((it.input_path.clone(), remove_rect));
+        let removable = matches!(it.status, QueueStatus::Pending);
+        if removable && remove_resp.hovered() {
+            h.painter()
+                .rect_filled(remove_rect, 3.0, h.visuals().widgets.hovered.weak_bg_fill);
+        }
+        h.painter().text(
+            remove_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "×",
+            egui::FontId::proportional(13.0),
+            h.visuals().weak_text_color.unwrap_or(Color32::GRAY),
+        );
+        if removable && remove_resp.clicked() {
             let path = it.input_path.clone();
             let mut q = self_.queue.lock().unwrap();
             q.retain(|it2| it2.input_path != path);
