@@ -21,7 +21,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
@@ -31,7 +31,7 @@ jobs:
 
       - name: Cache downloaded ffmpeg
         id: ffmpeg-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # Both binaries must be cached: caching only ffmpeg.exe left cache-hit runs
           # without ffprobe.exe, and every ffprobe-dependent test then failed. The key
