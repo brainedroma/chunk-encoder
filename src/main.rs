@@ -366,6 +366,7 @@ fn propagate_folder_enc(
     for it in items.iter_mut() {
         if it.input_path == master.input_path || !matches!(it.status, QueueStatus::Pending) { continue; }
         if it.input_path.parent() != master.input_path.parent() { continue; }
+        it.target_override = master.target_override;
         it.format_override = master.format_override;
         it.preset_override = master.preset_override;
         it.film_grain_override = master.film_grain_override;
@@ -2955,27 +2956,6 @@ impl ChunkEncoderApp {
                                         .unwrap_or("?")
                                         .to_string(),
                                 ).monospace());
-                                // Per-item target VMAF override: mix e.g. movies at VMAF 95 and
-                                // TV episodes at 90 in the same batch. "Global" follows the
-                                // Target quality setting; the choice is persisted in
-                                // queue_state.json and shown as the item's effective target.
-                                let vmaf_opts = queue_vmaf_options(self.target_quality);
-                                let cur_sel = vmaf_opts.iter().position(|(_, v)| *v == it.target_override).unwrap_or(0);
-                                let mut sel = cur_sel;
-                                egui::ComboBox::from_id_salt(("queue_vmaf", it.input_path.to_string_lossy().to_string()))
-                                    .width(150.0)
-                                    .show_index(h, &mut sel, vmaf_opts.len(), |i| RichText::new(vmaf_opts[i].0.clone()).small())
-                                    .on_hover_text("Per-item target VMAF override for this queued file. 'Global' uses the Target quality setting.");
-                                if sel != cur_sel {
-                                    let new_ovr = vmaf_opts[sel].1;
-                                    let path = it.input_path.clone();
-                                    let mut q = self.queue.lock().unwrap();
-                                    if let Some(it2) = q.iter_mut().find(|x| x.input_path == path) {
-                                        it2.target_override = new_ovr;
-                                    }
-                                    save_queue_state(&q);
-                                    h.ctx().request_repaint();
-                                }
                                 // Per-file "Options…" panel (Pending items only): toggles a
                                 // persistent, auto-sized window (rendered in ChunkEncoderApp::ui)
                                 // so picking a nested ComboBox entry never auto-closes it. Shows
@@ -3037,7 +3017,7 @@ impl ChunkEncoderApp {
     fn draw_item_options(&mut self, ui: &mut egui::Ui, path: &std::path::Path) {
         // Effective current values (override ?? global); the clone keeps the queue lock from
         // being held across widget calls.
-        let (fmt_idx, preset_idx, grain, audio_idx, stereo_idx, folder_sync_enc, folder_sync_streams) = {
+        let (fmt_idx, preset_idx, grain, audio_idx, stereo_idx, folder_sync_enc, folder_sync_streams, target_ovr) = {
             let q = self.queue.lock().unwrap();
             match q.iter().find(|it| it.input_path == path) {
                 None => {
@@ -3058,9 +3038,14 @@ impl ChunkEncoderApp {
                     },
                     it.folder_sync_enc,
                     it.folder_sync_streams,
+                    it.target_override,
                 ),
             }
         };
+        // Per-item VMAF target lives in this popup (after Format), not on the queue row.
+        let vmaf_opts = queue_vmaf_options(self.target_quality);
+        let vmaf_cur = vmaf_opts.iter().position(|(_, v)| *v == target_ovr).unwrap_or(0);
+        let mut vmaf_sel = vmaf_cur;
         let (grain_mode, grain_level) = grain;
         ui.set_min_width(240.0);
         let mut folder_enc = folder_sync_enc;
@@ -3100,6 +3085,14 @@ impl ChunkEncoderApp {
                         .width(110.0)
                         .wrap_mode(egui::TextWrapMode::Truncate)
                         .show_index(r, &mut fmt_sel, CONTAINERS.len(), |i| RichText::new(CONTAINERS[i]));
+                });
+                g.end_row();
+                g.horizontal(|r| label(r, "VMAF"));
+                g.horizontal(|r| {
+                    egui::ComboBox::from_id_salt("io_vmaf")
+                        .width(110.0)
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .show_index(r, &mut vmaf_sel, vmaf_opts.len(), |i| RichText::new(vmaf_opts[i].0.clone()));
                 });
                 g.end_row();
                 g.horizontal(|r| label(r, "Preset"));
@@ -3142,6 +3135,12 @@ impl ChunkEncoderApp {
                 g.end_row();
             });
         let mut enc_changed = false;
+        if vmaf_sel != vmaf_cur {
+            let mut q = self.queue.lock().unwrap();
+            if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.target_override = vmaf_opts[vmaf_sel].1; }
+            save_queue_state(&q);
+            enc_changed = true;
+        }
         if fmt_sel != fmt_idx {
             let mut q = self.queue.lock().unwrap();
             if let Some(it) = q.iter_mut().find(|x| x.input_path == path) {
@@ -4673,6 +4672,7 @@ mod tests {
         let mut items = vec![
             super::QueueItem {
                 input_path: "s1/ep01.mkv".into(), output_path: "o1".into(),
+                target_override: Some(95.0),
                 format_override: Some(2), preset_override: Some(5),
                 audio_codec_override: Some(1), ..Default::default()
             },
@@ -4691,6 +4691,7 @@ mod tests {
         ];
         let master = items[0].clone();
         super::propagate_folder_enc(&mut items, &master, 0, false, &None);
+        assert_eq!(items[1].target_override, Some(95.0), "VMAF target inherits too");
         assert_eq!(items[1].format_override, Some(2), "same-folder pending item inherits");
         assert_eq!(items[1].preset_override, Some(5));
         assert_eq!(items[1].audio_codec_override, Some(1));
