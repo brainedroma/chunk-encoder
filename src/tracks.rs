@@ -214,6 +214,21 @@ pub struct ItemProbe {
     pub ext_audio: Vec<(String, String, String)>,
 }
 
+/// Stable fingerprint of a probe result, used to compare the track *layout* of two sources:
+/// kind + language + codec + channels + forced flag per internal stream, plus the number of
+/// discovered external files. Two sources with the same fingerprint share the same mapping, so
+/// a per-ordinal [`TrackSelection`] is interchangeable between them (the queue's
+/// "Apply to folder" stream sync only propagates across matching fingerprints).
+pub fn fingerprint(pi: &ItemProbe) -> String {
+    let mut s = String::new();
+    for t in &pi.tracks {
+        let kind = match t.kind { TrackKind::Audio => "a", TrackKind::Subtitle => "s" };
+        s.push_str(&format!("{kind}|{}|{}|{}|{}\n", t.language, t.codec, t.channels, t.forced));
+    }
+    s.push_str(&format!("|ext:{}|{}", pi.ext_subs.len(), pi.ext_audio.len()));
+    s
+}
+
 /// Probe one source's internal audio/subtitle streams and discover its external files.
 /// Runs on the UI's background probe thread; a Blu-ray folder probes the extracted playlist
 /// only when given one, so callers pass the file (or MKV) path they want listed.
@@ -315,6 +330,18 @@ mod tests {
 
     fn t(kind: TrackKind, ordinal: usize, lang: &str) -> TrackInfo {
         TrackInfo { kind, index: ordinal, ordinal, language: lang.to_string(), title: String::new(), codec: "ac3".to_string(), channels: 0, forced: false }
+    }
+
+    #[test]
+    fn fingerprint_matches_identical_layouts_and_differs_on_change() {
+        let probe = |langs: &[&str]| ItemProbe {
+            tracks: langs.iter().enumerate().map(|(i, l)| t(TrackKind::Audio, i, l)).collect(),
+            ext_subs: Vec::new(),
+            ext_audio: Vec::new(),
+        };
+        assert_eq!(fingerprint(&probe(&["eng", "ita"])), fingerprint(&probe(&["eng", "ita"])));
+        assert_ne!(fingerprint(&probe(&["eng", "ita"])), fingerprint(&probe(&["eng"])), "track count must differ");
+        assert_ne!(fingerprint(&probe(&["eng", "ita"])), fingerprint(&probe(&["eng", "fra"])), "language must differ");
     }
 
     #[test]
