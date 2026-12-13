@@ -19,8 +19,14 @@ All entries below are reconstructed from git history (one release per commit, ta
   listed through the `bluray:` protocol, so GLOBAL ENGINE → Tracks (and the quick language
   toggles) reflect the chosen playlist's real audio/subtitle tracks. Switching the playlist
   in the dropdown re-probes the track list.
-- CLI `--dry-run` reports the same auto-selection ("auto (richest)"); `--bd-playlist`
-  override unchanged.
+- **BD track languages resolve.** The `bluray:` demuxer reports no per-stream language, so the
+  Tracks menu showed every track as `(und)`. Languages are now read from the playlist's CLIPINF
+  (.clpi) STN tables and matched to each stream by its MPEG-TS id (a TrueHD track and its
+  bundled AC-3 core correctly share one language). On a real disc the audio resolves to
+  `eng/eng/eng/eng/fra/fra/tha` and the subtitles to `eng/eng/zho/.../kor/spa/tha/...` instead
+  of all `(und)`.
+- CLI `--dry-run` reports the same auto-selection ("auto (richest)") and now also dumps the
+  resolved BD audio/subtitle tracks with their languages; `--bd-playlist` override unchanged.
 
 ## v0.98 (2026-12-12)
 

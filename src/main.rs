@@ -2099,7 +2099,7 @@ impl ChunkEncoderApp {
                     let mut pi = tracks::probe_item(std::path::Path::new(&self.source_path), &self.shared_log, None, None);
                     if let (Some(root), Some(top)) = (&bd_root, self.bd_playlists.first()) {
                         let top_num = top.number;
-                        pi.tracks = crate::bluray::probe_bd_playlist_streams(root, top_num, &self.shared_log, None, None);
+                        pi.tracks = crate::bluray::probe_bd_playlist_streams(root, top, &self.shared_log, None, None);
                         self.bd_tracks_for = Some(top_num);
                     }
                     for t in &pi.tracks {
@@ -2147,8 +2147,10 @@ impl ChunkEncoderApp {
                         .or_else(|| self.bd_playlists.first().map(|p| p.number));
                     if let Some(n) = sel_num {
                         if self.bd_tracks_for != Some(n) {
-                            if let Some(pi) = self.source_probe.as_mut() {
-                                pi.tracks = crate::bluray::probe_bd_playlist_streams(&root, n, &self.shared_log, None, None);
+                            if let Some(pl) = self.bd_playlists.iter().find(|p| p.number == n) {
+                                if let Some(pi) = self.source_probe.as_mut() {
+                                    pi.tracks = crate::bluray::probe_bd_playlist_streams(&root, pl, &self.shared_log, None, None);
+                                }
                             }
                             self.bd_tracks_for = Some(n);
                         }
@@ -3931,6 +3933,21 @@ fn dry_run_plan(app: &ChunkEncoderApp, input: &std::path::Path, output: &std::pa
                 None => "(no playlists found)".to_string(),
             }
         ));
+        // The internal audio/subtitle streams the Tracks menu would offer; languages are
+        // resolved from the CLIPINF STN tables because the bluray: probe reports none.
+        if let Some(p) = &bd_sel {
+            let tracks = crate::bluray::probe_bd_playlist_streams(root, p, log, None, None);
+            let list = |kind: crate::tracks::TrackKind| -> String {
+                tracks
+                    .iter()
+                    .filter(|t| t.kind == kind)
+                    .map(|t| format!("{}:{}", t.codec, t.language))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            s.push_str(&format!("  BD audio:           {}\n", list(crate::tracks::TrackKind::Audio)));
+            s.push_str(&format!("  BD subs:            {}\n", list(crate::tracks::TrackKind::Subtitle)));
+        }
     }
     // Resolved output and the settings this job would run with.
     let enc = crate::config::encoders()[app.encoder_idx];

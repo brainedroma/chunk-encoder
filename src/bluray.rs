@@ -367,9 +367,13 @@ pub fn rank_playlists(playlists: &[BdPlaylist]) -> Vec<BdPlaylist> {
 /// List one playlist's streams (codec, language, title, forced) through the `bluray:` protocol
 /// so the Tracks menu can offer real stream selection for a Blu-ray source. Parsed with
 /// `tracks::parse_probe_json`, so the ordinals match the extracted working MKV the remux maps.
+///
+/// The `bluray:` demuxer does not expose per-stream languages, so they are injected from the
+/// playlist's CLIPINF (.clpi) STN tables, matched by MPEG-TS stream id (0x11xx audio / 0x12xx
+/// subtitle). A stream whose id cannot be matched stays `"und"`.
 pub fn probe_bd_playlist_streams(
     root: &Path,
-    number: u32,
+    pl: &BdPlaylist,
     log: &crate::ffmpeg::CmdLog,
     cancelled: Option<&AtomicBool>,
     registry: Option<&crate::ffmpeg::ProcessRegistry>,
@@ -380,9 +384,9 @@ pub fn probe_bd_playlist_streams(
         "-v".into(),
         "error".into(),
         "-playlist".into(),
-        number.to_string(),
+        pl.number.to_string(),
         "-show_entries".into(),
-        "stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=forced".into(),
+        "stream=index,codec_type,codec_name,id,channels:stream_tags=language,title:stream_disposition=forced".into(),
         "-of".into(),
         "json".into(),
     ];
@@ -391,7 +395,93 @@ pub fn probe_bd_playlist_streams(
     if !ok || stdout.trim().is_empty() {
         return Vec::new();
     }
-    crate::tracks::parse_probe_json(&stdout)
+    let mut tracks = crate::tracks::parse_probe_json(&stdout);
+    // Inject the languages from the CLPI STN tables (the bluray: probe reports none). The id list
+    // is aligned with `tracks` because both walk the same streams in the same order.
+    let ids = probe_stream_ids(&stdout);
+    if ids.len() == tracks.len() && !ids.is_empty() {
+        let langs = clip_stream_languages(root, &pl.clips);
+        for (tr, id) in tracks.iter_mut().zip(ids.iter()) {
+            if let Some(l) = langs.get(id) {
+                tr.language = crate::tracks::norm_lang(l);
+            }
+        }
+    }
+    tracks
+}
+
+/// Extract the MPEG-TS stream id (`"0x1100"`) of every audio/subtitle stream from a probe JSON,
+/// in the same order `parse_probe_json` keeps them (video/data skipped) so the two lists zip.
+/// A stream without a parseable id gets a `u16::MAX` placeholder to preserve alignment.
+fn probe_stream_ids(json_text: &str) -> Vec<u16> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(json_text) else { return Vec::new(); };
+    let mut out = Vec::new();
+    if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
+        for st in streams {
+            let ctype = st.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
+            if ctype != "audio" && ctype != "subtitle" {
+                continue;
+            }
+            let id = st.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let hex = id.strip_prefix("0x").or_else(|| id.strip_prefix("0X")).unwrap_or(id);
+            match u32::from_str_radix(hex, 16) {
+                Ok(v) => out.push(v as u16),
+                Err(_) => out.push(u16::MAX),
+            }
+        }
+    }
+    out
+}
+
+/// Map MPEG-TS stream id → ISO-639 language for every stream registered in the CLIPINF (.clpi)
+/// files of the given clips. The `bluray:` demuxer reports no languages, but the CLPI STN tables
+/// do; this labels the BD tracks in the Tracks menu.
+pub fn clip_stream_languages(root: &Path, clips: &[BdClip]) -> std::collections::HashMap<u16, String> {
+    let mut map: std::collections::HashMap<u16, String> = std::collections::HashMap::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for clip in clips {
+        if clip.name.is_empty() || !seen.insert(clip.name.clone()) {
+            continue;
+        }
+        let clpi = [
+            root.join("BDMV").join("CLIPINF").join(format!("{}.clpi", clip.name)),
+            root.join("BDMV").join("BACKUP").join("CLIPINF").join(format!("{}.clpi", clip.name)),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        if let Some(bytes) = clpi.and_then(|p| std::fs::read(p).ok()) {
+            for (sid, lang) in parse_stn_languages(&bytes) {
+                map.entry(sid).or_insert(lang);
+            }
+        }
+    }
+    map
+}
+
+/// Scan a CLPI's bytes for STN-table entries, returning stream id → language. An entry is
+/// `[stream_id 2B][0x15 attr][language 4B][pad…]` with stream_id 0x11xx = audio, 0x12xx =
+/// subtitle. The 4-byte language field holds a three-letter code; audio entries carry a leading
+/// marker byte (e.g. `aeng`) while subtitle entries are null-terminated (`eng\0`) — taking the
+/// last three ASCII letters handles both. Pure (no I/O) so it is unit-testable.
+fn parse_stn_languages(bytes: &[u8]) -> std::collections::HashMap<u16, String> {
+    let mut map: std::collections::HashMap<u16, String> = std::collections::HashMap::new();
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        if (bytes[i] == 0x11 || bytes[i] == 0x12) && bytes[i + 2] == 0x15 {
+            let sid = ((bytes[i] as u16) << 8) | bytes[i + 1] as u16;
+            let letters: Vec<char> = bytes[i + 4..i + 8]
+                .iter()
+                .filter(|b| b.is_ascii_alphabetic())
+                .map(|b| *b as char)
+                .collect();
+            if letters.len() >= 3 {
+                let lang: String = letters[letters.len() - 3..].iter().collect();
+                map.entry(sid).or_insert(lang.to_ascii_lowercase());
+            }
+        }
+        i += 1;
+    }
+    map
 }
 
 /// True when the disc carries SSIF dependent-view streams (3D MVC Blu-ray).
@@ -988,6 +1078,39 @@ mod tests {
         let ranked = rank_playlists(&vec![tiny.clone(), short.clone(), bg.clone(), movie.clone()]);
         let numbers: Vec<u32> = ranked.iter().map(|p| p.number).collect();
         assert_eq!(numbers, vec![800, 20, 1, 300]);
+    }
+
+    #[test]
+    fn parse_stn_languages_extracts_audio_and_subtitle_codes() {
+        // STN entry: [sid 2B][0x15 attr][language 4B][pad]. The audio language carries a leading
+        // marker byte ('a'+"eng"); subtitles are null-terminated ("eng\0").
+        let mut bytes: Vec<u8> = vec![0x00; 16];
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x15, 0x83, 0x61, 0x65, 0x6e, 0x67, 0x30, 0x30]);
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x11, 0x03, 0x15, 0x86, 0x61, 0x66, 0x72, 0x61, 0x30, 0x30]);
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x12, 0xa0, 0x15, 0x90, 0x65, 0x6e, 0x67, 0x00, 0x30, 0x30]);
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x12, 0xa2, 0x15, 0x90, 0x7a, 0x68, 0x6f, 0x00, 0x30, 0x30]);
+        let map = parse_stn_languages(&bytes);
+        assert_eq!(map.get(&0x1100).map(String::as_str), Some("eng"));
+        assert_eq!(map.get(&0x1103).map(String::as_str), Some("fra"));
+        assert_eq!(map.get(&0x12a0).map(String::as_str), Some("eng"));
+        assert_eq!(map.get(&0x12a2).map(String::as_str), Some("zho"));
+        // A sid-looking byte whose language field lacks three letters is ignored.
+        let noise = vec![0x11, 0x26, 0x15, 0x83, 0x21, 0x2e, 0x2e, 0x2e];
+        assert!(parse_stn_languages(&noise).is_empty());
+    }
+
+    #[test]
+    fn probe_stream_ids_parses_hex_ids_in_stream_order() {
+        let json = r#"{"streams":[
+            {"codec_type":"video","id":"0x1011"},
+            {"codec_type":"audio","id":"0x1100"},
+            {"codec_type":"audio","id":"0x1100"},
+            {"codec_type":"subtitle","id":"0x12a0"},
+            {"codec_type":"audio","id":"bogus"}
+        ]}"#;
+        let ids = probe_stream_ids(json);
+        // Video is skipped; audio/subtitle ids keep their order; an unparseable id becomes u16::MAX.
+        assert_eq!(ids, vec![0x1100, 0x1100, 0x12a0, u16::MAX]);
     }
 
     // ------------------------------------------------------------ arguments / naming
