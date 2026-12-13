@@ -22,6 +22,8 @@
 
 ## At a glance
 
+![ChunkEncoder main window](assets/screenshot-main.png)
+
 *The main window — source &amp; output rows (single file, folder batch or **BD Folder…**),
 the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.*
 
@@ -29,7 +31,7 @@ the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.
 - **GLOBAL ENGINE** — session-wide settings: encoder (SVT-AV1 / AOM / NVENC / QSV), parallel workers, quality metric (VMAF 70–99 / XPSNR / SSIM) and 10-bit.
 - **FILE DEFAULTS** — defaults applied to every output: Format, Target + Min bitrate, Tracks, Film grain, Preset, Audio and 3D.
 - **Output** — container (original / MKV / MP4 / WebM), auto-naming, per-job log file.
-- **Queue &amp; console** — drag &amp; drop to queue, per-item VMAF override, a persistent **Options…** window for per-file Format / Preset / Film grain / Audio / 3D plus real stream filtering, color-coded live log.
+- **Queue &amp; console** — drag &amp; drop to queue, a persistent **Options…** window for per-file Format / Preset / Film grain / Audio / 3D / VMAF target plus real stream filtering, color-coded live log.
 
 ## Why closed-loop?
 
@@ -44,9 +46,11 @@ the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.
 
 ## The queue
 
+![Batch queue with completed and pending items](assets/screenshot-queue.png)
+
 *Completed items keep their size-reduction summary and measured VMAF (mean / p5); pending items
-can carry a **per-item VMAF override** and open the persistent **Options…** window (Format,
-Preset, Film grain, Audio, 3D + stream filtering) — it stays open while you change settings and
+open the persistent **Options…** window (Format, Preset, Film grain, Audio, 3D, VMAF target
++ stream filtering) — it stays open while you change settings and
 closes with Close / × / Esc. The queue survives restarts and Ctrl+C — continue with `--resume`
 or the Resume button.*
 
