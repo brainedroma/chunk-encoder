@@ -7,7 +7,7 @@ All entries below are reconstructed from git history (one release per commit, ta
 A usability and interface-cleanup release: the batch queue becomes folder-aware, drag-reorderable and self-explanatory, while the options UI gets tighter and the reports more transparent.
 
 ### Queue: folder-aware operations ("Apply to folder")
-- **One item can command its whole source folder.** Two "Apply to folder" checkboxes (Encoding defaults / Streams) turn an item into the folder's master: its encoding overrides (Format, Preset, Film grain, Audio, 3D, VMAF target) and its track selection propagate to every pending item from the same folder. Track selection only propagates to items whose probed track layout matches (stream fingerprint); mismatched items are skipped and the console reports how many were applied vs skipped. Unchecking releases the folder; items keep their last values.
+- **One item can command its whole source folder.** A single "Apply to folder" checkbox (bottom-right of the item's Options window) turns it into the folder's master: its encoding overrides (Format, Preset, Film grain, Audio, 3D, VMAF target) and its track selection propagate to every pending item from the same folder. Track selection only propagates to items whose probed track layout matches (stream fingerprint); mismatched items are skipped and the console reports how many were applied vs skipped. Unchecking releases the folder; items keep their last values.
 - While a folder is mastered, the other items' Options buttons are read-only (the tooltip names the master); the master's button is highlighted so the group's owner is obvious.
 
 ### Queue: drag & drop reorder
