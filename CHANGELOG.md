@@ -19,6 +19,7 @@ A usability and interface-cleanup release: the batch queue becomes folder-aware,
 - The running row is force-centred **only while the queue stays idle for 60 s**, so the list can be scrolled or reordered during an encode and the view re-follows automatically once you stop.
 - The window **title flashes a completion summary** ("queue completed: N ok / M failed") when the last item settles.
 - The Options window **opens next to the button** that opened it instead of top-left over the queue.
+- "Reset to defaults" moved into the Options footer row (next to Close and "Apply to folder", separated by a gap): it resets the whole item, so it belongs with the other item-level actions, not buried at the end of the Streams list.
 - Polish: no text selection while dragging, optically centred delete/grip glyphs, uniform combo widths in the Options popup.
 
 ### Options: per-item VMAF moved inside
