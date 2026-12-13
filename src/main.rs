@@ -3082,7 +3082,7 @@ impl ChunkEncoderApp {
                 g.horizontal(|r| label(r, "Format"));
                 g.horizontal(|r| {
                     egui::ComboBox::from_id_salt("io_fmt")
-                        .width(110.0)
+                        .width(140.0)
                         .wrap_mode(egui::TextWrapMode::Truncate)
                         .show_index(r, &mut fmt_sel, CONTAINERS.len(), |i| RichText::new(CONTAINERS[i]));
                 });
@@ -3090,7 +3090,7 @@ impl ChunkEncoderApp {
                 g.horizontal(|r| label(r, "VMAF"));
                 g.horizontal(|r| {
                     egui::ComboBox::from_id_salt("io_vmaf")
-                        .width(110.0)
+                        .width(140.0)
                         .wrap_mode(egui::TextWrapMode::Truncate)
                         .show_index(r, &mut vmaf_sel, vmaf_opts.len(), |i| RichText::new(vmaf_opts[i].0.clone()));
                 });
@@ -3099,7 +3099,7 @@ impl ChunkEncoderApp {
                 g.horizontal(|r| {
                     let labels = crate::config::PRESET_LABELS;
                     egui::ComboBox::from_id_salt("io_preset")
-                        .width(110.0)
+                        .width(140.0)
                         .wrap_mode(egui::TextWrapMode::Truncate)
                         .show_index(r, &mut pre_sel, labels.len(), |i| RichText::new(labels[i]));
                 });
@@ -3109,7 +3109,7 @@ impl ChunkEncoderApp {
                 g.horizontal(|r| {
                     let labels = ["Off", "Auto (ISO)", "Fixed"];
                     egui::ComboBox::from_id_salt("io_grain")
-                        .width(110.0)
+                        .width(140.0)
                         .wrap_mode(egui::TextWrapMode::Truncate)
                         .show_index(r, &mut fg_idx, labels.len(), |i| RichText::new(labels[i]));
                     if fg_idx == 2 {
@@ -3120,7 +3120,7 @@ impl ChunkEncoderApp {
                 g.horizontal(|r| label(r, "Audio"));
                 g.horizontal(|r| {
                     egui::ComboBox::from_id_salt("io_audio")
-                        .width(110.0)
+                        .width(140.0)
                         .wrap_mode(egui::TextWrapMode::Truncate)
                         .show_index(r, &mut au_sel, AUDIO_CODEC_OPTIONS.len(), |i| RichText::new(AUDIO_CODEC_OPTIONS[i]));
                 });
@@ -3128,7 +3128,7 @@ impl ChunkEncoderApp {
                 g.horizontal(|r| label(r, "3D"));
                 g.horizontal(|r| {
                     egui::ComboBox::from_id_salt("io_3d")
-                        .width(110.0)
+                        .width(140.0)
                         .wrap_mode(egui::TextWrapMode::Truncate)
                         .show_index(r, &mut st_sel, stereo3d::STEREO_3D_LABELS.len(), |i| RichText::new(stereo3d::STEREO_3D_LABELS[i]));
                 });
