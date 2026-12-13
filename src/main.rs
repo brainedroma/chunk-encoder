@@ -494,6 +494,9 @@ fn draw_stream_selection_menu(
     ui: &mut egui::Ui,
     pi: &tracks::ItemProbe,
     current: &Option<tracks::TrackSelection>,
+    // in_footer hides the internal "Reset to defaults" button: the queue Options
+    // popup draws it in the footer row instead (item-wide action, not streams-only).
+    in_footer: bool,
 ) -> (Option<tracks::TrackSelection>, bool) {
     let (sa, ss, se, sea, mut ch, mut at) = match current {
         None => (None, None, None, None, true, true),
@@ -545,10 +548,12 @@ fn draw_stream_selection_menu(
     {
         dirty = true;
     }
-    ui.add_space(4.0);
     let mut reset = false;
-    if ui.button(RichText::new("Reset to defaults").small()).clicked() {
-        reset = true;
+    if !in_footer {
+        ui.add_space(4.0);
+        if ui.button(RichText::new("Reset to defaults").small()).clicked() {
+            reset = true;
+        }
     }
     let new_sel = if dirty {
         let pick = |v: &Vec<bool>| -> Vec<usize> { (0..v.len()).filter(|&i| v[i]).collect() };
@@ -2835,7 +2840,7 @@ impl ChunkEncoderApp {
                                                 ui.label(RichText::new("No probed source yet.\nLoad a source file to pick its streams.").small().weak());
                                             }
                                             Some(pi) => {
-                                                let (new_sel, reset) = draw_stream_selection_menu(ui, &pi, &self.source_track_selection);
+                                                let (new_sel, reset) = draw_stream_selection_menu(ui, &pi, &self.source_track_selection, false);
                                                 if let Some(ns) = new_sel { self.source_track_selection = Some(ns); }
                                                 if reset {
                                                     self.source_track_selection = None;
@@ -3506,7 +3511,7 @@ impl ChunkEncoderApp {
             let current = self.queue.lock().unwrap()
                 .iter().find(|x| x.input_path == path)
                 .and_then(|x| x.track_selection.clone());
-            let (new_sel, reset) = draw_stream_selection_menu(ui, &pi, &current);
+            let (new_sel, reset) = draw_stream_selection_menu(ui, &pi, &current, true);
             if let Some(ns) = new_sel {
                 let mut q = self.queue.lock().unwrap();
                 if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.track_selection = Some(ns); }
@@ -3525,19 +3530,7 @@ impl ChunkEncoderApp {
         }
         // "Reset to defaults" clears every override of this item (streams included).
         if reset_all {
-            let mut q = self.queue.lock().unwrap();
-            if let Some(it) = q.iter_mut().find(|x| x.input_path == path) {
-                it.target_override = None;
-                it.format_override = None;
-                it.preset_override = None;
-                it.film_grain_override = None;
-                it.ten_bit_override = None;
-                it.audio_codec_override = None;
-                it.stereo_3d_override = None;
-                it.track_selection = None;
-                it.output_path = item_output_path(it, self.format_idx, self.add_av1_suffix, &self.batch_output_dir);
-            }
-            save_queue_state(&q);
+            self.reset_item_overrides(path);
         }
         // Bottom row: the single "Apply to folder" checkbox, right-aligned, next to Close.
         // Switching it on makes this item the master of its source folder: the encoding
@@ -3565,8 +3558,34 @@ impl ChunkEncoderApp {
             }
             r.add_space(10.0);
             close = r.button(RichText::new("Close").small()).clicked();
+            // "Reset to defaults" joins the same footer row, separated by a clear gap.
+            r.add_space(24.0);
+            if r
+                .button(RichText::new("Reset to defaults").small())
+                .on_hover_text("Clear every per-file override of this item: encoding defaults, VMAF target and track selection.")
+                .clicked()
+            {
+                self.reset_item_overrides(path);
+            }
         });
         close
+    }
+
+    /// Clear every per-file override of one queue item (the "Reset to defaults" action).
+    fn reset_item_overrides(&mut self, path: &std::path::Path) {
+        let mut q = self.queue.lock().unwrap();
+        if let Some(it) = q.iter_mut().find(|x| x.input_path == path) {
+            it.target_override = None;
+            it.format_override = None;
+            it.preset_override = None;
+            it.film_grain_override = None;
+            it.ten_bit_override = None;
+            it.audio_codec_override = None;
+            it.stereo_3d_override = None;
+            it.track_selection = None;
+            it.output_path = item_output_path(it, self.format_idx, self.add_av1_suffix, &self.batch_output_dir);
+        }
+        save_queue_state(&q);
     }
     fn draw_progress_bar(&mut self, s: &mut Ui) {
         // Read live progress without blocking: fall back to the last cached snapshot when the
