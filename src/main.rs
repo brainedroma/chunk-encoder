@@ -1258,6 +1258,11 @@ pub struct ChunkEncoderApp {
     source_track_selection: Option<tracks::TrackSelection>,
     // Input path of the queue item whose persistent "Options…" window is open (None = closed).
     open_options_item: Option<PathBuf>,
+    // Screen rect of the queue "Options…" button that opened the window: the window is anchored
+    // to its right (flipped left near the screen edge) on the first frame after opening.
+    options_anchor: Option<egui::Rect>,
+    // False until the anchor position has been applied once (allows dragging afterwards).
+    options_posed: bool,
     // Screenshot mode (CHUNKENCODER_SHOT=<name>): (name, frames drawn, start time) — once the
     // UI has settled (lazy probes included) the window is captured to assets/ and the app exits.
     shot: Option<(String, u32, std::time::Instant)>,
@@ -1437,6 +1442,8 @@ impl ChunkEncoderApp {
             source_probe: None,
             source_track_selection: None,
             open_options_item: None,
+            options_anchor: None,
+            options_posed: false,
             shot: None,
             batch_dir_dialog: None,
             saved_prefs,
@@ -2036,20 +2043,36 @@ impl ChunkEncoderApp {
                         .file_name().map(|f| f.to_string_lossy().to_string())
                         .unwrap_or_else(|| path.to_string_lossy().into_owned());
                     let mut keep_open = true;
-                    egui::Window::new(format!("Options — {file_name}"))
+                    let mut win = egui::Window::new(format!("Options — {file_name}"))
                         .collapsible(false)
                         .resizable(false)
-                        .open(&mut keep_open)
-                        .show(ctx, |ui| {
-                            self.draw_item_options(ui, &path);
-                            ui.add_space(6.0);
-                            if ui.button(RichText::new("Close").small()).clicked() {
-                                self.open_options_item = None;
+                        .open(&mut keep_open);
+                    // First frame after opening: anchor the window to the right of the queue
+                    // button that opened it (flipped left near the screen edge). Later frames keep
+                    // whatever position egui stored, so the window stays draggable.
+                    if !self.options_posed {
+                        self.options_posed = true;
+                        if let Some(anchor) = self.options_anchor {
+                            let screen = ctx.viewport_rect();
+                            const WIN_W: f32 = 280.0;
+                            let mut x = anchor.right() + 8.0;
+                            if x + WIN_W > screen.right() {
+                                x = (anchor.left() - WIN_W - 8.0).max(screen.left() + 8.0);
                             }
-                            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                self.open_options_item = None;
-                            }
-                        });
+                            let y = anchor.top().clamp(screen.top() + 8.0, screen.bottom() - 120.0);
+                            win = win.current_pos(egui::pos2(x, y));
+                        }
+                    }
+                    win.show(ctx, |ui| {
+                        self.draw_item_options(ui, &path);
+                        ui.add_space(6.0);
+                        if ui.button(RichText::new("Close").small()).clicked() {
+                            self.open_options_item = None;
+                        }
+                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.open_options_item = None;
+                        }
+                    });
                     if !keep_open {
                         self.open_options_item = None;
                     }
@@ -2985,8 +3008,16 @@ impl ChunkEncoderApp {
                                     let is_open = self.open_options_item.as_deref() == Some(path.as_path());
                                     let label = RichText::new(opts_label).small();
                                     let label = if is_folder_master { label.color(Color32::from_rgb(255, 170, 60)) } else { label };
-                                    if h.button(label).on_hover_text(opts_tip).clicked() {
-                                        self.open_options_item = if is_open { None } else { Some(path) };
+                                    let resp = h.button(label).on_hover_text(opts_tip);
+                                    if resp.clicked() {
+                                        if is_open {
+                                            self.open_options_item = None;
+                                        } else {
+                                            self.open_options_item = Some(path);
+                                            // Anchor the window next to the button that opened it.
+                                            self.options_anchor = Some(resp.rect);
+                                            self.options_posed = false;
+                                        }
                                     }
                                 } else {
                                     h.add_enabled(false, egui::Button::new(RichText::new(opts_label).small())).on_hover_text(opts_tip);
