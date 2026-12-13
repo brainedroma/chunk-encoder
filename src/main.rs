@@ -748,13 +748,13 @@ fn save_settings(p: &SavedPrefs) {
     let _ = write_text_atomic(&path, &serde_json::to_string_pretty(&json).unwrap_or_default());
 }
 
-/// Compute the output path for a queued item: under the batch output directory (preserving the
-/// source's relative subfolder) when one is set, otherwise next to the source file. The name is
+/// Compute the output path for a queued item: under the batch output directory in a subfolder
+/// named after the source's own folder when one is set, otherwise next to the source file. The name is
 /// `<stem>.av1.<fmt>` when the ".av1" suffix is enabled or the plain name would equal the input
 /// file itself, else `<stem>.<fmt>`; parent directories are created as needed.
 fn queued_output_path(
     input: &std::path::Path,
-    rel_subpath: &Option<std::path::PathBuf>,
+    _rel_subpath: &Option<std::path::PathBuf>,
     fmt: &str,
     add_suffix: bool,
     batch_dir: &Option<std::path::PathBuf>,
@@ -764,11 +764,10 @@ fn queued_output_path(
     // rel_subpath is the source's path relative to the dropped root (filename included); only
     // its parent (the relative subfolder) may be recreated under the batch directory, so the
     // output never lands inside a folder named after the source file itself.
-    let dir = match (batch_dir, rel_subpath) {
-        (Some(bd), Some(rel)) => match rel.parent() {
-            Some(p) if !p.as_os_str().is_empty() => bd.join(p),
-            _ => bd.clone(),
-        },
+    // With a batch output directory, each source folder group writes into its own subfolder
+    // named after the source's parent directory (base/<folder>/<file>).
+    let dir = match (batch_dir, input.parent().and_then(|p| p.file_name())) {
+        (Some(bd), Some(name)) => bd.join(name),
         (Some(bd), None) => bd.clone(),
         (None, _) => match input.parent() {
             Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
@@ -1277,7 +1276,11 @@ pub struct ChunkEncoderApp {
     // fragile here): the row dragged last, the row currently hovered as drop target, and the
     // painted rects used to hit-test press/release positions.
     drag_from: Option<PathBuf>,
-    drag_to: Option<PathBuf>,
+    // Last user interaction with the queue card (press/wheel inside it): the keep-center
+    // follows the running row only while the queue stays idle for 60 s.
+    queue_last_user_action: Option<std::time::Instant>,
+    // Screen rect of the queue card, used to scope interaction detection.
+    queue_card_rect: Option<egui::Rect>,
     row_rects: std::collections::HashMap<PathBuf, egui::Rect>,
     // Rects of the buttons inside a row (×, Options, Retry) that must not start a drag.
     no_drag_rects: Vec<(PathBuf, egui::Rect)>,
@@ -1467,7 +1470,8 @@ impl ChunkEncoderApp {
             queue_run_active: false,
             title_notice: false,
             drag_from: None,
-            drag_to: None,
+            queue_last_user_action: None,
+            queue_card_rect: None,
             row_rects: std::collections::HashMap::new(),
             no_drag_rects: Vec::new(),
             shot: None,
@@ -2937,6 +2941,19 @@ impl ChunkEncoderApp {
     /// items with their status. Always visible so "Add Files..." picks are discoverable; the item
     /// list only takes vertical space while items exist.
     fn draw_queue_panel(&mut self, s: &mut Ui) {
+        // Track user interaction with the queue card (press or wheel inside it): the
+        // keep-center follows the running row only while the queue stays idle.
+        let interacted = s.input(|i| {
+            i.pointer.button_pressed(egui::PointerButton::Primary)
+                || i.smooth_scroll_delta().length_sq() > 0.0
+        });
+        if interacted {
+            if let (Some(card), Some(p)) = (self.queue_card_rect, s.input(|i| i.pointer.latest_pos())) {
+                if card.contains(p) {
+                    self.queue_last_user_action = Some(std::time::Instant::now());
+                }
+            }
+        }
         let queue = self.queue.lock().unwrap();
         let count = queue.len();
         let completed = queue
@@ -2956,7 +2973,7 @@ impl ChunkEncoderApp {
                 .stroke(egui::Stroke::new(1.0, Color32::from_rgb(209, 213, 219)))
                 .inner_margin(6.0)
         };
-        frame.show(s, |c| {
+        let card_inner = frame.show(s, |c| {
             c.horizontal_wrapped(|h| {
                 Self::row_label(h, RichText::new(format!("Queue ({} done / {} total)", completed, count)).strong());
                 h.add_space(8.0);
@@ -3044,7 +3061,6 @@ impl ChunkEncoderApp {
                         }
                     } else if released {
                         if let Some(from) = self.drag_from.take() {
-                            self.drag_to = None;
                             let to = self.row_rects.iter().find(|(_, r)| r.contains(p)).map(|(k, _)| k.clone());
                             if let Some(to) = to {
                                 if to != from {
@@ -3059,8 +3075,6 @@ impl ChunkEncoderApp {
                                 }
                             }
                         }
-                    } else if self.drag_from.is_some() {
-                        self.drag_to = self.row_rects.iter().find(|(_, r)| r.contains(p)).map(|(k, _)| k.clone());
                     }
                 }
                 let items = self.queue.lock().unwrap().clone();
@@ -3091,14 +3105,19 @@ impl ChunkEncoderApp {
                                 let (_, lr) = inner.allocate_space(egui::vec2(w, 3.0));
                                 inner.painter().rect_filled(lr, 1.5, Color32::from_rgb(255, 170, 60));
                             }
-                            let highlight = self.drag_from.is_some()
-                                && self.drag_to.as_ref() == Some(&it.input_path)
-                                && self.drag_from.as_ref() != Some(&it.input_path);
+                            // The dragged row itself carries the orange highlight; the drop
+                            // point is shown by the insertion line instead.
+                            let is_source = self.drag_from.as_ref() == Some(&it.input_path);
                             let frame = egui::Frame::NONE
-                                .fill(if highlight {
-                                    Color32::from_rgba_unmultiplied(255, 170, 60, 40)
+                                .fill(if is_source {
+                                    Color32::from_rgba_unmultiplied(255, 170, 60, 56)
                                 } else {
                                     Color32::TRANSPARENT
+                                })
+                                .stroke(if is_source {
+                                    egui::Stroke::new(1.0, Color32::from_rgb(255, 170, 60))
+                                } else {
+                                    egui::Stroke::NONE
                                 })
                                 .inner_margin(1.0);
                             let row = frame.show(inner, |ui| {
@@ -3126,12 +3145,10 @@ impl ChunkEncoderApp {
                                 // Keep the running row centred only for the first minute of a
                                 // run: afterwards the user must be free to scroll (or reorder)
                                 // while the encode continues.
-                                let recent = self
-                                    .progress
-                                    .try_lock()
-                                    .map(|p| p.queue_started_at.map_or(true, |t| t.elapsed().as_secs_f64() < 60.0))
-                                    .unwrap_or(false);
-                                if recent {
+                                let idle = self
+                                    .queue_last_user_action
+                                    .map_or(true, |t| t.elapsed().as_secs() >= 60);
+                                if idle {
                                     row.response.scroll_to_me(Some(egui::Align::Center));
                                 }
                             }
@@ -3144,6 +3161,7 @@ impl ChunkEncoderApp {
                     });
             }
         });
+        self.queue_card_rect = Some(card_inner.response.rect);
     }
 
     /// Non-selectable row label: dragging a queue row must not select its texts.
@@ -5855,16 +5873,15 @@ mod tests {
             queued_output_path(&input, &Some(PathBuf::from("sub/video.mp4")), "mp4", true, &Some(base.clone())),
             base.join("sub").join("video.av1.mp4")
         );
-        // Batch dir set, file at the root of the dropped folder: the output lands directly in
-        // the batch root — no extra directory named after the source file.
+        // Batch dir set: the output lands in a subfolder named after the source folder, even
+        // when the file sat at the root of the dropped folder or was dropped directly.
         assert_eq!(
             queued_output_path(&input, &Some(PathBuf::from("video.mp4")), "mp4", true, &Some(base.clone())),
-            base.join("video.av1.mp4")
+            base.join("sub").join("video.av1.mp4")
         );
-        // Batch dir set but no relative path (file dropped directly): output next to batch root.
         assert_eq!(
             queued_output_path(&input, &None, "mkv", true, &Some(base.clone())),
-            base.join("video.av1.mkv")
+            base.join("sub").join("video.av1.mkv")
         );
         // No batch dir, suffix off, same extension as source: the plain name would equal the
         // input path, so the ".av1" marker is used to avoid overwriting the source.
