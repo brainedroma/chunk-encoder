@@ -1961,8 +1961,11 @@ fn concat_args(ff: &Path, list_path: &Path, combined: &Path) -> Vec<String> {
 /// Optional stream mapping (`a?` / `s?`) keeps every audio and subtitle track when present and
 /// gracefully skips it when the source has none; `-map_chapters 1` carries chapters over.
 /// Falls back progressively (audio+subtitles -> audio -> video only) rather than dropping tracks.
-/// `-avoid_negative_ts make_zero` normalizes any negative timestamps to zero so the final output
-/// starts at t=0 cleanly; `-start_at_zero` + `-max_interleave_delta 0` bound the interleave gap so
+/// `-avoid_negative_ts make_zero` (MKV/WebM only) normalizes negative timestamps to zero; MP4-family
+/// outputs disable it: with an audio stream present it spuriously shifts the video track by the
+/// B-frame composition offset (first video pts lands at ~0.02-0.05 s instead of 0, mispairing frames
+/// for pts-sensitive consumers like the whole-file VMAF check). `-start_at_zero` +
+/// `-max_interleave_delta 0` bound the interleave gap so
 /// the first frame is immediately playable, and `-movflags +faststart` writes the moov atom up
 /// front for MP4/MOV output.
 fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &str, hdr: &crate::ffmpeg::HdrMetadata, output: &str, audio_codec: &str, audio_bitrate: u32, ext_subs: &[crate::subtitles::ExternalSubtitle], src_stream_counts: Option<(usize, usize)>, ext_inputs: bool, stereo: &crate::stereo3d::Detection, ext_audios: &[crate::external_audio::ExternalAudio], ext_audio_copy_safe: &[bool], fps: Option<(u32, u32)>) -> Vec<String> {
@@ -2018,8 +2021,18 @@ fn remux_args(ff: &Path, combined: &Path, input: &str, maps: &[String], ext: &st
         args.push("-b:a".into());
         args.push(audio_bitrate.to_string());
     }
-    args.push("-avoid_negative_ts".into());
-    args.push("make_zero".into());
+    if matches!(ext, "mp4" | "m4v" | "mov") {
+        // make_zero misbehaves on MP4-family muxers when an audio stream is present: it shifts
+        // the video track by the B-frame composition offset, so the first video pts lands at
+        // ~0.02-0.05 s instead of 0 and pts-sensitive consumers (whole-file VMAF/PSNR reads,
+        // some players) mispair frames. -start_at_zero below already normalizes the first
+        // timestamp to zero.
+        args.push("-avoid_negative_ts".into());
+        args.push("disabled".into());
+    } else {
+        args.push("-avoid_negative_ts".into());
+        args.push("make_zero".into());
+    }
     // Normalize to start at t=0 and bound the interleaving gap so the first frame is playable
     // immediately (fixes the 00:00 stall when A/V packets are out of order after concat).
     args.push("-start_at_zero".into());
@@ -3151,7 +3164,8 @@ use std::sync::{Arc, Mutex};
         let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0, &[], None, false, &crate::stereo3d::Detection::off(), &[], &[], None);
         let joined = args.join(" ");
         assert!(joined.contains("-avoid_negative_ts"), "remux must set -avoid_negative_ts: {}", joined);
-        assert!(joined.contains("make_zero"), "remux must set make_zero: {}", joined);
+        assert!(joined.contains("disabled"), "mp4 remux must disable make_zero (spurious video shift with audio): {}", joined);
+        assert!(!joined.contains("make_zero"), "mp4 remux must not set make_zero: {}", joined);
         assert!(joined.contains("-map"), "remux must map video: {}", joined);
         assert!(joined.contains("0:v:0"), "remux must map 0:v:0: {}", joined);
         assert!(joined.contains("mov_text"), "mp4 remux must convert subtitles to mov_text: {}", joined);
@@ -3163,6 +3177,7 @@ use std::sync::{Arc, Mutex};
         let args = super::remux_args(&ff, &combined, "input.mp4", &[], "mkv", &crate::ffmpeg::HdrMetadata::default(), "out.mkv", "copy", 0, &[], None, false, &crate::stereo3d::Detection::off(), &[], &[], None);
         let joined = args.join(" ");
         assert!(joined.contains("matroska"), "mkv remux must force matroska muxer: {}", joined);
+        assert!(joined.contains("make_zero"), "mkv remux must keep make_zero: {}", joined);
         assert!(!joined.contains("mov_text"), "mkv remux must not convert to mov_text: {}", joined);
         assert!(!joined.contains("+faststart"), "mkv remux must not set +faststart: {}", joined);
 

@@ -396,7 +396,12 @@ fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_mode
     for (src, dst) in [(ref_path, ref_y4m.as_str()), (encoded, enc_y4m.as_str())] {
         let cmd = vec![
             ff.clone(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
-            "-i".into(), src.into(), "-pix_fmt".into(), pix.into(), "-strict".into(), "-1".into(), dst.into(),
+            "-i".into(), src.into(), "-pix_fmt".into(), pix.into(), "-strict".into(), "-1".into(),
+            // passthrough: never resample to a CFR grid. A constant start offset in the encoded
+            // file (a few ms, e.g. introduced by the remux stage) would otherwise make the muxer
+            // duplicate the first frame to fill the empty t=0 slot, shifting every frame by one
+            // against the reference and collapsing the measurement (21.7 instead of ~97).
+            "-fps_mode".into(), "passthrough".into(), dst.into(),
         ];
         let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&cmd, log, cancelled, registry, Some(&dir));
         if !ok {
