@@ -2027,6 +2027,7 @@ impl ChunkEncoderApp {
         self.stop_after_current.store(false, Ordering::Relaxed);
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
+        self.progress.lock().unwrap().queue_summary = None;
         std::thread::spawn(move || {
                 run_queue_worker(
                     queue, log, progress, store, busy, cancelled, reg,
@@ -2444,6 +2445,11 @@ impl ChunkEncoderApp {
                         );
                         self.final_summary = Some(summary.clone());
                         crate::ffmpeg::log_success(&self.shared_log, summary);
+                    }
+                    // The worker's aggregate "[QUEUE DONE]" line wins over the per-item
+                    // summary whenever a queue run finished completely.
+                    if let Some(qs) = self.progress.lock().unwrap().queue_summary.clone() {
+                        self.final_summary = Some(qs);
                     }
                     self.cached_result = Some(res);
                 }
@@ -3965,6 +3971,11 @@ fn run_queue_worker(
     batch_dir: Option<PathBuf>,
     track_filter: tracks::TrackFilter,
 ) {
+    let run_start = std::time::Instant::now();
+    let mut agg_ok: usize = 0;
+    let mut agg_fail: usize = 0;
+    let mut agg_in: u64 = 0;
+    let mut agg_out: u64 = 0;
     loop {
         // Pick the next pending item (FIFO order), if any.
         let idx = {
@@ -4041,6 +4052,24 @@ fn run_queue_worker(
             QueueStatus::Done(summary)
         };
         let is_done = matches!(status, QueueStatus::Done(_));
+        if is_done {
+            agg_ok += 1;
+            // Blu-ray folders: the playlist's clip files stand in for the input size, exactly
+            // like the per-item dry-run pre-flight; plain files use the probed source size.
+            let in_bytes = match crate::bluray::detect_bluray_root(std::path::Path::new(&input)) {
+                Some(root) => {
+                    let pls = crate::bluray::list_playlists(&root);
+                    crate::bluray::select_playlist(&pls, bd_playlist)
+                        .map(|sel| crate::bluray::playlist_size_bytes(&root, sel))
+                        .unwrap_or(res.input_size_bytes)
+                }
+                None => res.input_size_bytes,
+            };
+            agg_in += in_bytes;
+            agg_out += res.output_size_bytes;
+        } else if matches!(status, QueueStatus::Failed(_)) {
+            agg_fail += 1;
+        }
         let (quality_mean, quality_p5) = if is_done {
             (Some(res.quality.mean), Some(res.quality.percentile5))
         } else {
@@ -4075,6 +4104,18 @@ fn run_queue_worker(
         if cancelled.load(Ordering::Relaxed) { break; }
         // "Stop after current file" pauses the queue once the current item finishes.
         if stop_after_current.load(Ordering::Relaxed) { break; }
+    }
+    // Aggregate completion summary for a fully finished, non-cancelled run with at least one
+    // success: green log line + the same text surfaced by the UI in final_summary.
+    let remaining_pending = {
+        let q = queue.lock().unwrap();
+        q.iter().any(|it| matches!(it.status, QueueStatus::Pending))
+    };
+    if !cancelled.load(Ordering::Relaxed) && agg_ok > 0 && !remaining_pending {
+        let summary = queue_done_summary(agg_ok, agg_ok + agg_fail, agg_in, agg_out, run_start.elapsed().as_secs_f64());
+        crate::ffmpeg::log_success(&log, summary.clone());
+        let mut p = progress.lock().unwrap();
+        p.queue_summary = Some(summary);
     }
     {
         let mut p = progress.lock().unwrap();
@@ -4169,6 +4210,9 @@ struct CliOpts {
     no_skip_existing: bool,
     stereo_3d: Option<String>,
     bd_playlist: Option<String>,
+    langs: Option<String>,
+    no_chapters: bool,
+    no_attachments: bool,
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
@@ -4192,6 +4236,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
         no_skip_existing: false,
         stereo_3d: None,
         bd_playlist: None,
+        langs: None,
+        no_chapters: false,
+        no_attachments: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -4285,6 +4332,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
                 if i >= args.len() { return Err("missing value for --bd-playlist".into()); }
                 opts.bd_playlist = Some(args[i].clone());
             }
+            "--langs" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --langs".into()); }
+                opts.langs = Some(args[i].clone());
+            }
+            "--no-chapters" => { opts.no_chapters = true; }
+            "--no-attachments" => { opts.no_attachments = true; }
             "--8bit" => { opts.ten_bit = Some(false); }
             "--10bit" => { opts.ten_bit = Some(true); }
             "--no-av1-suffix" => { opts.no_av1_suffix = true; }
@@ -4341,6 +4395,10 @@ Options:
                            (propagates stereo_mode metadata + SAR/DAR to the output)
     --bd-playlist <N|auto> Blu-ray folder playlist to encode (e.g. 888); auto = the
                             richest playlist (main movie), the default
+    --langs <CODES>         Comma-separated language codes to keep (e.g. ita,eng,und);
+                            overrides the session Tracks filter for this CLI run
+    --no-chapters           Do not copy chapters into the output
+    --no-attachments        Do not copy embedded attachments (fonts, cover art) into the output
    --no-av1-suffix          Do not append the .av1 suffix to auto-generated output names
   --no-skip-existing       Re-encode even if the output file already exists
   -h, --help               Show this help and exit
@@ -4418,6 +4476,25 @@ fn fmt_secs(s: f64) -> String {
 /// Build the human-readable `--dry-run` plan for one input file: source probing, 3D SBS/TAB
 /// and MVC detection, external .srt/audio discovery, encoder availability and the disk
 /// pre-flight — everything the real job would inspect, minus the encoding itself.
+/// One-line description of the session track filter (dry-run summary; unit-tested).
+fn track_filter_summary(f: &tracks::TrackFilter) -> String {
+    if f.keep_all {
+        format!("keep all | chapters={} | attachments={}", f.chapters, f.attachments)
+    } else {
+        format!("langs=[{}] | chapters={} | attachments={}", f.langs.join(", "), f.chapters, f.attachments)
+    }
+}
+
+/// Aggregate completion line of a finished queue run (worker log + final_summary; unit-tested).
+fn queue_done_summary(ok: usize, total: usize, in_bytes: u64, out_bytes: u64, elapsed_secs: f64) -> String {
+    let pct = if in_bytes > 0 { out_bytes as f64 / in_bytes as f64 * 100.0 } else { 0.0 };
+    format!(
+        "[QUEUE DONE] {ok}/{total} succeeded | {ins} -> {outs} ({pct:.1}% of source) | Elapsed: {el}",
+        ok = ok, total = total, ins = crate::disk::human_size(in_bytes), outs = crate::disk::human_size(out_bytes),
+        pct = pct, el = fmt_duration(elapsed_secs),
+    )
+}
+
 fn dry_run_plan(app: &ChunkEncoderApp, input: &std::path::Path, output: &std::path::Path) -> String {
     let log = &app.shared_log;
     let mut s = String::new();
@@ -4544,6 +4621,7 @@ fn dry_run_plan(app: &ChunkEncoderApp, input: &std::path::Path, output: &std::pa
         "  External audio:     {}\n",
         if auds.is_empty() { "none".to_string() } else { auds.iter().map(audio_preview_label).collect::<Vec<_>>().join(", ") }
     ));
+    s.push_str(&format!("  Track filter:       {}\n", track_filter_summary(&app.track_filter)));
     // Disk pre-flight (same estimate the engine applies before starting). For BD folders the
     // playlist's clip files stand in for the input size (the folder itself has no size).
     let input_size = match (&bd_root, &bd_sel) {
@@ -4672,6 +4750,17 @@ fn run_cli(args: &[String]) -> i32 {
             },
         }
     }
+    if let Some(l) = &opts.langs {
+        let langs: Vec<String> = l.split(',').map(|t| tracks::norm_lang(t.trim())).filter(|t| !t.is_empty()).collect();
+        if langs.is_empty() {
+            eprintln!("[ERROR] invalid --langs '{}': expected a comma-separated list of language codes (e.g. ita,eng)", l);
+            return 1;
+        }
+        app.track_filter.keep_all = false;
+        app.track_filter.langs = langs;
+    }
+    if opts.no_chapters { app.track_filter.chapters = false; }
+    if opts.no_attachments { app.track_filter.attachments = false; }
 
     // Expand inputs: directories are scanned recursively, files are deduplicated by path.
     let expanded = expand_drop_paths(&opts.inputs);
@@ -4782,6 +4871,7 @@ fn is_cli_flag(a: &str) -> bool {
             | "--format" | "--encoder" | "--preset" | "--target" | "--metric" | "--floor"
             | "--workers" | "--film-grain" | "--8bit" | "--10bit" | "--no-av1-suffix" | "--no-skip-existing"
             | "--seek-lookback" | "--stereo-3d" | "--bd-playlist"
+            | "--langs" | "--no-chapters" | "--no-attachments"
     )
 }
 
@@ -5153,6 +5243,32 @@ mod tests {
         assert_eq!(opts.inputs.len(), 1);
         let opts2 = super::parse_cli_args(&["--cli".to_string()]).unwrap();
         assert!(!opts2.dry_run, "flag must default to off");
+    }
+
+    #[test]
+    fn cli_langs_and_track_flags_parse() {
+        let args: Vec<String> = ["--cli", "--langs", "ita,eng", "--no-chapters", "--no-attachments"]
+            .iter().map(|s| s.to_string()).collect();
+        let opts = super::parse_cli_args(&args).unwrap();
+        assert_eq!(opts.langs.as_deref(), Some("ita,eng"));
+        assert!(opts.no_chapters && opts.no_attachments);
+        assert!(super::is_cli_flag("--langs") && super::is_cli_flag("--no-chapters") && super::is_cli_flag("--no-attachments"));
+    }
+
+    #[test]
+    fn track_filter_summary_matches_filter_state() {
+        let f = tracks::TrackFilter::default();
+        assert!(super::track_filter_summary(&f).starts_with("keep all"), "{}", super::track_filter_summary(&f));
+        let f = tracks::TrackFilter { keep_all: false, langs: vec!["ita".to_string(), "eng".to_string()], chapters: false, attachments: true };
+        assert_eq!(super::track_filter_summary(&f), "langs=[ita, eng] | chapters=false | attachments=true");
+    }
+
+    #[test]
+    fn queue_done_summary_formats_counts_sizes_and_ratio() {
+        let s = super::queue_done_summary(3, 4, 1_000_000_000, 250_000_000, 65.0);
+        assert!(s.starts_with("[QUEUE DONE] 3/4 succeeded |"), "{s}");
+        assert!(s.contains("25.0% of source"), "{s}");
+        assert!(s.contains("Elapsed:"), "{s}");
     }
 
     #[test]

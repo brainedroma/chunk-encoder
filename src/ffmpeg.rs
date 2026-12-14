@@ -164,11 +164,14 @@ pub struct LiveProgress {
     pub queue_started_at: Option<Instant>,
     /// Remaining time until every queued file is expected to finish.
     pub queue_eta_secs: f64,
+    /// Aggregate "[QUEUE DONE]" summary of a finished queue run; the UI surfaces it in
+    /// the progress bar's final-summary line (set by the worker, cleared at run start).
+    pub queue_summary: Option<String>,
 }
 
 impl LiveProgress {
     pub fn new(total: usize) -> Self {
-        Self { total_chunks: total, completed: 0, total_retries: 0, started_at: None, current_phase: String::new(), eta_secs: 0.0, last_score: None, finished: false, current_attempt: 1, current_file: 0, total_files: 0, files_done: 0, queue_started_at: None, queue_eta_secs: 0.0 }
+        Self { total_chunks: total, completed: 0, total_retries: 0, started_at: None, current_phase: String::new(), eta_secs: 0.0, last_score: None, finished: false, current_attempt: 1, current_file: 0, total_files: 0, files_done: 0, queue_started_at: None, queue_eta_secs: 0.0, queue_summary: None }
     }
 
     /// Set the total number of chunks (resets progress counters).
