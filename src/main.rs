@@ -3034,7 +3034,12 @@ impl ChunkEncoderApp {
         };
         let card_inner = frame.show(s, |c| {
             c.horizontal_wrapped(|h| {
-                Self::row_label(h, RichText::new(format!("Queue ({} done / {} total)", completed, count)).strong());
+                // At the minimum window width the toolbar has no room for the verbose
+                // label: keep it compact there (full text on hover) so the clear buttons
+                // stay on the first row.
+                let narrow = h.ctx().viewport_rect().width() < 1300.0;
+                let qlabel = if narrow { format!("Queue {completed}/{count}") } else { format!("Queue ({} done / {} total)", completed, count) };
+                Self::row_label(h, RichText::new(qlabel).strong()).on_hover_text(format!("{} done / {} total", completed, count));
                 h.add_space(8.0);
                 h.separator();
                 // Inputs first: pick files/folders, then move the loaded source into the queue.
@@ -3049,9 +3054,9 @@ impl ChunkEncoderApp {
                 // Thin vertical separators keep the four toolbar groups readable:
                 // inputs | destination | output options | queue management.
                 let sep = |h: &mut egui::Ui| {
-                    h.add_space(2.0);
-                    h.add_sized(egui::Vec2::new(6.0, 18.0), |r: &mut egui::Ui| r.separator());
-                    h.add_space(2.0);
+                    h.add_space(1.0);
+                    h.add_sized(egui::Vec2::new(4.0, 18.0), |r: &mut egui::Ui| r.separator());
+                    h.add_space(1.0);
                 };
                 let q_resp = h.add_enabled(self.source_valid(), egui::Button::new("+ Queue"))
                     .on_hover_text("Move the loaded Source file / Blu-ray folder into the batch queue, carrying over its selected Tracks and BD playlist.");
@@ -3088,8 +3093,13 @@ impl ChunkEncoderApp {
                         // Fixed-width label, vertically centered like the buttons: long NAS
                         // paths must not push the toolbar onto a second line; the full text
                         // stays on hover. Open Dest follows the path: set, clear, read, act.
+                        // Adaptive slot: what the row still has left at this point minus the
+                        // reserved width of the widgets that follow (Open Dest, separators,
+                        // checkboxes, clears), clamped to a sane range. Keeps the whole
+                        // toolbar on one line down to the 1260px minimum window size.
+                        let slot_w = (h.available_size_before_wrap().x - 610.0).clamp(50.0, 220.0);
                         h.add_sized(
-                            egui::Vec2::new(220.0, 18.0),
+                            egui::Vec2::new(slot_w, 18.0),
                             |r: &mut egui::Ui| r.add(egui::Label::new(RichText::new(dir.display().to_string()).color(Color32::from_rgb(150, 150, 150)))).on_hover_text(dir.display().to_string()),
                         ).on_hover_text(dir.display().to_string());
                         if h.add_enabled(std::fs::metadata(dir).is_ok(), egui::Button::new("Open Dest"))
@@ -5021,8 +5031,13 @@ fn main() -> eframe::Result {
         std::process::exit(run_cli(&args[1..]));
     }
     let mut native_options = eframe::NativeOptions::default();
+    // CHUNKENCODER_SHOT_SIZE=WxH overrides the inner size for screenshot captures
+    // (e.g. 1260x560 verifies the toolbar at the minimum window size).
+    let (shot_w, shot_h) = std::env::var("CHUNKENCODER_SHOT_SIZE").ok()
+        .and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) })
+        .unwrap_or((1330.0, 620.0));
     native_options.viewport =
-        native_options.viewport.with_inner_size([1330.0, 620.0]).with_min_inner_size([1260.0, 560.0]);
+        native_options.viewport.with_inner_size([shot_w, shot_h]).with_min_inner_size([1260.0, 560.0]);
     if let Some(icon) = window_icon() {
         native_options.viewport = native_options.viewport.with_icon(icon);
     }
