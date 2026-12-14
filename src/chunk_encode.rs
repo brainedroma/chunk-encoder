@@ -106,6 +106,11 @@ pub const MIN_BITRATE_FRACTION: f64 = 0.6;
     const MAX_RETRIES: usize = 12;
     const RETRY_STEP: f64 = 4.0;
 pub const HARD_CRF_FLOOR: f64 = 14.0;
+/// Deeper CRF floor used only when the min-bitrate floor is enabled and the current
+/// attempt misses it: on low-res noisy sources CRF alone cannot reach the floor at
+/// HARD_CRF_FLOOR, so the retry sweep extends here instead of breaking and accepting
+/// a floor-violating best attempt.
+pub const FLOOR_CRF_FLOOR: f64 = 8.0;
 
 /// Parse a numeric field value that follows `key` in a line of ffmpeg stderr output.
 fn num_after(s: &str, key: &str) -> Option<f64> {
@@ -1670,7 +1675,8 @@ Ok(sc) => {
         let reason = if q_fail { "quality" } else if !met_bits { "bitrate-floor" } else { "p5" };
         retry_reasons.push(reason.to_string());
                                       let step = adaptive_retry_step(m, p, thr, met_bits);
-                                      let next_crf = (cur_crf - step).clamp(HARD_CRF_FLOOR, 52.0);
+                                      let floor_crf = if min_bitrate_fraction > 0.0 && !met_bits { FLOOR_CRF_FLOOR } else { HARD_CRF_FLOOR };
+                                      let next_crf = (cur_crf - step).clamp(floor_crf, 52.0);
                                       // Anti-duplicate guard: once CRF has hit HARD_CRF_FLOOR the next value clamps back to the
                                       // same CRF, so break out and keep the best attempt instead of re-encoding identical files.
                                       if (next_crf as u32) >= (cur_crf as u32) {
