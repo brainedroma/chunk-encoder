@@ -255,6 +255,9 @@ struct QueueItem {
     /// track selection only propagates to items whose probed layout matches); while on, the
     /// other items' Options stay read-only.
     folder_sync: bool,
+    /// Per-item Blu-ray playlist override; `None` = inherit the application-level selection
+    /// (auto = richest playlist). "+ Queue" carries the source bar's dropdown selection over.
+    bd_playlist: Option<u32>,
 }
 
 /// Effective target VMAF for a queue item: the per-item override when set, otherwise the
@@ -864,6 +867,7 @@ fn save_queue_state(items: &[QueueItem]) {
         if let Some(t) = &it.track_selection { m.insert("track_selection".into(), serde_json::to_value(t).unwrap_or(serde_json::Value::Null)); }
         // "Apply to folder" flags: only written when on, so old queue_state.json files stay clean.
         if it.folder_sync { m.insert("folder_sync".into(), serde_json::json!(true)); }
+        if let Some(v) = it.bd_playlist { m.insert("bd_playlist".into(), serde_json::json!(v)); }
         m
             })
             .collect::<Vec<_>>(),
@@ -914,8 +918,9 @@ fn load_queue_state() -> Vec<QueueItem> {
         let folder_sync = item.get("folder_sync").and_then(|x| x.as_bool()).unwrap_or(false)
             || item.get("folder_sync_enc").and_then(|x| x.as_bool()).unwrap_or(false)
             || item.get("folder_sync_streams").and_then(|x| x.as_bool()).unwrap_or(false);
+        let bd_playlist = item.get("bd_playlist").and_then(|x| x.as_u64()).map(|n| n as u32);
         if let (Some(ip), Some(op)) = (input_path, output_path) {
-            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5, target_override, format_override, preset_override, film_grain_override, ten_bit_override, audio_codec_override, stereo_3d_override, track_selection, folder_sync });
+            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5, target_override, format_override, preset_override, film_grain_override, ten_bit_override, audio_codec_override, stereo_3d_override, track_selection, folder_sync, bd_playlist });
         }
     }
     out
@@ -1825,9 +1830,42 @@ impl ChunkEncoderApp {
                 stereo_3d_override: None,
                 track_selection: None,
                 folder_sync: false,
+                bd_playlist: None,
             });
         }
         self.persist_queue();
+    }
+
+    /// "+ Queue": move the loaded Source file / Blu-ray folder into the batch queue carrying
+    /// its active track selection and BD playlist, then clear the source bar so it is ready
+    /// for the next pick. Returns false when the source is empty or already queued.
+    fn push_source_to_queue(&mut self) -> bool {
+        if self.source_path.is_empty() { return false; }
+        let p = PathBuf::from(&self.source_path);
+        if !p.is_file() && crate::bluray::detect_bluray_root(&p).is_none() { return false; }
+        let tracks = self.source_track_selection.clone();
+        let bd = self.selected_bd_playlist();
+        let before = self.queue.lock().unwrap().len();
+        self.append_to_queue(&[(p, None)]);
+        let mut q = self.queue.lock().unwrap();
+        let grew = q.len() > before;
+        if grew {
+            if let Some(it) = q.last_mut() {
+                it.track_selection = tracks;
+                it.bd_playlist = bd;
+            }
+        }
+        save_queue_state(&q);
+        drop(q);
+        if grew {
+            self.source_path.clear();
+            if self.output_is_auto { self.output_path.clear(); }
+            self.source_info = None;
+            self.bd_playlists.clear();
+            self.bd_playlist_idx = 0;
+            self.source_track_selection = None;
+        }
+        grew
     }
 
     /// Persist the current queue state next to the executable (queue_state.json) for recovery.
@@ -2982,13 +3020,7 @@ impl ChunkEncoderApp {
                 Self::row_label(h, RichText::new(format!("Queue ({} done / {} total)", completed, count)).strong());
                 h.add_space(8.0);
                 h.separator();
-                // Batch output directory (optional): set the destination for queued outputs;
-                // relative subfolder structure of source files is preserved.
-                let out_dir_resp = h.button("Output Dir...")
-                    .on_hover_text("Set the destination directory for queued outputs. The relative folder structure of source files is preserved (recursive mirroring).");
-                if out_dir_resp.clicked() {
-                    self.choose_batch_dir(h.ctx());
-                }
+                // Inputs first: pick files/folders, then move the loaded source into the queue.
                 let add_files_resp = h.button("Add Files…").on_hover_text("Add specific video files to the queue.");
                 if add_files_resp.clicked() {
                     self.choose_files(h.ctx());
@@ -2996,6 +3028,19 @@ impl ChunkEncoderApp {
                 let add_folder_resp = h.button("Add Folder…").on_hover_text("Add an entire folder of videos to the queue (recursive).");
                 if add_folder_resp.clicked() {
                     self.choose_folder(h.ctx());
+                }
+                let q_resp = h.add_enabled(self.source_valid(), egui::Button::new("+ Queue"))
+                    .on_hover_text("Move the loaded Source file / Blu-ray folder into the batch queue, carrying over its selected Tracks and BD playlist.");
+                if q_resp.clicked() {
+                    self.push_source_to_queue();
+                    h.ctx().request_repaint();
+                }
+                // Then the destination (optional): queued outputs go under it, preserving the
+                // relative folder structure of the source files.
+                let out_dir_resp = h.button("Output Dir...")
+                    .on_hover_text("Set the destination directory for queued outputs. The relative folder structure of source files is preserved (recursive mirroring).");
+                if out_dir_resp.clicked() {
+                    self.choose_batch_dir(h.ctx());
                 }
                 if self.batch_output_dir.is_some() {
                     let clear_dir_resp = h.button("✕").on_hover_text("Clear the selected output directory.");
@@ -3012,7 +3057,12 @@ impl ChunkEncoderApp {
                             open_folder(dir.display().to_string().as_str());
                         }
                         h.add_space(4.0);
-                        h.label(RichText::new(dir.display().to_string()).color(Color32::from_rgb(150, 150, 150)));
+                        // Fixed-width truncated label: long NAS paths must not push the rest of
+                        // the toolbar onto a second line; the full text stays on hover.
+                        h.add_sized(
+                            egui::Vec2::new(220.0, 0.0),
+                            egui::Label::new(RichText::new(dir.display().to_string()).color(Color32::from_rgb(150, 150, 150))),
+                        ).on_hover_text(dir.display().to_string());
                     }
                 }
                 if h.checkbox(&mut self.add_av1_suffix, "Add .av1 suffix")
@@ -3983,7 +4033,7 @@ fn run_queue_worker(
             q.iter().position(|it| matches!(it.status, QueueStatus::Pending))
         };
         let Some(idx) = idx else { break };
-        let (input, output, item_target, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks) = {
+        let (input, output, item_target, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks, item_bd) = {
             let mut q = queue.lock().unwrap();
             let it = match q.get_mut(idx) {
                 Some(it) => it,
@@ -4016,6 +4066,7 @@ fn run_queue_worker(
             let item_audio = audio_codec_args(effective_audio_idx(it, audio_codec_idx));
             let item_stereo = effective_stereo3d(it, stereo_3d);
             let item_tracks = it.track_selection.clone();
+            let item_bd = it.bd_playlist.or(bd_playlist);
             if it.format_override.is_some() {
                 // Defensive re-derivation: the UI already recomputes output_path when the
                 // override changes; honour it here too so a stale path can never leak.
@@ -4024,12 +4075,12 @@ fn run_queue_worker(
             let input = it.input_path.to_string_lossy().into_owned();
             let output = it.output_path.to_string_lossy().into_owned();
             save_queue_state(&q);
-            (input, output, item_target, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks)
+            (input, output, item_target, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks, item_bd)
         };
         let res = engine::run_workflow(
             &input, &output, &encoder_name, item_target, min_bitrate_fraction, item_grain, item_ten_bit, backend,
             &log, Arc::clone(&progress), workers, item_preset, Some(&cancelled), Some(&reg), seek_lookback_s,
-            item_audio.0, item_audio.1, item_stereo, bd_playlist, &track_filter, item_tracks.as_ref(),
+            item_audio.0, item_audio.1, item_stereo, item_bd, &track_filter, item_tracks.as_ref(),
         );
         // Persist this job's complete log next to its output file when the option is enabled.
         if save_log { crate::ffmpeg::save_job_log(&log, &output); }
@@ -5261,6 +5312,22 @@ mod tests {
         assert!(super::track_filter_summary(&f).starts_with("keep all"), "{}", super::track_filter_summary(&f));
         let f = tracks::TrackFilter { keep_all: false, langs: vec!["ita".to_string(), "eng".to_string()], chapters: false, attachments: true };
         assert_eq!(super::track_filter_summary(&f), "langs=[ita, eng] | chapters=false | attachments=true");
+    }
+
+    #[test]
+    fn bd_playlist_override_persists_and_absent_key_stays_none() {
+        let mut item = super::QueueItem {
+            input_path: "s/ep01.mkv".into(), output_path: "o1".into(),
+            bd_playlist: Some(888),
+            ..Default::default()
+        };
+        super::save_queue_state(std::slice::from_ref(&item));
+        let loaded = super::load_queue_state();
+        assert_eq!(loaded[0].bd_playlist, Some(888));
+        item.bd_playlist = None;
+        super::save_queue_state(std::slice::from_ref(&item));
+        let loaded = super::load_queue_state();
+        assert_eq!(loaded[0].bd_playlist, None, "absent key stays None");
     }
 
     #[test]
