@@ -25,6 +25,37 @@ impl std::fmt::Display for MetricBackend {
     }
 }
 
+/// What "Auto" resolves to for a given source height.
+/// Low-res / old footage sits outside the VMAF training domain (modern content,
+/// ~1080p@3H): XPSNR is signal-based and domain-independent there. UHD sits in a
+/// domain the default VMAF model mis-scores: the compiled-in 4K model fits.
+#[derive(Clone, Copy, PartialEq)]
+pub struct MetricDecision {
+    pub backend: MetricBackend,
+    pub vmaf_model: Option<&'static str>,
+}
+
+pub fn auto_metric_for_height(height: u32) -> MetricDecision {
+    if height < 576 {
+        MetricDecision { backend: MetricBackend::Xpsnr, vmaf_model: None }
+    } else if height >= 2000 {
+        MetricDecision { backend: MetricBackend::VmaF, vmaf_model: Some("version=vmaf_4k_v0.6.1") }
+    } else {
+        MetricDecision { backend: MetricBackend::VmaF, vmaf_model: None }
+    }
+}
+
+/// Approximate VMAF(0..100) -> XPSNR(dB) calibration for target conversion.
+/// Linear fit through the perceptually comparable band (VMAF 90-95 ~ XPSNR 38-43 dB);
+/// empirical, to be refined against real clips. Inverse: `xpsnr_to_vmaf_target`.
+pub fn vmaf_target_to_xpsnr(t: f64) -> f64 {
+    ((t - 46.0) * 0.9).clamp(25.0, 55.0)
+}
+
+pub fn xpsnr_to_vmaf_target(db: f64) -> f64 {
+    (db / 0.9 + 46.0).clamp(50.0, 100.0)
+}
+
 /// Aggregate quality metrics on a 0..100 perceptual scale.
 #[derive(Clone)]
 pub struct QualityMetrics {
@@ -148,12 +179,27 @@ static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 
 /// Verify an encoded chunk against its exact reference segment and report mean + 5th-percentile score (0..100).
 /// `cwd` is the working directory of the spawned ffmpeg process (the VMAF JSON log lands there).
-pub fn verify_chunk(encoded: &str, ref_path: &str, backend: MetricBackend, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize) -> Result<ChunkScore, String> {
+/// `vmaf_model` selects the compiled-in libvmaf model (e.g. "version=vmaf_4k_v0.6.1" for UHD);
+/// None = the default model.
+pub fn verify_chunk(
+    encoded: &str,
+    ref_path: &str,
+    backend: MetricBackend,
+    ten_bit: bool,
+    log: &crate::ffmpeg::CmdLog,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    registry: Option<&crate::ffmpeg::ProcessRegistry>,
+    cwd: &std::path::Path,
+    vmaf_threads: usize,
+    vmaf_model: Option<&str>,
+) -> Result<ChunkScore, String> {
     match backend {
         // VMAF: parse per-frame scores from the JSON log so static frames don't mask action spikes.
-        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads),
-        // Aggregate perceptual fallbacks mapped onto the same 0..100 scale (single value -> both stats).
-        _ => {
+        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model),
+        // XPSNR: per-frame dB values from the dedicated filter, combined over Y/U/V.
+        MetricBackend::Xpsnr => run_xpsnr_compare(encoded, ref_path, log, cancelled, registry, cwd, vmaf_threads),
+        // Aggregate SSIM fallback mapped onto the same 0..100 scale (single value -> both stats).
+        MetricBackend::Ssim => {
             let v = measure_pair_metric(ref_path, encoded, "ssim", log, cancelled, registry, cwd, vmaf_threads).unwrap_or_default();
             let hundred = (v * 100.0).clamp(0.0, 100.0);
             Ok(ChunkScore { mean: hundred, p5: hundred })
@@ -161,7 +207,7 @@ pub fn verify_chunk(encoded: &str, ref_path: &str, backend: MetricBackend, ten_b
     }
 }
 
-fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize) -> Result<ChunkScore, String> {
+fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize, vmaf_model: Option<&str>) -> Result<ChunkScore, String> {
     if !fs::exists(encoded).unwrap_or(false) || !fs::exists(ref_path).unwrap_or(false) {
         return Err(format!("reference/encoded chunk missing ({encoded}/{ref_path})"));
     }
@@ -178,9 +224,10 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
     // libvmaf's default output unconnected when a label is used).
     let pix = if ten_bit { "yuv420p10le" } else { "yuv420p" };
     let vmaf_t = vmaf_threads.max(1);
+    let model_seg = match vmaf_model { Some(m) => format!(":model={m}"), None => String::new() };
     let fc = format!(
-        "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={}[vref];[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={}[vdist];[vref][vdist]libvmaf=log_fmt=json:log_path={}:n_threads={}",
-        pix, pix, json_rel, vmaf_t
+        "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={}[vref];[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={}:n_threads={}",
+        pix, pix, json_rel, vmaf_t, seg = model_seg
     );
     let cmd: Vec<String> = vec![
         ff, "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
@@ -228,6 +275,43 @@ if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { ret
         // Single frame or no per-frame data: treat as both stats.
         let mean = scores.first().copied().unwrap_or(0.0);
         return Ok(ChunkScore { mean, p5: mean });
+    }
+    scores.sort_by(f64::total_cmp);
+    let mean = scores.iter().sum::<f64>() / scores.len() as f64;
+    let p5 = percentile_p(&scores, 0.05);
+    Ok(ChunkScore { mean, p5 })
+}
+
+/// XPSNR: run the dedicated `xpsnr` filter (INFO-level av_log output carries the
+/// per-frame "XPSNR  y: .. u: .. v: .." lines) and combine Y/U/V with 6:2:2
+/// weighting. Scores stay in dB: the report and the retry target use the same
+/// unit, converted from the 0..100 intent scale via `xpsnr_to_vmaf_target`.
+fn run_xpsnr_compare(encoded: &str, ref_path: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize) -> Result<ChunkScore, String> {
+    if !fs::exists(encoded).unwrap_or(false) || !fs::exists(ref_path).unwrap_or(false) {
+        return Err(format!("reference/encoded chunk missing ({encoded}/{ref_path})"));
+    }
+    let ff = embed::ffmpeg_path().to_string_lossy().into();
+    let vt = vmaf_threads.max(1);
+    let args: Vec<String> = vec![
+        ff, "-hide_banner".into(), "-loglevel".into(), "info".into(),
+        "-threads".into(), vt.to_string(), "-filter_complex_threads".into(), vt.to_string(),
+        "-i".into(), ref_path.into(), "-i".into(), encoded.into(),
+        "-filter_complex".into(), "[0:v][1:v]xpsnr".into(),
+        "-f".into(), "null".into(), "-".into(),
+    ];
+    if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
+    let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(cwd));
+    let mut scores: Vec<f64> = Vec::new();
+    for line in err.lines() {
+        if let Some(rest) = line.split("XPSNR").nth(1) {
+            let mut nums = rest.split(|c: char| !c.is_ascii_digit() && c != '.').filter_map(|t| t.parse::<f64>().ok());
+            if let (Some(y), Some(u), Some(v)) = (nums.next(), nums.next(), nums.next()) {
+                scores.push((6.0 * y + 2.0 * u + 2.0 * v) / 10.0);
+            }
+        }
+    }
+    if scores.is_empty() {
+        return Err(if ok { "xpsnr produced no per-frame values".into() } else { "xpsnr filter failed".into() });
     }
     scores.sort_by(f64::total_cmp);
     let mean = scores.iter().sum::<f64>() / scores.len() as f64;

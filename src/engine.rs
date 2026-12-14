@@ -80,6 +80,7 @@ pub fn run_workflow(
     film_grain_mode: crate::chunk_encode::FilmGrainMode,
     ten_bit: bool,
     backend: MetricBackend,
+    auto_metric: bool,
     log: &crate::ffmpeg::CmdLog,
     progress: std::sync::Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>,
     workers: usize,
@@ -177,6 +178,13 @@ pub fn run_workflow(
     };
     // 1. Probe source (for display + fallback duration).
     let src = ffmpeg::probe_stream_info(input, log, cancelled, registry);
+    // Auto metric: resolve backend + VMAF model from the probed source height.
+    let (backend, vmaf_model) = if auto_metric {
+        let d = crate::quality::auto_metric_for_height(src.as_ref().map(|s| s.height).unwrap_or(0));
+        (d.backend, d.vmaf_model)
+    } else {
+        (backend, None)
+    };
     let src_avg_bps = src.as_ref().map(|s| {
         if s.avg_bitrate_bps > 0.0 {
             s.avg_bitrate_bps
@@ -410,7 +418,7 @@ pub fn run_workflow(
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            match crate::quality::verify_chunk(output, input, backend, ten_bit, log, cancelled, registry, vcwd.as_path(), chunk_encode::physical_core_count().clamp(1, 4)) {
+            match crate::quality::verify_chunk(output, input, backend, ten_bit, log, cancelled, registry, vcwd.as_path(), chunk_encode::physical_core_count().clamp(1, 4), vmaf_model) {
                 Ok(sc) => { quality.mean = sc.mean; quality.percentile5 = sc.p5; },
                 Err(e) => crate::ffmpeg::log_push(log, format!("[VERIFY] whole-file check failed: {}", e)),
             }
@@ -445,7 +453,7 @@ pub fn run_workflow(
          crate::ffmpeg::log_push(log, "[PHASE] Encoding & checking scenes".to_string());
          { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding & checking scenes".into(); }
             let res = chunk_encode::run_chunked(
-                &video_input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s, audio_codec, audio_bitrate, &stereo, input, bd_root.as_deref(), resolved_tracks.as_ref(),
+                &video_input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, vmaf_model, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s, audio_codec, audio_bitrate, &stereo, input, bd_root.as_deref(), resolved_tracks.as_ref(),
             );
         if res.ok {
             ok_passes += 1;

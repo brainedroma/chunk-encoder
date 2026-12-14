@@ -33,7 +33,7 @@ mod test_utils;
 // First option is the default: keep each source file's own container (derived per file,
 // falling back to .mkv). The remaining entries are explicit output containers.
 const CONTAINERS: [&str; 5] = ["Original", "mp4", "mkv", "webm", "m4v"];
-const METRIC_LABELS: [&str; 3] = ["VMAF", "XPSNR", "SSIM"];
+const METRIC_LABELS: [&str; 4] = ["Auto", "VMAF", "XPSNR", "SSIM"];
 // Audio stream handling at remux time: "copy" keeps the source codec untouched, the other
 // options re-encode the non-video stream to Opus at the given bitrate (bits per second).
 const AUDIO_CODEC_OPTIONS: [&str; 3] = ["Copy", "Opus 128k", "Opus 96k"];
@@ -656,7 +656,13 @@ fn load_settings() -> Option<SavedPrefs> {
         encoder_idx: v.get("encoder_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(crate::config::encoders().len() - 1),
         preset_idx: v.get("preset_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(crate::config::DEFAULT_PRESET_IDX).min(7),
         workers: v.get("workers").and_then(|x| x.as_u64()).map(|n| normalize_workers(n as usize)).unwrap_or(0),
-        metric_idx: v.get("metric_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(METRIC_LABELS.len() - 1),
+        metric_idx: {
+            // v0.99.2 and earlier stored 0=VMAF 1=XPSNR 2=SSIM; the Auto scheme inserts
+            // Auto at the head, so old values shift by one (0 -> Auto, kept as default).
+            let raw = v.get("metric_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0);
+            let migrated = if raw <= 2 && v.get("metric_scheme").is_none() { if raw == 0 { 0 } else { raw + 1 } } else { raw };
+            migrated.min(METRIC_LABELS.len() - 1)
+        },
         target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(94.0).clamp(70.0, 99.0),
         film_grain_mode: match v.get("film_grain_mode") {
             Some(m) => serde_json::from_value::<FilmGrainMode>(m.clone()).ok().unwrap_or(FilmGrainMode::Auto),
@@ -732,6 +738,7 @@ fn save_settings(p: &SavedPrefs) {
         "preset_idx": p.preset_idx,
         "workers": p.workers,
         "metric_idx": p.metric_idx,
+        "metric_scheme": 1,
         "target_quality": p.target_quality,
         "film_grain_mode": serde_json::to_value(p.film_grain_mode).unwrap_or(serde_json::Value::Null),
         "film_grain_level": p.film_grain_level,
@@ -1519,8 +1526,8 @@ impl ChunkEncoderApp {
         self.available_encoders = available;
         self.metric_idx = match backend {
             quality::MetricBackend::VmaF => 0,
-            quality::MetricBackend::Xpsnr => 1,
-            quality::MetricBackend::Ssim => 2,
+            quality::MetricBackend::Xpsnr => 2,
+            quality::MetricBackend::Ssim => 3,
         };
         crate::ffmpeg::log_success(&self.shared_log, format!(
             "Detected quality metric: {} ({}) — Ready",
@@ -1746,11 +1753,12 @@ impl ChunkEncoderApp {
         };
         let ten_bit = self.ten_bit;
         let frac = if self.floor_enabled { f64::from(self.floor_pct) / 100.0 } else { 0.0 };
+        let auto_metric = self.metric_idx == 0;
         let backend = match self.metric_idx {
-            0 => quality::MetricBackend::VmaF,
-            1 => quality::MetricBackend::Xpsnr,
-            2 => quality::MetricBackend::Ssim,
-            _ => quality::MetricBackend::Ssim,
+            1 => quality::MetricBackend::VmaF,
+            2 => quality::MetricBackend::Xpsnr,
+            3 => quality::MetricBackend::Ssim,
+            _ => quality::MetricBackend::VmaF,
         };
         let log = Arc::clone(&self.shared_log);
         let progress = Arc::clone(&self.progress);
@@ -1783,7 +1791,7 @@ impl ChunkEncoderApp {
             let _ = embed::ffmpeg_path();
             let _ = embed::ffprobe_path();
             let progress_for_finish = Arc::clone(&progress);
-            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s, audio_codec, audio_bitrate, stereo_3d, bd_playlist, &track_filter, source_track_selection.as_ref());
+            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, auto_metric, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s, audio_codec, audio_bitrate, stereo_3d, bd_playlist, &track_filter, source_track_selection.as_ref());
             // Persist the complete job log next to the output file when the option is enabled.
             if save_log { crate::ffmpeg::save_job_log(&log, &output); }
             {
@@ -2051,10 +2059,10 @@ impl ChunkEncoderApp {
         let ten_bit = self.ten_bit;
         let frac = if self.floor_enabled { f64::from(self.floor_pct) / 100.0 } else { 0.0 };
         let backend = match self.metric_idx {
-            0 => quality::MetricBackend::VmaF,
-            1 => quality::MetricBackend::Xpsnr,
-            2 => quality::MetricBackend::Ssim,
-            _ => quality::MetricBackend::Ssim,
+            1 => quality::MetricBackend::VmaF,
+            2 => quality::MetricBackend::Xpsnr,
+            3 => quality::MetricBackend::Ssim,
+            _ => quality::MetricBackend::VmaF,
         };
         let log = Arc::clone(&self.shared_log);
         let progress = Arc::clone(&self.progress);
@@ -2067,7 +2075,6 @@ impl ChunkEncoderApp {
         let queue = Arc::clone(&self.queue);
         let workers = self.workers;
         let preset_idx = self.preset_idx;
-        let metric_label = METRIC_LABELS[self.metric_idx].to_string();
         let total_files = pending;
         let skip_existing = self.skip_existing;
         let save_log = self.save_log;
@@ -2091,10 +2098,11 @@ impl ChunkEncoderApp {
         self.cancelled.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         self.progress.lock().unwrap().queue_summary = None;
+        let metric_idx = self.metric_idx;
         std::thread::spawn(move || {
                 run_queue_worker(
                     queue, log, progress, store, busy, cancelled, reg,
-                    encoder_name, tq, frac, grain_mode, grain_level, ten_bit, backend, metric_label, workers, preset_idx,
+                    encoder_name, tq, frac, grain_mode, grain_level, ten_bit, backend, metric_idx, workers, preset_idx,
                     total_files, skip_existing, save_log, seek_lookback_s, stop_after_current, audio_codec_idx, stereo_3d, bd_playlist,
                     fmt_idx, add_suffix, batch_dir, track_filter,
                 );
@@ -2504,7 +2512,7 @@ impl ChunkEncoderApp {
                         let secs = self.final_elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0);
                         let summary = format!(
                             "[DONE] {:.2} MB -> {:.2} MB ({:.1}% of source) | {} mean={:.2} | Total: {}",
-                            src_mb, out_mb, pct, METRIC_LABELS[self.metric_idx], res.quality.mean, fmt_duration(secs),
+                            src_mb, out_mb, pct, res.quality.metric.as_str(), res.quality.mean, fmt_duration(secs),
                         );
                         self.final_summary = Some(summary.clone());
                         crate::ffmpeg::log_success(&self.shared_log, summary);
@@ -2868,14 +2876,27 @@ impl ChunkEncoderApp {
                                         self.sync_outputs_to_format();
                                     }
                                 });
+                                // XPSNR (dB) target mode: explicit XPSNR, or Auto on low-res sources.
+                                let xpsnr_mode = self.metric_idx == 2
+                                    || (self.metric_idx == 0 && self.source_info.as_ref().map(|s| s.height).unwrap_or(0) < 576);
                                 // Row 1, col 2: Target. The fixed TARGET_CELL_W label cell keeps
                                 // this slider aligned with the Min bitrate slider on row 2.
                                 g.horizontal(|r| {
                                     r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
                                     label_cell(r, TARGET_CELL_W, "Target");
-                                    r.add(egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1))
-                                        .on_hover_text("Quality score target to enforce per scene chunk; the encoder raises CRF until both mean and p5 worst-frame scores reach it.");
-                                    r.label(RichText::new(tier_label(self.target_quality)).weak());
+                                    if xpsnr_mode {
+                                        let mut db = quality::vmaf_target_to_xpsnr(f64::from(self.target_quality)) as f32;
+                                        r.add(egui::Slider::new(&mut db, 25.0..=55.0).fixed_decimals(1))
+                                            .on_hover_text("XPSNR target in dB (converted from the 0-100 intent scale) for this low-res source.");
+                                        if (db as f64) != quality::vmaf_target_to_xpsnr(f64::from(self.target_quality)) {
+                                            self.target_quality = quality::xpsnr_to_vmaf_target(db as f64) as f32;
+                                        }
+                                        r.label(RichText::new(format!("{:.1} dB", db)).weak());
+                                    } else {
+                                        r.add(egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1))
+                                            .on_hover_text("Quality score target to enforce per scene chunk; the encoder raises CRF until both mean and p5 worst-frame scores reach it.");
+                                        r.label(RichText::new(tier_label(self.target_quality)).weak());
+                                    }
                                 });
                                 // Row 1, col 3: Tracks, directly above Film grain. Stream
                                 // selection for the loaded source; the menu stays open while its
@@ -4073,7 +4094,7 @@ fn run_queue_worker(
     grain_level: usize,
     ten_bit: bool,
     backend: quality::MetricBackend,
-    metric_label: String,
+    metric_idx: usize,
     workers: usize,
     preset_idx: usize,
     total_files: usize,
@@ -4146,7 +4167,7 @@ fn run_queue_worker(
             (input, output, item_target, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks, item_bd)
         };
         let res = engine::run_workflow(
-            &input, &output, &encoder_name, item_target, min_bitrate_fraction, item_grain, item_ten_bit, backend,
+            &input, &output, &encoder_name, item_target, min_bitrate_fraction, item_grain, item_ten_bit, backend, metric_idx == 0,
             &log, Arc::clone(&progress), workers, item_preset, Some(&cancelled), Some(&reg), seek_lookback_s,
             item_audio.0, item_audio.1, item_stereo, item_bd, &track_filter, item_tracks.as_ref(),
         );
@@ -4164,9 +4185,9 @@ fn run_queue_worker(
                 (Ok(src), Ok(out)) => {
                     let src_mb = src.len() as f64 / (1024.0 * 1024.0);
                     let out_mb = out.len() as f64 / (1024.0 * 1024.0);
-                    format!("{:.2}->{:.2} MB {}", src_mb, out_mb, quality_summary(metric_label.as_str(), res.quality.mean, res.quality.percentile5))
+                    format!("{:.2}->{:.2} MB {}", src_mb, out_mb, quality_summary(res.quality.metric.as_str(), res.quality.mean, res.quality.percentile5))
                 }
-                _ => quality_summary(metric_label.as_str(), res.quality.mean, res.quality.percentile5),
+                _ => quality_summary(res.quality.metric.as_str(), res.quality.mean, res.quality.percentile5),
             };
             QueueStatus::Done(summary)
         };
@@ -4504,7 +4525,7 @@ Options:
   --encoder <libsvtav1|libaom-av1|av1_nvenc|av1_qsv>   Encoder (default: from settings.json)
    --preset <0..7|Slow|Quality|Balanced|Balanced+|Medium|Fast|Very Fast|Ultra Fast>  Encoder speed tier (default: Balanced+ = 3)
   --target <FLOAT>         Target quality, 70.0-99.0 (default: from settings.json)
-  --metric <vmaf|xpsnr|ssim>  Quality metric (default: from settings.json)
+  --metric <auto|vmaf|xpsnr|ssim>  Quality metric (default: from settings.json)
    --floor <PCT>            Minimum bitrate floor percent (enables floor; default: from settings.json)
    --seek-lookback <S>      Seconds to look back before a chunk's start when extracting references (default: 10)
    --workers <auto|N>       Parallel workers: auto = resolution-aware default, or a fixed 1-8 (default: from settings.json)
@@ -4824,9 +4845,10 @@ fn run_cli(args: &[String]) -> i32 {
     }
     if let Some(m) = &opts.metric {
         match m.to_ascii_lowercase().as_str() {
-            "vmaf" => app.metric_idx = 0,
-            "xpsnr" => app.metric_idx = 1,
-            "ssim" => app.metric_idx = 2,
+            "auto" => app.metric_idx = 0,
+            "vmaf" => app.metric_idx = 1,
+            "xpsnr" => app.metric_idx = 2,
+            "ssim" => app.metric_idx = 3,
             _ => { eprintln!("[ERROR] unknown metric '{}': expected vmaf/xpsnr/ssim", m); return 1; }
         }
     }
@@ -4938,7 +4960,12 @@ fn run_cli(args: &[String]) -> i32 {
     install_cli_ctrl_c(&app.cancelled, registry.as_ref());
 
     // Polling loop: stream logs and progress to stdout until the worker finishes.
-    let metric_label = METRIC_LABELS[app.metric_idx].to_string();
+    let metric_label = if app.metric_idx == 0 {
+        let h = app.source_info.as_ref().map(|s| s.height).unwrap_or(0);
+        quality::auto_metric_for_height(h).backend.to_string()
+    } else {
+        METRIC_LABELS[app.metric_idx].to_string()
+    };
     let mut last_status = String::new();
     while app.busy.load(Ordering::Relaxed) {
         for e in crate::ffmpeg::take_entries(&app.shared_log) {
@@ -5620,7 +5647,7 @@ mod tests {
                         r.add_sized(egui::Vec2::new(OUTPUT_LABEL_W, 26.0), egui::Label::new("Metric"));
                         let mresp = egui::ComboBox::from_id_salt("enc_width_metric")
                             .width(135.0)
-                            .show_index(r, &mut metric_idx, 3, |i| {
+                            .show_index(r, &mut metric_idx, 4, |i| {
                                 egui::RichText::new(["VMAF", "XPSNR", "SSIM"][i])
                             });
                         x_metric = mresp.rect.min.x;
