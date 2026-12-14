@@ -85,3 +85,13 @@ additional license is required from ChunkEncoder itself.
 The ChunkEncoder icon (`icon.ico`, embedded as the application/window icon via `icon.rc`) is a
 project asset distributed with the application. The user manuals
 (`ChunkEncoder_Manual_v*_IT.pdf` / `_EN.pdf`) and `CHANGELOG.md` are part of this repository.
+
+## 7. Netflix VMAF (bundled CLI and model files)
+
+The release bundles the Netflix VMAF command-line tool (`bin/vmaf.exe` on Windows, `bin/vmaf`
+on Linux, version 3.2.1) and its model JSON files (`bin/models/`), used for closed-loop
+quality verification. Source: <https://github.com/Netflix/vmaf> (v3.2.1 tag; the
+`hdr_vmaf_v1.1.8` models come from the master branch, which postdates the tag).
+
+License: **BSD-2-Clause-Patent**, Copyright (c) 2020 Netflix, Inc. The full license text is
+distributed with the release as `LICENSE-VMAF.txt` next to this file.

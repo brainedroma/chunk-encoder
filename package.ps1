@@ -192,6 +192,10 @@ foreach ($m in @($ManualIt, $ManualEn)) {
 }
 Copy-Item (Join-Path $Root "CHANGELOG.md") (Join-Path $WinStage "CHANGELOG.md") -Force
 Copy-Item (Join-Path $Root "CHANGELOG.md") (Join-Path $LinuxStage "CHANGELOG.md") -Force
+# Netflix VMAF (BSD-2-Clause-Patent) ships with the bundled CLI and models: its license text
+# travels next to THIRD_PARTY_LICENSES.md in every release.
+Copy-Item (Join-Path $VendorDir "LICENSE.vmaf.txt") (Join-Path $WinStage "LICENSE-VMAF.txt") -Force
+Copy-Item (Join-Path $VendorDir "LICENSE.vmaf.txt") (Join-Path $LinuxStage "LICENSE-VMAF.txt") -Force
 # Ship the project license, third-party attributions and the README inside every release zip.
 foreach ($doc in @("LICENSE", "THIRD_PARTY_LICENSES.md", "README.md")) {
     $docSrc = Join-Path $Root $doc
