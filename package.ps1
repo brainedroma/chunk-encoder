@@ -75,10 +75,13 @@ if (-not (Test-Path $Exe)) { throw "Release binary not found: $Exe" }
 # the runtime looks for the binaries in <exe_dir>\bin before falling back to PATH.
 $ExeBinDir = Join-Path $ReleaseDir "bin"
 New-Item -ItemType Directory -Path $ExeBinDir -Force | Out-Null
-foreach ($name in @("ffmpeg.exe", "ffprobe.exe")) {
+foreach ($name in @("ffmpeg.exe", "ffprobe.exe", "vmaf.exe")) {
     $src = Join-Path $VendorDir $name
     if (Test-Path $src) { Copy-Item $src $ExeBinDir -Force }
 }
+# External VMAF model files next to the CLI (src/quality.rs resolves bin/models/<name>.json).
+$ModelSrc = Join-Path $VendorDir "models"
+if (Test-Path $ModelSrc) { Copy-Item $ModelSrc (Join-Path $ExeBinDir "models") -Recurse -Force }
 
 Write-Host "=== [2/5] Building Linux ELF via WSL Debian ..."
 # Map the Windows repo path to its WSL equivalent. wslpath strips backslashes, so the path must
@@ -138,13 +141,18 @@ if (-not $staged) { throw "Linux ELF not staged after WSL build: $LinuxExe" }
 
 Write-Host "=== [3/5] Staging package contents ..."
 Copy-Item $Exe (Join-Path $WinStage "chunk-encoder.exe") -Force
-foreach ($name in @("ffmpeg.exe", "ffprobe.exe")) {
+foreach ($name in @("ffmpeg.exe", "ffprobe.exe", "vmaf.exe")) {
     $src = Join-Path $VendorDir $name
     if (Test-Path $src) { Copy-Item $src (Join-Path $WinBin $name) -Force }
 }
 foreach ($name in @("ffmpeg", "ffprobe")) {
     $src = Join-Path $VendorDir $name
     if (Test-Path $src) { Copy-Item $src (Join-Path $LinuxBin $name) -Force }
+}
+# External VMAF model files: platform-independent, shipped in both packages.
+if (Test-Path $ModelSrc) {
+    Copy-Item $ModelSrc (Join-Path $WinBin "models") -Recurse -Force
+    Copy-Item $ModelSrc (Join-Path $LinuxBin "models") -Recurse -Force
 }
 # Bundle the 3D (MVC) decoders and their README into both packages so Blu-ray 3D sources
 # work out of the box (runtime resolution order lives in src/mvc.rs).

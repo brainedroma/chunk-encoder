@@ -246,65 +246,75 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
         return Err(format!("reference/encoded chunk missing ({encoded}/{ref_path})"));
     }
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // Use a RELATIVE log_path (colon-free): this ffmpeg build rejects absolute
-    // paths because the drive-letter colon breaks filter-graph option parsing.
-    // The child process runs with its working directory set to `cwd`, so the
-    // JSON is written inside the job folder; resolve it against the same dir here.
-    let json_rel = format!("vmaf_{}.json", seq);
-    let json_abs = cwd.join(&json_rel);
-    let ff: String = embed::ffmpeg_path().to_string_lossy().into();
-    // Normalize both inputs to even dimensions + yuv420p so VMAF never sees a
-    // mismatched pixfmt/dim pair; omit the output label [a] (this build leaves
-    // libvmaf's default output unconnected when a label is used).
-    let pix = if ten_bit { "yuv420p10le" } else { "yuv420p" };
-    let vmaf_t = vmaf_threads.max(1);
-    // Build the measurement command for one model choice: HDR models demand explicit
-    // colorimetry on both inputs (the flags precede each -i); omit the output label [a]
-    // (this build leaves libvmaf's default output unconnected when a label is used).
-    let build = |model: Option<&str>| -> Vec<String> {
-        let model_seg = match model { Some(m) => format!(":model={m}"), None => String::new() };
-        let fc = format!(
-            "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}[vref];[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={json_rel}:n_threads={vmaf_t}",
-            pix = pix, seg = model_seg, json_rel = json_rel, vmaf_t = vmaf_t
-        );
-        let mut cmd: Vec<String> = vec![
-            ff.clone(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
-            "-threads".into(), vmaf_t.to_string(), "-filter_complex_threads".into(), vmaf_t.to_string(),
-        ];
-        for p in [ref_path, encoded] {
-            cmd.extend(color_flags.iter().cloned());
-            cmd.push("-i".into());
-            cmd.push((*p).into());
+    // Preferred measurement engine: the bundled Netflix VMAF CLI (bin/vmaf.exe) with the
+    // external model files in bin/models. The libvmaf compiled into the vendored ffmpeg
+    // cannot load external model paths and lacks zimg (so its v1.1.8 HDR models fail),
+    // while the CLI runs the v1.0.16 and HDR models from JSON. When the CLI is absent or
+    // fails, fall through to the ffmpeg libvmaf filter below.
+    let content: String = match cli_measure(seq, ref_path, encoded, ten_bit, vmaf_model, log, cancelled, registry) {
+        Some(Ok(c)) => c,
+        _ => {
+            // Use a RELATIVE log_path (colon-free): this ffmpeg build rejects absolute
+            // paths because the drive-letter colon breaks filter-graph option parsing.
+            // The child process runs with its working directory set to `cwd`, so the
+            // JSON is written inside the job folder; resolve it against the same dir here.
+            let json_rel = format!("vmaf_{}.json", seq);
+            let json_abs = cwd.join(&json_rel);
+            let ff: String = embed::ffmpeg_path().to_string_lossy().into();
+            // Normalize both inputs to even dimensions + yuv420p so VMAF never sees a
+            // mismatched pixfmt/dim pair; omit the output label [a] (this build leaves
+            // libvmaf's default output unconnected when a label is used).
+            let pix = if ten_bit { "yuv420p10le" } else { "yuv420p" };
+            let vmaf_t = vmaf_threads.max(1);
+            // Build the measurement command for one model choice: HDR models demand explicit
+            // colorimetry on both inputs (the flags precede each -i); omit the output label [a]
+            // (this build leaves libvmaf's default output unconnected when a label is used).
+            let build = |model: Option<&str>| -> Vec<String> {
+                let model_seg = match model { Some(m) => format!(":model={m}"), None => String::new() };
+                let fc = format!(
+                    "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}[vref];[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={json_rel}:n_threads={vmaf_t}",
+                    pix = pix, seg = model_seg, json_rel = json_rel, vmaf_t = vmaf_t
+                );
+                let mut cmd: Vec<String> = vec![
+                    ff.clone(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
+                    "-threads".into(), vmaf_t.to_string(), "-filter_complex_threads".into(), vmaf_t.to_string(),
+                ];
+                for p in [ref_path, encoded] {
+                    cmd.extend(color_flags.iter().cloned());
+                    cmd.push("-i".into());
+                    cmd.push((*p).into());
+                }
+                cmd.extend(["-filter_complex".into(), fc, "-f".into(), "null".into(), "-".to_string()]);
+                cmd
+            };
+            if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
+            let (mut ok, _, mut err) = crate::ffmpeg::run_cmd_cancelled(&build(vmaf_model), log, cancelled, registry, Some(cwd));
+            if !ok && fs::read_to_string(&json_abs).is_err() && vmaf_model.is_some() && err.contains("zimg") {
+                // The bundled libvmaf lacks zimg, so the v1.1.8 HDR models cannot run on it: fall
+                // back to the default SDR model (scores stay on the SDR scale) instead of failing
+                // every chunk verification on HDR sources.
+                let (ok2, _, err2) = crate::ffmpeg::run_cmd_cancelled(&build(None), log, cancelled, registry, Some(cwd));
+                ok = ok2;
+                err = err2;
+            }
+            if !ok && fs::read_to_string(&json_abs).is_err() {
+                // No output file at all -> the filter likely failed.
+                let _ = fs::remove_file(&json_abs);
+                return Err(format!(
+                    "vmaf compare failed (exit non-zero): {}",
+                    err.lines().last().map(|l| l.trim()).unwrap_or("no stderr")
+                ));
+            }
+            match fs::read_to_string(&json_abs) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = fs::remove_file(&json_abs);
+                    return Err(e.to_string());
+                }
+            }
         }
-        cmd.extend(["-filter_complex".into(), fc, "-f".into(), "null".into(), "-".to_string()]);
-        cmd
     };
-if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
-    let (mut ok, _, mut err) = crate::ffmpeg::run_cmd_cancelled(&build(vmaf_model), log, cancelled, registry, Some(cwd));
-    if !ok && fs::read_to_string(&json_abs).is_err() && vmaf_model.is_some() && err.contains("zimg") {
-        // The bundled libvmaf lacks zimg, so the v1.1.8 HDR models cannot run on it: fall
-        // back to the default SDR model (scores stay on the SDR scale) instead of failing
-        // every chunk verification on HDR sources.
-        let (ok2, _, err2) = crate::ffmpeg::run_cmd_cancelled(&build(None), log, cancelled, registry, Some(cwd));
-        ok = ok2;
-        err = err2;
-    }
-    if !ok && fs::read_to_string(&json_abs).is_err() {
-        // No output file at all -> the filter likely failed.
-        let _ = fs::remove_file(&json_abs);
-        return Err(format!(
-            "vmaf compare failed (exit non-zero): {}",
-            err.lines().last().map(|l| l.trim()).unwrap_or("no stderr")
-        ));
-    }
-    let content = match fs::read_to_string(&json_abs) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = fs::remove_file(&json_abs);
-            return Err(e.to_string());
-        }
-    };
-    let _ = fs::remove_file(&json_abs); // RAII-style cleanup: always delete after reading.
+    let _ = fs::remove_file(cwd.join(format!("vmaf_{}.json", seq))); // Fallback-path cleanup if present.
     let val = serde_json::from_str::<serde_json::Value>(&content)
         .map_err(|e| format!("bad vmaf json: {}", e))?;
     // libvmaf emits { version, fps, frames: [ { frameNum, metrics: {...} } ] }.
@@ -332,6 +342,68 @@ if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { ret
     let mean = scores.iter().sum::<f64>() / scores.len() as f64;
     let p5 = percentile_p(&scores, 0.05);
     Ok(ChunkScore { mean, p5 })
+}
+
+/// Run the bundled Netflix VMAF CLI (bin/vmaf.exe) on y4m copies of the pair, using the
+/// external model files in bin/models when present. Returns Some(Ok(json)) on success,
+/// Some(Err(..)) when the CLI ran but failed, None when the CLI is absent (the caller then
+/// falls back to the ffmpeg libvmaf filter). The CLI only reads y4m/yuv inputs and parses
+/// its `-m` value as colon-delimited params, so everything is passed relative to the exe
+/// directory (drive-letter colons would break the option string).
+fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_model: Option<&str>, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Option<Result<String, String>> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    // Packaged/dev-from-exe layouts keep the CLI at <exe_dir>/bin; dev and test builds
+    // keep it in OUT_DIR/bin (build.rs mirrors vendor/ there). Pick whichever exists.
+    let dir = if exe_dir.join("bin").join("vmaf.exe").exists() {
+        exe_dir
+    } else {
+        std::path::Path::new(env!("OUT_DIR")).to_path_buf()
+    };
+    let vexe = dir.join("bin").join("vmaf.exe");
+    if !vexe.exists() { return None; }
+    let model_arg: String = match vmaf_model {
+        Some(m) => {
+            let name = m.strip_prefix("version=").unwrap_or(m);
+            let f = dir.join("bin").join("models").join(format!("{name}.json"));
+            if f.exists() { format!("path=bin/models/{name}.json") } else { m.to_string() }
+        }
+        None => String::new(),
+    };
+    let pix = if ten_bit { "yuv420p10le" } else { "yuv420p" };
+    let ref_y4m = format!("vmaf_{seq}_ref.y4m");
+    let enc_y4m = format!("vmaf_{seq}_enc.y4m");
+    let out_json = format!("vmaf_{seq}.json");
+    let ff: String = embed::ffmpeg_path().to_string_lossy().into();
+    for (src, dst) in [(ref_path, ref_y4m.as_str()), (encoded, enc_y4m.as_str())] {
+        let cmd = vec![
+            ff.clone(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
+            "-i".into(), src.into(), "-pix_fmt".into(), pix.into(), "-strict".into(), "-1".into(), dst.into(),
+        ];
+        let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&cmd, log, cancelled, registry, Some(&dir));
+        if !ok {
+            let _ = fs::remove_file(dir.join(&ref_y4m));
+            let _ = fs::remove_file(dir.join(&enc_y4m));
+            return Some(Err(format!("y4m conversion failed: {}", err.lines().last().map(|l| l.trim()).unwrap_or("no stderr"))));
+        }
+    }
+    let mut cmd: Vec<String> = vec![
+        vexe.to_string_lossy().into(), "-r".into(), ref_y4m.clone(), "-d".into(), enc_y4m.clone(),
+    ];
+    if !model_arg.is_empty() {
+        cmd.push("-m".into());
+        cmd.push(model_arg);
+    }
+    cmd.extend(["-o".into(), out_json.clone(), "--json".into()]);
+    let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&cmd, log, cancelled, registry, Some(&dir));
+    let content = fs::read_to_string(dir.join(&out_json)).ok();
+    let _ = fs::remove_file(dir.join(&out_json));
+    let _ = fs::remove_file(dir.join(&ref_y4m));
+    let _ = fs::remove_file(dir.join(&enc_y4m));
+    match (ok, content) {
+        (true, Some(c)) => Some(Ok(c)),
+        (true, None) => Some(Err("vmaf.exe produced no json".into())),
+        (false, _) => Some(Err(format!("vmaf.exe failed: {}", err.lines().last().map(|l| l.trim()).unwrap_or("no stderr")))),
+    }
 }
 
 /// XPSNR: run the dedicated `xpsnr` filter (INFO-level av_log output carries the
