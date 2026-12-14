@@ -49,6 +49,10 @@ pub struct EngineResult {
     pub input_size_bytes: u64,
     /// Wall-clock duration of this workflow run in seconds.
     pub elapsed_seconds: f64,
+    /// VMAF model used for the chunk verification (None = libvmaf default).
+    pub vmaf_model: Option<String>,
+    /// Final whole-file re-measurement of the delivered output (mean, p5); None when not run.
+    pub final_check: Option<(f64, f64)>,
     /// Per-chunk outcomes collected during the encode (aligned by chunk index).
     pub chunks: Vec<crate::chunk_encode::ChunkOutcome>,
     /// Human-readable descriptions of the external .srt subtitles discovered next to the source.
@@ -135,6 +139,8 @@ pub fn run_workflow(
                     output_size_bytes: 0,
                     input_size_bytes: 0,
                     elapsed_seconds: start.elapsed().as_secs_f64(),
+                    vmaf_model: None,
+                    final_check: None,
                     chunks: vec![],
                     external_subtitles: vec![],
                     external_audio: vec![],
@@ -225,6 +231,14 @@ pub fn run_workflow(
     } else {
         target_quality
     };
+    // Always-visible green line naming the model that will judge every chunk and the final
+    // whole-file check, so the score scale can never be mistaken for another model's.
+    if matches!(backend, crate::quality::MetricBackend::VmaF) {
+        crate::ffmpeg::log_push(
+            log,
+            format!("[VMAF] using model {}", vmaf_model.unwrap_or("libvmaf default (v0.6.1)")),
+        );
+    }
 
     // Pre-flight disk-space check: the work dir keeps ~3x the expected output on disk at peak
     // (per-chunk files + the combined intermediate + the final output), so require an estimate
@@ -328,6 +342,8 @@ pub fn run_workflow(
             output_size_bytes: 0,
             input_size_bytes: src.as_ref().map(|s| s.size_bytes).unwrap_or(0),
             elapsed_seconds: start.elapsed().as_secs_f64(),
+            vmaf_model: vmaf_model.map(|s| s.to_string()),
+            final_check: None,
             chunks: vec![],
             external_subtitles: vec![],
             external_audio: vec![],
@@ -515,7 +531,9 @@ pub fn run_workflow(
     let success = ok_passes > 0 && output_exists;
     // Final whole-file sanity check: re-measure the delivered output against the source
     // with the SAME model the chunks were measured with, so a join/remux artifact can
-    // never slip past the per-chunk closed loop unnoticed. Informational: logged only.
+    // never slip past the per-chunk closed loop unnoticed. Logged (green) and stored in the
+    // report next to the per-chunk aggregate.
+    let mut final_check: Option<(f64, f64)> = None;
     if success && matches!(backend, crate::quality::MetricBackend::VmaF) {
         let vt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
         match crate::quality::verify_chunk(
@@ -531,15 +549,18 @@ pub fn run_workflow(
             vmaf_model,
             &hdr.vmaf_color_flags(),
         ) {
-            Ok(s) => crate::ffmpeg::log_push(
-                log,
-                format!(
-                    "[VMAF] final whole-file check vs source: mean={:.2} p5={:.2} (model {})",
-                    s.mean,
-                    s.p5,
-                    vmaf_model.unwrap_or("libvmaf default")
-                ),
-            ),
+            Ok(s) => {
+                final_check = Some((s.mean, s.p5));
+                crate::ffmpeg::log_push(
+                    log,
+                    format!(
+                        "[VMAF] final whole-file check vs source: mean={:.2} p5={:.2} (model {})",
+                        s.mean,
+                        s.p5,
+                        vmaf_model.unwrap_or("libvmaf default")
+                    ),
+                );
+            }
             Err(e) => crate::ffmpeg::log_warning(log, format!("[VMAF] final whole-file check failed: {e}")),
         }
     }
@@ -629,6 +650,8 @@ pub fn run_workflow(
         output_size_bytes,
         input_size_bytes,
         elapsed_seconds,
+        vmaf_model: vmaf_model.map(|s| s.to_string()),
+        final_check,
         chunks,
         external_subtitles,
         external_audio,

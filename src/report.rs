@@ -135,6 +135,15 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
         } else {
             s.push_str("  (not measured)\n");
         }
+        if let Some(m) = &result.vmaf_model {
+            s.push_str(&format!("  Model used: {}\n", m));
+        }
+        if let Some((mean, p5)) = result.final_check {
+            s.push_str(&format!(
+                "  Final whole-file check: mean={:.2} p5={:.2} (same model as the chunks)\n",
+                mean, p5
+            ));
+        }
     }
 
     // Error.
@@ -252,6 +261,8 @@ mod tests {
             output_size_bytes: 15_000_000,
             input_size_bytes: 30_000_000,
             elapsed_seconds: 75.0,
+            vmaf_model: Some("version=vmaf_v1.0.16_3d0h".into()),
+            final_check: Some((97.08, 94.96)),
             chunks: vec![
                 crate::chunk_encode::ChunkOutcome {
                     file_size: 5_000_000,
@@ -305,6 +316,8 @@ mod tests {
         assert!(content.contains("Audio codec: Copy"), "missing audio codec label");
         assert!(content.contains("3D Stereo Mode: Off (2D)"), "missing 3D stereo mode line");
         assert!(content.contains("Elapsed time: 1m 15s"), "missing elapsed time");
+        assert!(content.contains("Model used: version=vmaf_v1.0.16_3d0h"), "missing VMAF model line");
+        assert!(content.contains("Final whole-file check: mean=97.08 p5=94.96"), "missing final whole-file check line");
         // Per-chunk CRF / retry / grain statistics.
         assert!(content.contains("CRF range used: 16 - 20"), "missing CRF range");
         assert!(content.contains("Chunks requiring retry: 1 (1 extra attempts)"), "missing retry stats");

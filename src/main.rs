@@ -968,6 +968,23 @@ fn log_line_color(msg: &str, level: LogLevel, dark: bool) -> Color32 {
             Color32::from_rgb(55, 65, 81)
         };
     }
+    // VMAF measurement verdicts (model in use, final whole-file check) render in the green
+    // Success color: they are the quality conclusions the user wants to spot at a glance,
+    // and they stay visible even with the "Hide cmds" console filter active.
+    if lower.starts_with("[vmaf]") {
+        if lower.contains("failed") || lower.contains("missing") {
+            return if dark {
+                Color32::from_rgb(235, 195, 80)
+            } else {
+                Color32::from_rgb(180, 83, 9)
+            };
+        }
+        return if dark {
+            Color32::from_rgb(90, 220, 120)
+        } else {
+            Color32::from_rgb(16, 135, 65)
+        };
+    }
     // The "[ENCODERS] Available: ..." summary is logged at Info level by config::detect_available;
     // render it in the green Success color so the positive result reads clearly.
     if lower.starts_with("[encoders] available") {
