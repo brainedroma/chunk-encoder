@@ -1553,6 +1553,8 @@ impl ChunkEncoderApp {
         // "demo.it.ac3" and "demo.eng.srt" sit beside it as discovered sidecars.
         self.source_path = "demo.mkv".to_string();
         self.output_path = "demo.av1.mkv".to_string();
+        // A neutral demo destination: the captures must not leak the real local paths.
+        self.batch_output_dir = Some(PathBuf::from("//nas/rustz1/av1"));
         let trip = QueueItem {
             input_path: PathBuf::from("trip.mkv"),
             output_path: PathBuf::from("trip.av1.mkv"),
