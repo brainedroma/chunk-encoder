@@ -3029,12 +3029,20 @@ impl ChunkEncoderApp {
                 if add_folder_resp.clicked() {
                     self.choose_folder(h.ctx());
                 }
+                // Thin vertical separators keep the four toolbar groups readable:
+                // inputs | destination | output options | queue management.
+                let sep = |h: &mut egui::Ui| {
+                    h.add_space(2.0);
+                    h.add_sized(egui::Vec2::new(6.0, 18.0), |r: &mut egui::Ui| r.separator());
+                    h.add_space(2.0);
+                };
                 let q_resp = h.add_enabled(self.source_valid(), egui::Button::new("+ Queue"))
                     .on_hover_text("Move the loaded Source file / Blu-ray folder into the batch queue, carrying over its selected Tracks and BD playlist.");
                 if q_resp.clicked() {
                     self.push_source_to_queue();
                     h.ctx().request_repaint();
                 }
+                sep(h);
                 // Then the destination (optional): queued outputs go under it, preserving the
                 // relative folder structure of the source files.
                 let out_dir_resp = h.button("Output Dir...")
@@ -3057,14 +3065,16 @@ impl ChunkEncoderApp {
                             open_folder(dir.display().to_string().as_str());
                         }
                         h.add_space(4.0);
-                        // Fixed-width truncated label: long NAS paths must not push the rest of
-                        // the toolbar onto a second line; the full text stays on hover.
+                        // Fixed-width label, vertically centered like the buttons: long NAS
+                        // paths must not push the toolbar onto a second line; the full text
+                        // stays on hover.
                         h.add_sized(
-                            egui::Vec2::new(220.0, 0.0),
-                            egui::Label::new(RichText::new(dir.display().to_string()).color(Color32::from_rgb(150, 150, 150))),
+                            egui::Vec2::new(220.0, 18.0),
+                            |r: &mut egui::Ui| r.add(egui::Label::new(RichText::new(dir.display().to_string()).color(Color32::from_rgb(150, 150, 150)))).on_hover_text(dir.display().to_string()),
                         ).on_hover_text(dir.display().to_string());
                     }
                 }
+                sep(h);
                 if h.checkbox(&mut self.add_av1_suffix, "Add .av1 suffix")
                     .on_hover_text("Force '.av1' into output filenames (e.g. video.av1.mkv) so encoded files are easy to spot; off names outputs <stem>.<fmt> unless that would equal the source filename.")
                     .clicked()
@@ -3079,6 +3089,7 @@ impl ChunkEncoderApp {
                 {
                     self.stop_after_current.store(stop_after_current, Ordering::Relaxed);
                 }
+                sep(h);
                 if completed > 0 {
                     let clear_completed_resp = h.button("Clear Completed")
                         .on_hover_text("Remove Done/Failed items from the queue (Pending/Running are kept).");
