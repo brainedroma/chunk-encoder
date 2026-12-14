@@ -673,12 +673,11 @@ fn adaptive_retry_step(mean: f64, p5: f64, target_quality: f64, met_bits: bool) 
     let deficit = mean_gap.max(p5_gap);
     if deficit <= 0.6 {
         if !met_bits { 4.0 } else { 2.0 }
-    } else if deficit <= 2.0 {
-        4.0
-    } else if deficit <= 4.0 {
-        6.0
     } else {
-        8.0
+        // Capped at 4.0: larger jumps (6-8) skipped too much of the CRF range
+        // (17 -> 12 -> 8), risking both overshooting the bitrate and missing the
+        // sweet spot; a uniform -4 sweep stays inside the MAX_RETRIES budget.
+        4.0
     }
 }
 
@@ -2389,10 +2388,11 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::adaptive_retry_step(96.0, 96.0, 96.0, false), 4.0);
         // Deficit in (0.6, 2.0] -> 4.0.
         assert_eq!(super::adaptive_retry_step(94.0, 94.0, 96.0, true), 4.0);
-        // Deficit in (2.0, 4.0] -> 6.0.
-        assert_eq!(super::adaptive_retry_step(92.0, 92.0, 96.0, true), 6.0);
-        // Deficit > 4.0 -> fast jump of 8.0 for complex/high-motion scenes.
-        assert_eq!(super::adaptive_retry_step(91.0, 91.0, 96.0, true), 8.0);
+        // Deficit in (2.0, 4.0] -> 4.0 (capped).
+        assert_eq!(super::adaptive_retry_step(92.0, 92.0, 96.0, true), 4.0);
+        // Deficit > 4.0 -> still 4.0: the step is capped so the sweep does not
+        // skip the middle of the CRF range.
+        assert_eq!(super::adaptive_retry_step(91.0, 91.0, 96.0, true), 4.0);
     }
 
     #[test]
