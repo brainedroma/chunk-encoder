@@ -28,7 +28,7 @@
 the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.*
 
 - **Source / Output** — file, folder or Blu-ray folder; external subtitles &amp; audio tracks are discovered and previewed automatically.
-- **GLOBAL ENGINE** — session-wide settings: encoder (SVT-AV1 / AOM / NVENC / QSV), parallel workers, quality metric (VMAF 70–99 / XPSNR / SSIM) and 10-bit.
+- **GLOBAL ENGINE** — session-wide settings: encoder (SVT-AV1 / AOM / NVENC / QSV), parallel workers, quality metric (VMAF 70–110 / XPSNR / SSIM) and 10-bit.
 - **FILE DEFAULTS** — defaults applied to every output: Format, Target + Min bitrate, Tracks, Film grain, Preset, Audio and 3D.
 - **Output** — container (original / MKV / MP4 / WebM), auto-naming, per-job log file.
 - **Queue &amp; console** — drag &amp; drop to queue, a persistent **Options…** window for per-file Format / Preset / Film grain / Audio / 3D / VMAF target plus real stream filtering, color-coded live log.
@@ -37,10 +37,10 @@ the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.
 
 | Feature | What it does |
 |---|---|
-| 🎯 **Quality you can name** | Scene-aware chunking plus binary-search encoding against VMAF, XPSNR or SSIM: every chunk converges to your target (70–99) instead of guessing one global CRF. |
+| 🎯 **Quality you can name** | Scene-aware chunking plus binary-search encoding against VMAF, XPSNR or SSIM: every chunk converges to your target (70–110) instead of guessing one global CRF. |
 | 🎞️ **Auto film grain** | Noise is measured per chunk and synthesized into the SVT-AV1 encode — grain-true output without the bitrate tax of raw grain. |
 | 💬 **Tracks just work** | External `.srt`/`.ass` subtitles and extra audio tracks found next to the source are auto-discovered and muxed in, with graceful per-container fallback. The **Tracks** menu picks the exact streams to keep (index, language, codec, channels, title), filters by language across the whole queue, and preserves chapters &amp; MKV attachments (fonts, cover art). |
-| 🕶️ **3D &amp; Blu-ray** | SBS / TAB stereo packing with correct `stereo_mode` metadata and SAR/DAR. Blu-ray folder (BDMV) sources — 2D and 3D MVC rips decoded through the bundled JM pipeline into Full-SBS / Full-TAB; the longest playlist is auto-selected (override with `--bd-playlist`), chapters &amp; audio preserved. |
+| 🕶️ **3D &amp; Blu-ray** | SBS / TAB stereo packing with correct `stereo_mode` metadata and SAR/DAR. Blu-ray folder (BDMV) sources — 2D and 3D MVC rips decoded through the bundled JM pipeline into Full-SBS / Full-TAB; the richest playlist (most audio + subtitle tracks) is auto-selected (override with `--bd-playlist`), chapters &amp; audio preserved. |
 | 🖥️ **GUI + headless CLI** | Same engine everywhere: batch queue with resume &amp; instant restart, `--dry-run` planning, per-item quality overrides, full automation via flags. |
 | 📦 **Self-contained** | Every release ships a custom static FFmpeg (SVT-AV1, libvmaf, libbluray…) and the JM MVC reference decoder. One zip — nothing to install. |
 
