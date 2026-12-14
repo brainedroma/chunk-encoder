@@ -44,6 +44,27 @@ the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.
 | 🖥️ **GUI + headless CLI** | Same engine everywhere: batch queue with resume &amp; instant restart, `--dry-run` planning, per-item quality overrides, full automation via flags. |
 | 📦 **Self-contained** | Every release ships a custom static FFmpeg (SVT-AV1, libvmaf, libbluray…) and the JM MVC reference decoder. One zip — nothing to install. |
 
+## Which VMAF model is used?
+
+Chunk verification measures every chunk against the source with the bundled **Netflix VMAF
+CLI (v3.2.1)** and external model files (`bin/models/`); when the CLI is absent it falls back
+to FFmpeg's libvmaf filter. With the **Auto** metric the model is picked from the probed
+source:
+
+| Source type | Metric | VMAF model | Default target |
+|---|---|---|---|
+| under 576 lines | XPSNR | — (dB scale) | converted from the intent |
+| 576–1999 lines, ≤ 55 fps | VMAF | `vmaf_v1.0.16_3d0h` | 92 |
+| 576–1999 lines, > 55 fps | VMAF | `vmaf_v1.0.16_hfr_3d0h` | 92 |
+| 2000+ lines, ≤ 55 fps | VMAF | `vmaf_v1.0.16_3d0h_2160` | 92 |
+| 2000+ lines, > 55 fps | VMAF | `vmaf_v1.0.16_hfr_3d0h_2160` | 92 |
+| HDR (PQ/HLG), HD/HFR | VMAF | `hdr_vmaf_v1.1.8_3d0h` | your target |
+| HDR (PQ/HLG), UHD | VMAF | `hdr_vmaf_v1.1.8_3d0h_2160` | your target |
+
+Picking **VMAF** manually uses the CLI default model (v0.6.1) with your target (default 94).
+The 92 default applies only until you move the target slider: afterwards your value wins and
+is saved.
+
 ## The queue
 
 ![Batch queue with completed and pending items](assets/screenshot-queue.png)
