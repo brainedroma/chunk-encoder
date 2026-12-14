@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::thread;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 use crate::config;
 use crate::embed;
@@ -964,9 +966,13 @@ pub fn physical_core_count() -> usize {
         }
         #[cfg(windows)]
         {
-            if let Ok(out) = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", "& (Get-CimInstance Win32_Processor | Select -ExpandProperty NumberOfCores)"])
-                .output()
+            let mut ps = std::process::Command::new("powershell");
+            ps.args(["-NoProfile", "-Command", "& (Get-CimInstance Win32_Processor | Select -ExpandProperty NumberOfCores)"]);
+            // CREATE_NO_WINDOW: this GUI app must not flash a console window when the
+            // physical-core probe runs (it fires lazily on the first encode).
+            #[cfg(windows)]
+            ps.creation_flags(0x08000000);
+            if let Ok(out) = ps.output()
                 && let Ok(s) = String::from_utf8(out.stdout) {
                     let n: usize = s.lines().filter_map(|l| l.trim().parse::<usize>().ok()).sum();
                     if n > 0 { return n; }

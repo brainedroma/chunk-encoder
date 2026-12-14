@@ -2888,18 +2888,22 @@ impl ChunkEncoderApp {
                                 g.horizontal(|r| {
                                     r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
                                     label_cell(r, TARGET_CELL_W, "Target");
+                                    // The target only becomes meaningful once a source is loaded
+                                    // (the auto metric and its calibrated range depend on it) or
+                                    // once the user picks an explicit metric instead of Auto.
+                                    let target_on = self.source_info.is_some() || self.metric_idx != 0;
                                     if xpsnr_mode {
                                         let mut db = quality::vmaf_target_to_xpsnr(f64::from(self.target_quality)) as f32;
-                                        r.add(egui::Slider::new(&mut db, 25.0..=55.0).fixed_decimals(1))
+                                        r.add_enabled(target_on, egui::Slider::new(&mut db, 25.0..=55.0).fixed_decimals(1))
                                             .on_hover_text("XPSNR target in dB (converted from the 0-100 intent scale) for this low-res source.");
                                         if (db as f64) != quality::vmaf_target_to_xpsnr(f64::from(self.target_quality)) {
                                             self.target_quality = quality::xpsnr_to_vmaf_target(db as f64) as f32;
                                         }
-                                        r.label(RichText::new(format!("{:.1} dB", db)).weak());
+                                        r.add_enabled(target_on, egui::Label::new(RichText::new(format!("{:.1} dB", db)).weak()));
                                     } else {
-                                        r.add(egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1))
+                                        r.add_enabled(target_on, egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1))
                                             .on_hover_text("Quality score target to enforce per scene chunk; the encoder raises CRF until both mean and p5 worst-frame scores reach it.");
-                                        r.label(RichText::new(tier_label(self.target_quality)).weak());
+                                        r.add_enabled(target_on, egui::Label::new(RichText::new(tier_label(self.target_quality)).weak()));
                                     }
                                 });
                                 // Row 1, col 3: Tracks, directly above Film grain. Stream
