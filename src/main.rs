@@ -1054,6 +1054,12 @@ mod shot_capture {
     use std::ffi::c_void;
 
     #[repr(C)]
+    pub(super) struct POINT {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
     #[derive(Default)]
     pub(super) struct RECT {
         pub left: i32,
@@ -1080,6 +1086,8 @@ mod shot_capture {
     #[link(name = "user32")]
     unsafe extern "system" {
         pub fn GetWindowRect(hwnd: isize, rect: *mut RECT) -> i32;
+        pub fn GetClientRect(hwnd: isize, rect: *mut RECT) -> i32;
+        pub fn ClientToScreen(hwnd: isize, point: *mut POINT) -> i32;
         pub fn GetDC(hwnd: isize) -> *mut c_void;
         pub fn ReleaseDC(hwnd: isize, hdc: *mut c_void) -> i32;
     }
@@ -1118,13 +1126,20 @@ fn capture_window_to_png(frame: &eframe::Frame, path: &std::path::Path) {
     unsafe {
         let mut r = shot_capture::RECT::default();
         shot_capture::GetWindowRect(hwnd, &mut r);
-        let w = (r.right - r.left).max(0) as u32;
-        let h = (r.bottom - r.top).max(0) as u32;
+        let mut rc = shot_capture::RECT::default();
+        shot_capture::GetClientRect(hwnd, &mut rc);
+        let mut cp = shot_capture::POINT { x: 0, y: 0 };
+        shot_capture::ClientToScreen(hwnd, &mut cp);
+        let w = (rc.right - rc.left).max(0) as u32;
+        let h = (rc.bottom - rc.top).max(0) as u32;
+        eprintln!("shot: win {}x{} client {}x{} client_origin {}x{}", w, h, (rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32, cp.x - r.left, cp.y - r.top);
         if w == 0 || h == 0 { eprintln!("shot: empty window rect"); std::process::exit(1); }
         let hdc = shot_capture::GetDC(hwnd);
         let mem = shot_capture::CreateCompatibleDC(hdc);
         let bmp = shot_capture::CreateCompatibleBitmap(hdc, w as i32, h as i32);
         let old = shot_capture::SelectObject(mem, bmp);
+        // The window DC already originates at the client top-left: client size from (0,0)
+        // is exactly the client area — no title bar, no border strips, no shadow corners.
         shot_capture::BitBlt(mem, 0, 0, w as i32, h as i32, hdc, 0, 0, 0x00CC0020); // SRCCOPY
         let mut bmi = shot_capture::BITMAPINFOHEADER {
             bi_size: std::mem::size_of::<shot_capture::BITMAPINFOHEADER>() as u32,
