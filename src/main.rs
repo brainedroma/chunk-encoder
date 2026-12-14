@@ -1086,6 +1086,7 @@ mod shot_capture {
     #[link(name = "user32")]
     unsafe extern "system" {
         pub fn GetWindowRect(hwnd: isize, rect: *mut RECT) -> i32;
+        pub fn PrintWindow(hwnd: isize, hdc: *mut c_void, flags: u32) -> i32;
         pub fn GetClientRect(hwnd: isize, rect: *mut RECT) -> i32;
         pub fn ClientToScreen(hwnd: isize, point: *mut POINT) -> i32;
         pub fn GetDC(hwnd: isize) -> *mut c_void;
@@ -1140,7 +1141,10 @@ fn capture_window_to_png(frame: &eframe::Frame, path: &std::path::Path) {
         let old = shot_capture::SelectObject(mem, bmp);
         // The window DC already originates at the client top-left: client size from (0,0)
         // is exactly the client area — no title bar, no border strips, no shadow corners.
-        shot_capture::BitBlt(mem, 0, 0, w as i32, h as i32, hdc, 0, 0, 0x00CC0020); // SRCCOPY
+        // PrintWindow renders the window's own surface (PW_RENDERFULLCONTENT for
+        // DWM-composed content): overlapping topmost windows (agent overlays, toasts)
+        // never bleed into the capture the way a BitBlt of the screen region would.
+        shot_capture::PrintWindow(hwnd, mem, 2);
         let mut bmi = shot_capture::BITMAPINFOHEADER {
             bi_size: std::mem::size_of::<shot_capture::BITMAPINFOHEADER>() as u32,
             bi_width: w as i32,
@@ -1555,6 +1559,10 @@ impl ChunkEncoderApp {
         self.output_path = "demo.av1.mkv".to_string();
         // A neutral demo destination: the captures must not leak the real local paths.
         self.batch_output_dir = Some(PathBuf::from("//nas/rustz1/av1"));
+        // CHUNKENCODER_SHOT_DEST overrides the demo destination (long-path checks).
+        if let Ok(d) = std::env::var("CHUNKENCODER_SHOT_DEST") {
+            self.batch_output_dir = Some(PathBuf::from(d));
+        }
         let trip = QueueItem {
             input_path: PathBuf::from("trip.mkv"),
             output_path: PathBuf::from("trip.av1.mkv"),
@@ -3093,15 +3101,28 @@ impl ChunkEncoderApp {
                         // Fixed-width label, vertically centered like the buttons: long NAS
                         // paths must not push the toolbar onto a second line; the full text
                         // stays on hover. Open Dest follows the path: set, clear, read, act.
-                        // Adaptive slot: what the row still has left at this point minus the
-                        // reserved width of the widgets that follow (Open Dest, separators,
-                        // checkboxes, clears), clamped to a sane range. Keeps the whole
-                        // toolbar on one line down to the 1260px minimum window size.
-                        let slot_w = (h.available_size_before_wrap().x - 610.0).clamp(50.0, 220.0);
+                        // Row budget for the label (measured headroom: ~100px at the 1260px
+                        // minimum window, ~110px at 1330px) so the clear buttons never wrap to
+                        // a second row. The slot follows the displayed text width (~6.3px/char)
+                        // and anything longer is middle-truncated; the tooltip carries the full
+                        // path. egui labels overflow their slot instead of clipping, hence the
+                        // string-level truncation.
+                        let full = dir.display().to_string();
+                        let head_w: f32 = if narrow { 100.0 } else { 110.0 };
+                        let cap = (((head_w - 8.0) / 6.0) as usize).max(8);
+                        let shown = if full.chars().count() > cap {
+                            let cs: Vec<char> = full.chars().collect();
+                            let head = (cap - 1) * 2 / 3;
+                            let tail = cap - 1 - head;
+                            format!("{}…{}", cs[..head].iter().collect::<String>(), cs[cs.len() - tail..].iter().collect::<String>())
+                        } else {
+                            full.clone()
+                        };
+                        let slot_w = ((shown.chars().count() as f32) * 6.0 + 10.0).min(head_w).max(40.0);
                         h.add_sized(
                             egui::Vec2::new(slot_w, 18.0),
-                            |r: &mut egui::Ui| r.add(egui::Label::new(RichText::new(dir.display().to_string()).color(Color32::from_rgb(150, 150, 150)))).on_hover_text(dir.display().to_string()),
-                        ).on_hover_text(dir.display().to_string());
+                            |r: &mut egui::Ui| r.add(egui::Label::new(RichText::new(shown.clone()).color(Color32::from_rgb(150, 150, 150)))).on_hover_text(full.clone()),
+                        ).on_hover_text(full.clone());
                         if h.add_enabled(std::fs::metadata(dir).is_ok(), egui::Button::new("Open Dest"))
                             .on_hover_text("Open the selected output directory in the file explorer.")
                             .clicked()
