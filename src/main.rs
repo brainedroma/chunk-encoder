@@ -3066,11 +3066,20 @@ impl ChunkEncoderApp {
                     self.choose_batch_dir(h.ctx());
                 }
                 if self.batch_output_dir.is_some() {
-                    let clear_dir_resp = h.button("✕").on_hover_text("Clear the selected output directory.");
+                    let clear_dir_resp = h.add_sized(egui::Vec2::new(20.0, 18.0), |r: &mut egui::Ui| r.button(egui::RichText::new(""))).on_hover_text("Clear the selected output directory.");
                     if clear_dir_resp.clicked() {
                         self.batch_output_dir = None;
                         self.sync_outputs_to_format();
                         h.ctx().request_repaint();
+                    }
+                    // The x glyph sits off-center in the UI fonts, so draw the cross on a
+                    // centered 8x8 box over the fixed-size button instead of using a glyph.
+                    {
+                        let ctr = clear_dir_resp.rect.center();
+                        let col = if h.visuals().dark_mode { Color32::from_gray(190) } else { Color32::from_gray(80) };
+                        let stroke = egui::Stroke::new(1.4, col);
+                        h.painter().line_segment([egui::pos2(ctr.x - 4.0, ctr.y - 4.0), egui::pos2(ctr.x + 4.0, ctr.y + 4.0)], stroke);
+                        h.painter().line_segment([egui::pos2(ctr.x - 4.0, ctr.y + 4.0), egui::pos2(ctr.x + 4.0, ctr.y - 4.0)], stroke);
                     }
                     if let Some(dir) = &self.batch_output_dir {
                         h.add_space(4.0);
