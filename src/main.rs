@@ -4045,7 +4045,7 @@ impl ChunkEncoderApp {
         let dirty = crate::ffmpeg::drain_dirty(&self.shared_log);
         if self.busy.load(Ordering::Relaxed) || dirty { s.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
         // Console toolbar: copy all entries / clear log on the left, theme toggle on the right.
-        // "Hide FFmpeg cmds" filters raw command lines out of both the view and the copy buffer.
+        // "Hide cmds" filters raw command lines (ffmpeg and the VMAF CLI) out of both the view and the copy buffer.
         let copy_text = entries.iter()
             .filter(|e| !self.hide_ffmpeg_cmds || !crate::ffmpeg::is_ffmpeg_command_line(&e.msg))
             .map(|e| e.msg.as_str())
@@ -4056,8 +4056,8 @@ impl ChunkEncoderApp {
             if h.button("Clear").clicked() { crate::ffmpeg::clear_log(&self.shared_log); h.ctx().request_repaint(); }
             h.checkbox(&mut self.save_log, "Save log")
                 .on_hover_text("Stream the full job log to <output>.log next to the output file.");
-            h.checkbox(&mut self.hide_ffmpeg_cmds, "Hide FFmpeg cmds")
-                .on_hover_text("Filter raw ffmpeg/ffprobe command lines off the console view.");
+            h.checkbox(&mut self.hide_ffmpeg_cmds, "Hide cmds")
+                .on_hover_text("Filter raw ffmpeg/ffprobe and VMAF CLI command lines off the console view.");
             let mode_label = match self.theme_mode {
                 ThemeMode::Auto => if self.theme_dark { "Auto (Dark)" } else { "Auto (Light)" },
                 ThemeMode::Dark => "Dark",
@@ -5978,7 +5978,7 @@ mod tests {
             r"C:\Users\x\temp\myffmpeg.exe -hide_banner -y -i in.mp4"
         ));
         assert!(!crate::ffmpeg::is_ffmpeg_command_line(""));
-        // [REF]/[PHASE] status lines must stay visible even with the Hide FFmpeg cmds filter on.
+        // [REF]/[PHASE] status lines must stay visible even with the Hide cmds filter on.
         assert!(!crate::ffmpeg::is_ffmpeg_command_line(
             "[REF] Extracted 5/5 reference chunks"
         ));

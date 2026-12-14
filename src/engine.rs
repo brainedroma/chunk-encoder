@@ -513,6 +513,36 @@ pub fn run_workflow(
     // Surface hard failures so the GUI reports an error instead of only writing a report file.
     let output_exists = std::fs::metadata(output).is_ok();
     let success = ok_passes > 0 && output_exists;
+    // Final whole-file sanity check: re-measure the delivered output against the source
+    // with the SAME model the chunks were measured with, so a join/remux artifact can
+    // never slip past the per-chunk closed loop unnoticed. Informational: logged only.
+    if success && matches!(backend, crate::quality::MetricBackend::VmaF) {
+        let vt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+        match crate::quality::verify_chunk(
+            output,
+            &video_input,
+            backend,
+            ten_bit,
+            log,
+            cancelled,
+            registry,
+            std::env::temp_dir().as_path(),
+            vt,
+            vmaf_model,
+            &hdr.vmaf_color_flags(),
+        ) {
+            Ok(s) => crate::ffmpeg::log_push(
+                log,
+                format!(
+                    "[VMAF] final whole-file check vs source: mean={:.2} p5={:.2} (model {})",
+                    s.mean,
+                    s.p5,
+                    vmaf_model.unwrap_or("libvmaf default")
+                ),
+            ),
+            Err(e) => crate::ffmpeg::log_warning(log, format!("[VMAF] final whole-file check failed: {e}")),
+        }
+    }
     // The MVC stacking workdir is a build artifact: drop it once the output is complete.
     if success && video_input != input
         && let Some(p) = std::path::Path::new(&video_input).parent() {

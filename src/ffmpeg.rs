@@ -138,7 +138,7 @@ pub fn is_ffmpeg_command_line(msg: &str) -> bool {
             // C:\...\chunk_encoder\ffmpeg.exe or /usr/bin/ffmpeg.
             let base = first.rsplit(['/', '\\']).next().unwrap_or(first).to_lowercase();
             let stem = base.strip_suffix(".exe").unwrap_or(&base);
-            stem == "ffmpeg" || stem == "ffprobe"
+            stem == "ffmpeg" || stem == "ffprobe" || stem == "vmaf"
         }
         None => false,
     }
