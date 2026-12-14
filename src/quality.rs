@@ -352,14 +352,16 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
 /// directory (drive-letter colons would break the option string).
 fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_model: Option<&str>, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Option<Result<String, String>> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    // The CLI ships as vmaf.exe on Windows and as a plain ELF (vmaf) on Linux.
+    let vexe_name = if cfg!(windows) { "vmaf.exe" } else { "vmaf" };
     // Packaged/dev-from-exe layouts keep the CLI at <exe_dir>/bin; dev and test builds
     // keep it in OUT_DIR/bin (build.rs mirrors vendor/ there). Pick whichever exists.
-    let dir = if exe_dir.join("bin").join("vmaf.exe").exists() {
+    let dir = if exe_dir.join("bin").join(vexe_name).exists() {
         exe_dir
     } else {
         std::path::Path::new(env!("OUT_DIR")).to_path_buf()
     };
-    let vexe = dir.join("bin").join("vmaf.exe");
+    let vexe = dir.join("bin").join(vexe_name);
     if !vexe.exists() { return None; }
     let model_arg: String = match vmaf_model {
         Some(m) => {
@@ -401,8 +403,8 @@ fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_mode
     let _ = fs::remove_file(dir.join(&enc_y4m));
     match (ok, content) {
         (true, Some(c)) => Some(Ok(c)),
-        (true, None) => Some(Err("vmaf.exe produced no json".into())),
-        (false, _) => Some(Err(format!("vmaf.exe failed: {}", err.lines().last().map(|l| l.trim()).unwrap_or("no stderr")))),
+        (true, None) => Some(Err("vmaf CLI produced no json".into())),
+        (false, _) => Some(Err(format!("vmaf CLI failed: {}", err.lines().last().map(|l| l.trim()).unwrap_or("no stderr")))),
     }
 }
 

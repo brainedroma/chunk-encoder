@@ -10,7 +10,7 @@ fn main() {
     let out = std::env::var("OUT_DIR").expect("OUT_DIR");
     let bin_dir = Path::new(&out).join("bin");
     fs::create_dir_all(&bin_dir).expect("create <out>/bin");
-    for name in ["ffmpeg.exe", "ffprobe.exe", "ffmpeg", "ffprobe", "vmaf.exe"] {
+    for name in ["ffmpeg.exe", "ffprobe.exe", "ffmpeg", "ffprobe", "vmaf.exe", "vmaf"] {
         let src = Path::new(&manifest).join("vendor").join(name);
         if src.exists() {
             fs::copy(&src, bin_dir.join(name)).expect("copy vendor binary");

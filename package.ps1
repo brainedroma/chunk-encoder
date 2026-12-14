@@ -145,7 +145,7 @@ foreach ($name in @("ffmpeg.exe", "ffprobe.exe", "vmaf.exe")) {
     $src = Join-Path $VendorDir $name
     if (Test-Path $src) { Copy-Item $src (Join-Path $WinBin $name) -Force }
 }
-foreach ($name in @("ffmpeg", "ffprobe")) {
+foreach ($name in @("ffmpeg", "ffprobe", "vmaf")) {
     $src = Join-Path $VendorDir $name
     if (Test-Path $src) { Copy-Item $src (Join-Path $LinuxBin $name) -Force }
 }
