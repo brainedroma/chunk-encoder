@@ -5174,6 +5174,10 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
 
+    /// queue_state.json is a single file next to the exe: the tests that write it
+    /// must not race with each other.
+    static QUEUE_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn encoder_summary_lines_render_green_and_muted_gray() {
         // The single "[ENCODERS] Not available on this system" summary line is informational:
@@ -5246,6 +5250,7 @@ mod tests {
 
     #[test]
     fn folder_sync_flags_mark_active_and_persist() {
+        let _qs_guard = QUEUE_STATE_LOCK.lock().unwrap();
         let mut item = super::QueueItem {
             input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(),
             ..Default::default()
@@ -5331,6 +5336,7 @@ mod tests {
 
     #[test]
     fn queue_state_roundtrip_preserves_target_override() {
+        let _qs_guard = QUEUE_STATE_LOCK.lock().unwrap();
         let items = vec![
             super::QueueItem {
                 input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(), rel_subpath: None,
@@ -5472,6 +5478,7 @@ mod tests {
 
     #[test]
     fn bd_playlist_override_persists_and_absent_key_stays_none() {
+        let _qs_guard = QUEUE_STATE_LOCK.lock().unwrap();
         let mut item = super::QueueItem {
             input_path: "s/ep01.mkv".into(), output_path: "o1".into(),
             bd_playlist: Some(888),
@@ -6097,6 +6104,7 @@ mod tests {
 
     #[test]
     fn queue_cancel_preserves_pending_items() {
+        let _qs_guard = QUEUE_STATE_LOCK.lock().unwrap();
         let input = fixture_input();
         assert!(std::path::Path::new(&input).exists(), "short test source missing");
         let mut app = test_app();

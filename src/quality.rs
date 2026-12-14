@@ -461,3 +461,36 @@ fn run_xpsnr_compare(encoded: &str, ref_path: &str, log: &crate::ffmpeg::CmdLog,
     let p5 = percentile_p(&scores, 0.05);
     Ok(ChunkScore { mean, p5 })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_metric_picks_model_per_resolution_and_frame_rate() {
+        // SD stays on XPSNR: no VMAF model at all.
+        let d = auto_metric_for_source(480, 25.0);
+        assert!(matches!(d.backend, MetricBackend::Xpsnr));
+        assert_eq!(d.vmaf_model, None);
+        // HD classes map to the v1.0.16 3d0h family.
+        assert_eq!(auto_metric_for_source(1080, 25.0).vmaf_model, Some("version=vmaf_v1.0.16_3d0h"));
+        assert_eq!(auto_metric_for_source(1080, 60.0).vmaf_model, Some("version=vmaf_v1.0.16_hfr_3d0h"));
+        // UHD classes map to the 2160p variants.
+        assert_eq!(auto_metric_for_source(2160, 25.0).vmaf_model, Some("version=vmaf_v1.0.16_3d0h_2160"));
+        assert_eq!(auto_metric_for_source(2160, 60.0).vmaf_model, Some("version=vmaf_v1.0.16_hfr_3d0h_2160"));
+        assert!(matches!(auto_metric_for_source(2160, 25.0).backend, MetricBackend::VmaF));
+    }
+
+    #[test]
+    fn default_target_is_92_except_for_2160p_variants() {
+        assert_eq!(default_target_for_model(Some("version=vmaf_v1.0.16_3d0h")), Some(92.0));
+        assert_eq!(default_target_for_model(Some("version=vmaf_v1.0.16_hfr_3d0h")), Some(92.0));
+        assert_eq!(default_target_for_model(Some("version=vmaf_v1.0.16_3d0h_2160")), Some(102.0));
+        assert_eq!(default_target_for_model(Some("version=vmaf_v1.0.16_hfr_3d0h_2160")), Some(102.0));
+        assert_eq!(default_target_for_model(Some("version=hdr_vmaf_v1.1.8_3d0h")), Some(92.0));
+        assert_eq!(default_target_for_model(Some("version=hdr_vmaf_v1.1.8_3d0h_2160")), Some(102.0));
+        // Legacy and unknown models keep the user-saved target.
+        assert_eq!(default_target_for_model(Some("version=vmaf_v0.6.1")), None);
+        assert_eq!(default_target_for_model(None), None);
+    }
+}
