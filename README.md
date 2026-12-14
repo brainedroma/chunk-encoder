@@ -59,11 +59,11 @@ source:
 | UHD — 2160p, ≤ 55 fps | VMAF | `vmaf_v1.0.16_3d0h_2160` | 102 (scale up to ~110) |
 | UHD — 2160p, > 55 fps | VMAF | `vmaf_v1.0.16_hfr_3d0h_2160` | 102 |
 | HDR (PQ/HLG) — HD/HFR | VMAF | `hdr_vmaf_v1.1.8_3d0h` | 92 |
-| HDR (PQ/HLG) — UHD | VMAF | `hdr_vmaf_v1.1.8_3d0h_2160` | 92 |
+| HDR (PQ/HLG) — UHD | VMAF | `hdr_vmaf_v1.1.8_3d0h_2160` | 102 (scale up to ~110) |
 
 Picking **VMAF** manually now resolves the same external model family as Auto (forced
 backend), so it no longer falls back to the v0.6.1 default. The per-model defaults (92 for
-the v1.0.16 and HDR models, 102 for the 2160p v1.0.16 variants) apply only until you move
+the v1.0.16 and HDR models, 102 for the 2160p variants of both families) apply only until you move
 the target slider (range 70–110): afterwards your value wins and is saved.
 
 ## The queue

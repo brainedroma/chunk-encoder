@@ -79,10 +79,9 @@ pub fn xpsnr_to_vmaf_target(db: f64) -> f64 {
 /// 2160p viewing class), None for everything else (the saved target applies as-is).
 pub fn default_target_for_model(m: Option<&str>) -> Option<f64> {
     let name = m?;
-    if name.contains("v1.0.16") {
+    if name.contains("v1.0.16") || name.contains("hdr_vmaf_v1.1.8") {
+        // The 2160p variants (both families) score on a scale reaching ~110.
         if name.contains("_2160") { Some(102.0) } else { Some(92.0) }
-    } else if name.contains("hdr_vmaf_v1.1.8") {
-        Some(92.0)
     } else {
         None
     }
