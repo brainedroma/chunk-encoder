@@ -63,11 +63,11 @@ const XPSNR_ANCHOR_VMAF: f64 = 98.37;
 const XPSNR_SLOPE: f64 = 5.1;
 
 pub fn vmaf_target_to_xpsnr(t: f64) -> f64 {
-    (XPSNR_ANCHOR_DB + (t - XPSNR_ANCHOR_VMAF) / XPSNR_SLOPE).clamp(25.0, 50.0)
+    (XPSNR_ANCHOR_DB + (t - XPSNR_ANCHOR_VMAF) / XPSNR_SLOPE).clamp(15.0, 60.0)
 }
 
 pub fn xpsnr_to_vmaf_target(db: f64) -> f64 {
-    (XPSNR_ANCHOR_VMAF + (db - XPSNR_ANCHOR_DB) * XPSNR_SLOPE).clamp(50.0, 100.0)
+    (XPSNR_ANCHOR_VMAF + (db - XPSNR_ANCHOR_DB) * XPSNR_SLOPE).clamp(0.0, 200.0)
 }
 
 /// Retry/accept threshold in the metric's own unit: XPSNR scores are dB while

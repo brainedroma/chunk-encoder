@@ -4845,7 +4845,7 @@ fn run_cli(args: &[String]) -> i32 {
         }
     }
     if let Some(t) = opts.target {
-        app.target_quality = (t as f32).clamp(70.0, 99.0);
+        app.target_quality = (t as f32).clamp(0.0, 200.0);
     }
     if let Some(m) = &opts.metric {
         match m.to_ascii_lowercase().as_str() {
