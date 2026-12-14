@@ -53,13 +53,13 @@ source:
 
 | Source type | Metric | model | Default target |
 |---|---|---|---|
-| SD — 480p and below (< 576 lines) | XPSNR | — (dB scale) | converted from the intent |
-| HD — 720p/1080p, ≤ 55 fps | VMAF | `vmaf_v1.0.16_3d0h` | 92 (scale up to 100) |
-| HD — 720p/1080p, > 55 fps | VMAF | `vmaf_v1.0.16_hfr_3d0h` | 92 (scale up to 100) |
-| UHD — 2160p, ≤ 55 fps | VMAF | `vmaf_v1.0.16_3d0h_2160` | 102 (scale up to 110) |
-| UHD — 2160p, > 55 fps | VMAF | `vmaf_v1.0.16_hfr_3d0h_2160` | 102 (scale up to 110) |
-| HDR (PQ/HLG) — HD/HFR | VMAF | `hdr_vmaf_v1.1.8_3d0h` | 92 (scale up to 100) |
-| HDR (PQ/HLG) — UHD | VMAF | `hdr_vmaf_v1.1.8_3d0h_2160` | 102 (scale up to 110) |
+| SD — 480p and below (< 576 lines) | XPSNR | — (dB scale) | intent 94 → 36.1 dB (converted) |
+| HD — 720p/1080p, ≤ 55 fps | VMAF | `vmaf_v1.0.16_3d0h` | 92 (scale to 100) |
+| HD — 720p/1080p, > 55 fps | VMAF | `vmaf_v1.0.16_hfr_3d0h` | 92 (scale to 100) |
+| UHD — 2160p, ≤ 55 fps | VMAF | `vmaf_v1.0.16_3d0h_2160` | 102 (scale to 110) |
+| UHD — 2160p, > 55 fps | VMAF | `vmaf_v1.0.16_hfr_3d0h_2160` | 102 (scale to 110) |
+| HDR (PQ/HLG) — HD/HFR | VMAF | `hdr_vmaf_v1.1.8_3d0h` | 92 (scale to 100) |
+| HDR (PQ/HLG) — UHD | VMAF | `hdr_vmaf_v1.1.8_3d0h_2160` | 102 (scale to 110) |
 
 Picking **VMAF** manually now resolves the same external model family as Auto (forced
 backend), so it no longer falls back to the v0.6.1 default. The per-model defaults (92 for
