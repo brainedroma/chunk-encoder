@@ -2922,11 +2922,12 @@ impl ChunkEncoderApp {
                                         let mut db = quality::vmaf_target_to_xpsnr(f64::from(self.target_quality)) as f32;
                                         r.add_enabled(target_on, egui::Slider::new(&mut db, 25.0..=55.0).fixed_decimals(1))
                                             .on_hover_text("XPSNR target in dB (converted from the 0-100 intent scale) for this low-res source.");
-                                        // Tolerant compare: the f32 slider value differs from the
-                                        // f64 conversion by rounding alone (~1e-6) while the row
-                                        // sits idle; only a real slider move (>= 0.1 dB step) may
+                                        // Tolerant compare: with fixed_decimals(1) egui rounds the
+                                        // stored value to a 0.1 dB grid on the first frame, so an
+                                        // idle slider differs from the f64 conversion by up to
+                                        // 0.05 dB. Only a real move (one grid step, 0.1 dB) may
                                         // write back and mark the target as user-customized.
-                                        if ((db as f64) - quality::vmaf_target_to_xpsnr(f64::from(self.target_quality))).abs() > 0.005 {
+                                        if ((db as f64) - quality::vmaf_target_to_xpsnr(f64::from(self.target_quality))).abs() > 0.075 {
                                             self.target_quality = quality::xpsnr_to_vmaf_target(db as f64) as f32;
                                             self.target_custom = true;
                                         }
