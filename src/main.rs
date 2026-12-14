@@ -3058,20 +3058,20 @@ impl ChunkEncoderApp {
                         h.ctx().request_repaint();
                     }
                     if let Some(dir) = &self.batch_output_dir {
+                        h.add_space(4.0);
+                        // Fixed-width label, vertically centered like the buttons: long NAS
+                        // paths must not push the toolbar onto a second line; the full text
+                        // stays on hover. Open Dest follows the path: set, clear, read, act.
+                        h.add_sized(
+                            egui::Vec2::new(220.0, 18.0),
+                            |r: &mut egui::Ui| r.add(egui::Label::new(RichText::new(dir.display().to_string()).color(Color32::from_rgb(150, 150, 150)))).on_hover_text(dir.display().to_string()),
+                        ).on_hover_text(dir.display().to_string());
                         if h.add_enabled(std::fs::metadata(dir).is_ok(), egui::Button::new("Open Dest"))
                             .on_hover_text("Open the selected output directory in the file explorer.")
                             .clicked()
                         {
                             open_folder(dir.display().to_string().as_str());
                         }
-                        h.add_space(4.0);
-                        // Fixed-width label, vertically centered like the buttons: long NAS
-                        // paths must not push the toolbar onto a second line; the full text
-                        // stays on hover.
-                        h.add_sized(
-                            egui::Vec2::new(220.0, 18.0),
-                            |r: &mut egui::Ui| r.add(egui::Label::new(RichText::new(dir.display().to_string()).color(Color32::from_rgb(150, 150, 150)))).on_hover_text(dir.display().to_string()),
-                        ).on_hover_text(dir.display().to_string());
                     }
                 }
                 sep(h);
