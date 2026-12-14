@@ -252,7 +252,7 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
     // JSON is written inside the job folder; resolve it against the same dir here.
     let json_rel = format!("vmaf_{}.json", seq);
     let json_abs = cwd.join(&json_rel);
-    let ff = embed::ffmpeg_path().to_string_lossy().into();
+    let ff: String = embed::ffmpeg_path().to_string_lossy().into();
     // Normalize both inputs to even dimensions + yuv420p so VMAF never sees a
     // mismatched pixfmt/dim pair; omit the output label [a] (this build leaves
     // libvmaf's default output unconnected when a label is used).
