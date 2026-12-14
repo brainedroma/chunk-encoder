@@ -189,13 +189,14 @@ pub fn run_workflow(
     } else {
         (backend, None)
     };
-    // v1.0.16 models score on a different scale than the v0.6.1 intent (92 by default,
-    // 102 for the 2160p variants whose scale reaches ~110): with no user-set target,
-    // enforce the calibrated per-model default instead of the historical value.
-    let target_quality = if !target_custom {
-        crate::quality::default_target_for_model(vmaf_model).unwrap_or(target_quality)
+    // Manual VMAF (the metric dropdown) still uses the external model family: resolve the
+    // model per source exactly like Auto does (only the backend choice is forced here),
+    // falling back to the family default when the source resolves to no model.
+    let vmaf_model = if !auto_metric && matches!(backend, crate::quality::MetricBackend::VmaF) && vmaf_model.is_none() {
+        let (sh, fps) = src.as_ref().map(|s| (s.height, if s.fps_den > 0 { s.fps_num as f64 / s.fps_den as f64 } else { 0.0 })).unwrap_or((0, 0.0));
+        Some(crate::quality::auto_metric_for_source(sh, fps).vmaf_model.unwrap_or("version=vmaf_v1.0.16_3d0h"))
     } else {
-        target_quality
+        vmaf_model
     };
     let src_avg_bps = src.as_ref().map(|s| {
         if s.avg_bitrate_bps > 0.0 {
@@ -215,6 +216,14 @@ pub fn run_workflow(
         if src.as_ref().map(|s| s.height).unwrap_or(0) >= 2000 { Some("version=hdr_vmaf_v1.1.8_3d0h_2160") } else { Some("version=hdr_vmaf_v1.1.8_3d0h") }
     } else {
         vmaf_model
+    };
+    // v1.0.16 models score on a different scale than the v0.6.1 intent (92 by default,
+    // 102 for the 2160p variants whose scale reaches ~110): with no user-set target,
+    // enforce the calibrated per-model default instead of the historical value.
+    let target_quality = if !target_custom {
+        crate::quality::default_target_for_model(vmaf_model).unwrap_or(target_quality)
+    } else {
+        target_quality
     };
 
     // Pre-flight disk-space check: the work dir keeps ~3x the expected output on disk at peak

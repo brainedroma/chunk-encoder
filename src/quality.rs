@@ -79,8 +79,13 @@ pub fn xpsnr_to_vmaf_target(db: f64) -> f64 {
 /// 2160p viewing class), None for everything else (the saved target applies as-is).
 pub fn default_target_for_model(m: Option<&str>) -> Option<f64> {
     let name = m?;
-    if !name.contains("v1.0.16") { return None; }
-    if name.contains("_2160") { Some(102.0) } else { Some(92.0) }
+    if name.contains("v1.0.16") {
+        if name.contains("_2160") { Some(102.0) } else { Some(92.0) }
+    } else if name.contains("hdr_vmaf_v1.1.8") {
+        Some(92.0)
+    } else {
+        None
+    }
 }
 
 pub fn metric_threshold(backend: MetricBackend, target: f64) -> f64 {
@@ -370,7 +375,17 @@ fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_mode
         Some(m) => {
             let name = m.strip_prefix("version=").unwrap_or(m);
             let f = dir.join("bin").join("models").join(format!("{name}.json"));
-            if f.exists() { format!("path=bin/models/{name}.json") } else { m.to_string() }
+            if f.exists() {
+                format!("path=bin/models/{name}.json")
+            } else {
+                // No external model file: tell the user and let the caller fall back to
+                // the ffmpeg-internal libvmaf model of the same name.
+                crate::ffmpeg::log_warning(
+                    log,
+                    format!("[VMAF] external model {name}.json missing: switched to ffmpeg internal {name}"),
+                );
+                return None;
+            }
         }
         None => String::new(),
     };
