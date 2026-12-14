@@ -103,7 +103,7 @@ Detected quality metric: VMAF (libvmaf) — Ready
 ```
 
 *Real run — two-scene clip, SVT-AV1 "Ultra Fast", target VMAF 92 (excerpt). Each chunk is
-encoded, measured with libvmaf and re-tried until it meets the target.*
+encoded, measured with the bundled Netflix VMAF CLI and re-tried until it meets the target.*
 
 ## Download & quick start
 
@@ -126,7 +126,7 @@ read from `settings.json` next to the executable; the queue persists in `queue_s
 
 ## Build from source
 
-Requires a Rust toolchain with edition 2024 support (rustc 1.100 or newer was used for v0.99).
+Requires a Rust toolchain with edition 2024 support (rustc 1.100 or newer was used for v0.99.3).
 
 ```
 cargo build --release
@@ -135,7 +135,9 @@ cargo build --release
 The runtime looks for `ffmpeg`/`ffprobe` in `<exe_dir>/bin` first, then falls back to `vendor/`
 and `PATH`. Prebuilt Windows/Linux `ffmpeg.exe` / `ffprobe.exe` binaries live in `vendor/`
 (custom static FFmpeg build — see `THIRD_PARTY_LICENSES.md`); they are not tracked in git, so
-drop your own build there or point `PATH` at an FFmpeg with AV1 support.
+drop your own build there or point `PATH` at an FFmpeg with AV1 support. The bundled Netflix
+VMAF CLI (`vendor/vmaf.exe` / `vendor/vmaf`) and its model JSONs (`vendor/models/`) are tracked
+in git and ship inside the release zips.
 
 Optional — rebuild the bundled ITU-T JM MVC reference decoder (needed only for 3D MVC Blu-ray
 when no faster drop-in decoder is present; requires WSL with a mingw-w64 cross-compiler):
@@ -148,9 +150,9 @@ See `vendor/README.md` for decoder resolution order and licenses.
 
 ## Documentation
 
-- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v0.99_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v0.99_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
-- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v0.99
-- ⚖️ **[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)** — bundled FFmpeg (GPL v3, separate program), JM MVC decoder, Rust crates
+- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v0.99.3_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v0.99.3_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
+- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v0.99.3
+- ⚖️ **[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)** — bundled FFmpeg (GPL v3, separate program), JM MVC decoder, Netflix VMAF (BSD-2-Clause-Patent), Rust crates
 
 ## Repository layout
 
@@ -158,7 +160,7 @@ See `vendor/README.md` for decoder resolution order and licenses.
 |---|---|
 | `src/` | Rust sources: `main.rs` (GUI + CLI), `engine.rs` (workflow orchestration), `chunk_encode.rs` (closed-loop chunk pipeline), `tracks.rs` (stream &amp; sidecar probing), `bluray.rs` (BDMV/MPLS), `mvc.rs` / `stereo3d.rs` (3D), `ffmpeg.rs`, `quality.rs`, `analyze.rs`, `report.rs`, … |
 | `assets/` | Images and generated docs: icon, screenshots (regenerate with `CHUNKENCODER_SHOT=main` / `CHUNKENCODER_SHOT=queue`), manual charts (`bench_charts.py`) and manual PDFs (`make_manual.py`) |
-| `vendor/` | Bundled runtime binaries and the JM decoder builder (see `vendor/README.md`) |
+| `vendor/` | Bundled runtime binaries (FFmpeg, Netflix VMAF CLI + model JSONs), the JM decoder builder and the bundled licenses (see `vendor/README.md`) |
 | `make_manual.py` | Generates the versioned PDF manuals (IT + EN) |
 | `bench_charts.py` | Regenerates the benchmark charts used in the manuals |
 | `package.ps1` / `package.sh` | Release packaging (Windows + Linux zips) |
@@ -169,5 +171,6 @@ See `vendor/README.md` for decoder resolution order and licenses.
 ChunkEncoder's own code is released under the **MIT License** — see [`LICENSE`](LICENSE).
 
 Bundled and third-party components keep their own licenses (bundled FFmpeg build is GPL v3 and
-runs as a separate program; the JM MVC decoder is under the ITU-T/ISO reference license; Rust
-crates are MIT/Apache-2.0). Full details in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
+runs as a separate program; the JM MVC decoder is under the ITU-T/ISO reference license; the
+Netflix VMAF CLI and its models are BSD-2-Clause-Patent, `LICENSE-VMAF.txt` in the release;
+Rust crates are MIT/Apache-2.0). Full details in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).

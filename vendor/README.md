@@ -54,6 +54,8 @@ and looks for `decoder.cfg` in the working directory.
 
 - `ffmpeg.exe` / `ffprobe.exe` (Windows) and `ffmpeg` / `ffprobe` (Linux): custom FFmpeg
   build used for probing, chunk extraction, stacking and the final remux.
+- `vmaf.exe` / `vmaf`: Netflix VMAF CLI (v3.2.1) used for closed-loop quality verification,
+  with its model JSONs in `models/` (BSD-2-Clause-Patent, full text in `LICENSE.vmaf.txt`).
 - `icon.ico`: application window icon.
 - `build_mvc_decoder.sh`: reproducible builder for the two `ldecod` binaries.
 - `jm-src.zip`: JM 19.0 reference source archive (mirror of the Fraunhofer HHI repository).
