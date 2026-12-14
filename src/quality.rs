@@ -53,16 +53,21 @@ pub fn auto_metric_for_source(height: u32, fps: f64) -> MetricDecision {
 }
 
 /// Approximate VMAF(0..100) -> XPSNR(dB) calibration for target conversion.
-/// Anchored so a VMAF-94 target maps to ~37 dB, the ceiling measured on the
-/// low-bitrate 360p testh264 run (2026-12-14); transparent HD encodes
-/// (~45-48 dB) land at the top of the intent scale. Empirical: refine against
-/// real clips. Inverse: `xpsnr_to_vmaf_target`.
+/// Local linear fit through the measured points on the low-bitrate 360p
+/// testh264 source (2026-12-14): (32.12 dB, VMAF 73.56), (36.98, 98.37),
+/// (37.75, 99.27) -> slope ~5.1 VMAF points per dB around the 98.37 anchor.
+/// VMAF saturates above ~98, so the fit is only trusted in that neighbourhood;
+/// outside it the clamps keep the slider sane. Inverse: `xpsnr_to_vmaf_target`.
+const XPSNR_ANCHOR_DB: f64 = 36.98;
+const XPSNR_ANCHOR_VMAF: f64 = 98.37;
+const XPSNR_SLOPE: f64 = 5.1;
+
 pub fn vmaf_target_to_xpsnr(t: f64) -> f64 {
-    (0.5 * t - 10.0).clamp(25.0, 50.0)
+    (XPSNR_ANCHOR_DB + (t - XPSNR_ANCHOR_VMAF) / XPSNR_SLOPE).clamp(25.0, 50.0)
 }
 
 pub fn xpsnr_to_vmaf_target(db: f64) -> f64 {
-    (2.0 * db + 20.0).clamp(50.0, 100.0)
+    (XPSNR_ANCHOR_VMAF + (db - XPSNR_ANCHOR_DB) * XPSNR_SLOPE).clamp(50.0, 100.0)
 }
 
 /// Retry/accept threshold in the metric's own unit: XPSNR scores are dB while
