@@ -323,6 +323,19 @@ impl HdrMetadata {
         out
     }
 
+    /// Per-input colorimetry overrides for libvmaf: the v1.1.8 HDR models refuse pictures
+    /// without explicit primaries/transfer/matrix, so force the source's own tags (with
+    /// bt2020 fallbacks) on both compared inputs. Empty for SDR sources.
+    pub fn vmaf_color_flags(&self) -> Vec<String> {
+        if !self.is_hdr() { return Vec::new(); }
+        let mut out = Vec::new();
+        out.extend(["-color_primaries".to_string(), self.color_primaries.clone().unwrap_or_else(|| "bt2020".into())]);
+        out.extend(["-color_trc".to_string(), self.color_transfer.clone().unwrap_or_else(|| "smpte2084".into())]);
+        out.extend(["-colorspace".to_string(), self.color_space.clone().unwrap_or_else(|| "bt2020nc".into())]);
+        out.extend(["-color_range".to_string(), self.color_range.clone().unwrap_or_else(|| "tv".into())]);
+        out
+    }
+
     /// `-svtav1-params` fragments for this metadata (merged with `:` by the caller).
     pub fn svtav1_flags(&self) -> Vec<String> {
         let mut out = Vec::new();

@@ -223,10 +223,13 @@ pub fn verify_chunk(
     cwd: &std::path::Path,
     vmaf_threads: usize,
     vmaf_model: Option<&str>,
+    // Per-input colorimetry overrides (-color_primaries etc.): the v1.1.8 HDR
+    // models refuse pictures without explicit primaries/transfer/matrix.
+    color_flags: &[String],
 ) -> Result<ChunkScore, String> {
     match backend {
         // VMAF: parse per-frame scores from the JSON log so static frames don't mask action spikes.
-        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model),
+        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags),
         // XPSNR: per-frame dB values from the dedicated filter, combined over Y/U/V.
         MetricBackend::Xpsnr => run_xpsnr_compare(encoded, ref_path, log, cancelled, registry, cwd, vmaf_threads),
         // Aggregate SSIM fallback mapped onto the same 0..100 scale (single value -> both stats).
@@ -238,7 +241,7 @@ pub fn verify_chunk(
     }
 }
 
-fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize, vmaf_model: Option<&str>) -> Result<ChunkScore, String> {
+fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize, vmaf_model: Option<&str>, color_flags: &[String]) -> Result<ChunkScore, String> {
     if !fs::exists(encoded).unwrap_or(false) || !fs::exists(ref_path).unwrap_or(false) {
         return Err(format!("reference/encoded chunk missing ({encoded}/{ref_path})"));
     }
@@ -255,19 +258,37 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
     // libvmaf's default output unconnected when a label is used).
     let pix = if ten_bit { "yuv420p10le" } else { "yuv420p" };
     let vmaf_t = vmaf_threads.max(1);
-    let model_seg = match vmaf_model { Some(m) => format!(":model={m}"), None => String::new() };
-    let fc = format!(
-        "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={}[vref];[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={}:n_threads={}",
-        pix, pix, json_rel, vmaf_t, seg = model_seg
-    );
-    let cmd: Vec<String> = vec![
-        ff, "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
-        "-threads".into(), vmaf_t.to_string(), "-filter_complex_threads".into(), vmaf_t.to_string(),
-        "-i".into(), ref_path.into(), "-i".into(), encoded.into(),
-        "-filter_complex".into(), fc.clone(), "-f".into(), "null".into(), "-".to_string(),
-    ];
+    // Build the measurement command for one model choice: HDR models demand explicit
+    // colorimetry on both inputs (the flags precede each -i); omit the output label [a]
+    // (this build leaves libvmaf's default output unconnected when a label is used).
+    let build = |model: Option<&str>| -> Vec<String> {
+        let model_seg = match model { Some(m) => format!(":model={m}"), None => String::new() };
+        let fc = format!(
+            "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}[vref];[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={json_rel}:n_threads={vmaf_t}",
+            pix = pix, seg = model_seg, json_rel = json_rel, vmaf_t = vmaf_t
+        );
+        let mut cmd: Vec<String> = vec![
+            ff.clone(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
+            "-threads".into(), vmaf_t.to_string(), "-filter_complex_threads".into(), vmaf_t.to_string(),
+        ];
+        for p in [ref_path, encoded] {
+            cmd.extend(color_flags.iter().cloned());
+            cmd.push("-i".into());
+            cmd.push((*p).into());
+        }
+        cmd.extend(["-filter_complex".into(), fc, "-f".into(), "null".into(), "-".to_string()]);
+        cmd
+    };
 if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
-    let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&cmd, log, cancelled, registry, Some(cwd));
+    let (mut ok, _, mut err) = crate::ffmpeg::run_cmd_cancelled(&build(vmaf_model), log, cancelled, registry, Some(cwd));
+    if !ok && fs::read_to_string(&json_abs).is_err() && vmaf_model.is_some() && err.contains("zimg") {
+        // The bundled libvmaf lacks zimg, so the v1.1.8 HDR models cannot run on it: fall
+        // back to the default SDR model (scores stay on the SDR scale) instead of failing
+        // every chunk verification on HDR sources.
+        let (ok2, _, err2) = crate::ffmpeg::run_cmd_cancelled(&build(None), log, cancelled, registry, Some(cwd));
+        ok = ok2;
+        err = err2;
+    }
     if !ok && fs::read_to_string(&json_abs).is_err() {
         // No output file at all -> the filter likely failed.
         let _ = fs::remove_file(&json_abs);

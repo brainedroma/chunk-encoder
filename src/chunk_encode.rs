@@ -1552,7 +1552,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                         let have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024
                                             || extract_reference(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), ref_path.clone(), log, cancelled, registry, threads_per_worker, lookback_s);
                                         if have_ref {
-                                            match crate::quality::verify_chunk(&canonical.to_string_lossy(), &ref_path.to_string_lossy(), backend, ten_bit, log, cancelled, registry, &wd, vmaf_threads, vmaf_model) {
+                                            match crate::quality::verify_chunk(&canonical.to_string_lossy(), &ref_path.to_string_lossy(), backend, ten_bit, log, cancelled, registry, &wd, vmaf_threads, vmaf_model, &hdr.vmaf_color_flags()) {
                                                 Ok(sc) => {
                                                     let m = sc.mean;
                                                     let p = sc.p5;
@@ -1627,7 +1627,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                             break;
                         }
                         
-                          match crate::quality::verify_chunk(&enc_path.to_string_lossy(), &ref_path.to_string_lossy(), backend, ten_bit, log, cancelled, registry, &wd, vmaf_threads, vmaf_model) {
+                          match crate::quality::verify_chunk(&enc_path.to_string_lossy(), &ref_path.to_string_lossy(), backend, ten_bit, log, cancelled, registry, &wd, vmaf_threads, vmaf_model, &hdr.vmaf_color_flags()) {
 Ok(sc) => {
     let m = sc.mean;
     let p = sc.p5;
@@ -2655,6 +2655,7 @@ use std::sync::{Arc, Mutex};
             &wd,
             1,
             None,
+            &[],
         ) {
             Ok(s) => println!("VERIFY OK mean={} p5={}", s.mean, s.p5),
             Err(e) => println!("VERIFY ERR {}", e),

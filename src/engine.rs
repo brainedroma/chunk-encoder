@@ -208,6 +208,13 @@ pub fn run_workflow(
 
     // Probe HDR (PQ/HLG) colorimetry so we can force 10-bit and propagate metadata downstream.
     let hdr = ffmpeg::probe_hdr(input, log, cancelled, registry);
+    // HDR sources: the v1.1.8 HDR models (compiled into libvmaf) replace the SDR family;
+    // they also require explicit colorimetry flags on the compared inputs (vmaf_color_flags).
+    let vmaf_model = if hdr.is_hdr() && matches!(backend, crate::quality::MetricBackend::VmaF) {
+        if src.as_ref().map(|s| s.height).unwrap_or(0) >= 2000 { Some("version=hdr_vmaf_v1.1.8_3d0h_2160") } else { Some("version=hdr_vmaf_v1.1.8_3d0h") }
+    } else {
+        vmaf_model
+    };
 
     // Pre-flight disk-space check: the work dir keeps ~3x the expected output on disk at peak
     // (per-chunk files + the combined intermediate + the final output), so require an estimate
@@ -429,7 +436,7 @@ pub fn run_workflow(
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            match crate::quality::verify_chunk(output, input, backend, ten_bit, log, cancelled, registry, vcwd.as_path(), chunk_encode::physical_core_count().clamp(1, 4), vmaf_model) {
+            match crate::quality::verify_chunk(output, input, backend, ten_bit, log, cancelled, registry, vcwd.as_path(), chunk_encode::physical_core_count().clamp(1, 4), vmaf_model, &hdr.vmaf_color_flags()) {
                 Ok(sc) => { quality.mean = sc.mean; quality.percentile5 = sc.p5; },
                 Err(e) => crate::ffmpeg::log_push(log, format!("[VERIFY] whole-file check failed: {}", e)),
             }
