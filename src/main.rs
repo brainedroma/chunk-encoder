@@ -3066,7 +3066,7 @@ impl ChunkEncoderApp {
                     self.choose_batch_dir(h.ctx());
                 }
                 if self.batch_output_dir.is_some() {
-                    let clear_dir_resp = h.add_sized(egui::Vec2::new(22.0, 0.0), |r: &mut egui::Ui| r.button(egui::RichText::new(" "))).on_hover_text("Clear the selected output directory.");
+                    let clear_dir_resp = h.button(egui::RichText::new(" ")).on_hover_text("Clear the selected output directory.");
                     if clear_dir_resp.clicked() {
                         self.batch_output_dir = None;
                         self.sync_outputs_to_format();
