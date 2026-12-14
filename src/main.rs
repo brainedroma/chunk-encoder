@@ -2444,6 +2444,9 @@ impl ChunkEncoderApp {
                 } else {
                     None
                 };
+                // The auto-resolved model (and therefore the v1.0.16 default target) depends
+                // on the probed source: re-apply the default once the probe lands.
+                self.apply_v1_default_target();
                 // Probe the loaded source: feeds the detailed stream-selection list of the
                 // GLOBAL ENGINE → Tracks menu and the discovered-language list of the quick
                 // language toggles. For a BD folder the internal streams are listed through the
@@ -2919,7 +2922,11 @@ impl ChunkEncoderApp {
                                         let mut db = quality::vmaf_target_to_xpsnr(f64::from(self.target_quality)) as f32;
                                         r.add_enabled(target_on, egui::Slider::new(&mut db, 25.0..=55.0).fixed_decimals(1))
                                             .on_hover_text("XPSNR target in dB (converted from the 0-100 intent scale) for this low-res source.");
-                                        if (db as f64) != quality::vmaf_target_to_xpsnr(f64::from(self.target_quality)) {
+                                        // Tolerant compare: the f32 slider value differs from the
+                                        // f64 conversion by rounding alone (~1e-6) while the row
+                                        // sits idle; only a real slider move (>= 0.1 dB step) may
+                                        // write back and mark the target as user-customized.
+                                        if ((db as f64) - quality::vmaf_target_to_xpsnr(f64::from(self.target_quality))).abs() > 0.005 {
                                             self.target_quality = quality::xpsnr_to_vmaf_target(db as f64) as f32;
                                             self.target_custom = true;
                                         }
