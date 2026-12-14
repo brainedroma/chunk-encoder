@@ -2906,9 +2906,14 @@ impl ChunkEncoderApp {
                                         self.sync_outputs_to_format();
                                     }
                                 });
-                                // XPSNR (dB) target mode: explicit XPSNR, or Auto on low-res sources.
+                                // XPSNR (dB) target mode: explicit XPSNR, or Auto only once a
+                                // probed source proves it is low-res. With no source the row must
+                                // stay on the VMAF scale: the program's centre of gravity is VMAF,
+                                // and an absent source must not imply the XPSNR branch.
                                 let xpsnr_mode = self.metric_idx == 2
-                                    || (self.metric_idx == 0 && self.source_info.as_ref().map(|s| s.height).unwrap_or(0) < 576);
+                                    || (self.metric_idx == 0
+                                        && self.source_info.as_ref().is_some()
+                                        && self.source_info.as_ref().map(|s| s.height).unwrap_or(0) < 576);
                                 // Row 1, col 2: Target. The fixed TARGET_CELL_W label cell keeps
                                 // this slider aligned with the Min bitrate slider on row 2.
                                 g.horizontal(|r| {
