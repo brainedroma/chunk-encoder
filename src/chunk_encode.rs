@@ -1354,6 +1354,9 @@ fn percentile_25(vals: &[f64]) -> f64 {
     }
     // Job-state fingerprint: validate cached chunks against encoding parameters + input identity
     // before resuming; clear the stale cache when anything changed and write state.json atomically.
+    // Score comparisons happen in the metric's own unit (dB for XPSNR).
+    let thr = crate::quality::metric_threshold(backend, target_quality);
+    let unit = if matches!(backend, MetricBackend::Xpsnr) { "dB" } else { "pts" };
     let mut current_state = current_job_state(input, encoder, preset_args, target_quality, min_bitrate_fraction, film_grain_mode, ten_bit);
     let state_path = wd.join("state.json");
     // Resume only when the input/encoder/quality fingerprint matches. Parse the persisted ledger so
@@ -1582,7 +1585,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         // Warm-start the initial CRF from the rolling mean of recent winning CRFs, blended
                         // with this chunk's relative scene-complexity offset vs. the base CRF.
                         let base_crf = quality_to_crf(target_quality) as f64;
-                        let tol = warm_tolerance(target_quality);
+                        let tol = warm_tolerance(thr);
                         if crf_history.len() >= 2
                             && let Some(rolling_avg) = crf_history.rolling_mean() {
                                 let warm_crf = warm_start_crf(rolling_avg, r.crf, base_crf);
@@ -1632,11 +1635,11 @@ Ok(sc) => {
     if !ref_exact_seek_done && should_reextract_reference(m, p) {
         ref_exact_seek_done = true;
         if extract_reference_exact_seek(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), ref_path.clone(), log, cancelled, registry, threads_per_worker) {
-            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] low VMAF ({m:.2}) suspected PTS misalignment -> re-extracting ref with exact seek"));
+            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] low {backend} score ({m:.2}) suspected PTS misalignment -> re-extracting ref with exact seek"));
         }
         continue;
     }
-    let accepted = would_accept(m, p, met_bits, a, target_quality, tol);
+    let accepted = would_accept(m, p, met_bits, a, thr, tol);
     // (per-attempt mean/p5/bits/accept decision is recorded via log_success/log_retry below)
     if accepted {
         best_score = Some(sc.clone());
@@ -1651,7 +1654,7 @@ Ok(sc) => {
         // Record the winning CRF into the shared history (with upward recovery when the first attempt
         // already overshoots the target) so the next chunk's warm start does not drift lower than what
         // this chunk actually required.
-        crf_history.record(crf_to_record(cur_crf, base_crf, a == 0, m, target_quality));
+        crf_history.record(crf_to_record(cur_crf, base_crf, a == 0, m, thr));
         break;
     } else {
                                     // Keep this attempt as the current best while retrying lower-CRF variants.
@@ -1663,10 +1666,10 @@ Ok(sc) => {
                                     }
         // Classify the failed attempt for the report's retry breakdown (primary
         // reason): quality deficit first, then the bitrate floor, then p5.
-        let q_fail = if a == 0 { m < target_quality - tol } else { m < target_quality };
+        let q_fail = if a == 0 { m < thr - tol } else { m < thr };
         let reason = if q_fail { "quality" } else if !met_bits { "bitrate-floor" } else { "p5" };
         retry_reasons.push(reason.to_string());
-                                      let step = adaptive_retry_step(m, p, target_quality, met_bits);
+                                      let step = adaptive_retry_step(m, p, thr, met_bits);
                                       let next_crf = (cur_crf - step).clamp(HARD_CRF_FLOOR, 52.0);
                                       // Anti-duplicate guard: once CRF has hit HARD_CRF_FLOOR the next value clamps back to the
                                       // same CRF, so break out and keep the best attempt instead of re-encoding identical files.
@@ -1676,7 +1679,7 @@ Ok(sc) => {
                                       }
                                       cur_crf = next_crf;
                                       progress.lock().unwrap().retry();
-                                       crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt {a} mean={m:.2} p5={p:.2} bits={kbps:.0}k (floor {min_kbps:.0}k) -> retry crf={cur_crf:.0} (step -{step:.0}, target {target_quality:.0})"));
+                                       crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt {a} mean={m:.2} p5={p:.2} bits={kbps:.0}k (floor {min_kbps:.0}k) -> retry crf={cur_crf:.0} (step -{step:.0}, target {thr:.1} {unit})"));
                                 }
                             }
                             Err(e) => {

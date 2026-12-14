@@ -1524,11 +1524,15 @@ impl ChunkEncoderApp {
     /// Called once, when the probe thread delivers its message.
     fn apply_startup_probes(&mut self, available: Vec<String>, backend: quality::MetricBackend) {
         self.available_encoders = available;
-        self.metric_idx = match backend {
-            quality::MetricBackend::VmaF => 0,
-            quality::MetricBackend::Xpsnr => 2,
-            quality::MetricBackend::Ssim => 3,
-        };
+        // Keep an explicit user/CLI selection; only fall back to the detected backend
+        // when the choice is still Auto or the build lacks a VMAF filter.
+        if !matches!(backend, quality::MetricBackend::VmaF) || self.metric_idx == 0 {
+            self.metric_idx = match backend {
+                quality::MetricBackend::VmaF => 0,
+                quality::MetricBackend::Xpsnr => 2,
+                quality::MetricBackend::Ssim => 3,
+            };
+        }
         crate::ffmpeg::log_success(&self.shared_log, format!(
             "Detected quality metric: {} ({}) — Ready",
             METRIC_LABELS[self.metric_idx],
@@ -4849,8 +4853,12 @@ fn run_cli(args: &[String]) -> i32 {
             "vmaf" => app.metric_idx = 1,
             "xpsnr" => app.metric_idx = 2,
             "ssim" => app.metric_idx = 3,
-            _ => { eprintln!("[ERROR] unknown metric '{}': expected vmaf/xpsnr/ssim", m); return 1; }
+            _ => { eprintln!("[ERROR] unknown metric '{}': expected auto/vmaf/xpsnr/ssim", m); return 1; }
         }
+        // The startup "Detected quality metric" line predates CLI overrides:
+        // state the effective selection so the console never looks like VMAF
+        // when XPSNR (or anything else) was requested.
+        println!("Metric selection: {}", METRIC_LABELS[app.metric_idx]);
     }
     if let Some(f) = opts.floor {
         app.floor_enabled = true;

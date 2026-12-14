@@ -53,14 +53,26 @@ pub fn auto_metric_for_source(height: u32, fps: f64) -> MetricDecision {
 }
 
 /// Approximate VMAF(0..100) -> XPSNR(dB) calibration for target conversion.
-/// Linear fit through the perceptually comparable band (VMAF 90-95 ~ XPSNR 38-43 dB);
-/// empirical, to be refined against real clips. Inverse: `xpsnr_to_vmaf_target`.
+/// Anchored so a VMAF-94 target maps to ~37 dB, the ceiling measured on the
+/// low-bitrate 360p testh264 run (2026-12-14); transparent HD encodes
+/// (~45-48 dB) land at the top of the intent scale. Empirical: refine against
+/// real clips. Inverse: `xpsnr_to_vmaf_target`.
 pub fn vmaf_target_to_xpsnr(t: f64) -> f64 {
-    ((t - 46.0) * 0.9).clamp(25.0, 55.0)
+    (0.5 * t - 10.0).clamp(25.0, 50.0)
 }
 
 pub fn xpsnr_to_vmaf_target(db: f64) -> f64 {
-    (db / 0.9 + 46.0).clamp(50.0, 100.0)
+    (2.0 * db + 20.0).clamp(50.0, 100.0)
+}
+
+/// Retry/accept threshold in the metric's own unit: XPSNR scores are dB while
+/// VMAF/SSIM stay on the 0..100 intent scale. Comparisons must use this, not
+/// the raw intent target, or an XPSNR run can never accept (37 dB < 94).
+pub fn metric_threshold(backend: MetricBackend, target: f64) -> f64 {
+    match backend {
+        MetricBackend::Xpsnr => vmaf_target_to_xpsnr(target),
+        _ => target,
+    }
 }
 
 /// Aggregate quality metrics on a 0..100 perceptual scale.

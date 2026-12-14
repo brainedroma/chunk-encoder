@@ -469,7 +469,8 @@ pub fn run_workflow(
         for (i, sc) in res.scores.iter().enumerate() {
             let smean = match sc { Some(s) => s.mean, None => 0.0 };
             let sp5 = match sc { Some(s) => s.p5, None => 0.0 };
-            let acc = film_grain_mode.is_on() || (smean >= target_quality && sp5 >= target_quality);
+            let thr = crate::quality::metric_threshold(backend, target_quality);
+            let acc = film_grain_mode.is_on() || (smean >= thr && sp5 >= thr);
             passes.push(PassRecord { pass: i as u32 + 1, crf: ranges[i].crf, score_mean: smean, score_p5: sp5, accepted: acc });
         }
     }
