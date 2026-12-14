@@ -2,6 +2,25 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.99.2 (2026-12-14)
+
+### Queue toolbar: grouping, "+ Queue", alignment
+- The queue toolbar groups its commands into four families divided by thin vertical separators: **add** (Add Files… / Add Folder… / + Queue), **destination** (Output Dir… / ✕ / path / Open Dest), **output options** (Add .av1 suffix / Stop after current file) and **queue management** (Clear Completed / Clear All).
+- New **"+ Queue"** button moves the loaded source (file or Blu-ray folder) into the batch queue carrying its track selection and the chosen BD playlist, then clears the source bar for the next pick.
+- Open Dest now follows the path label (set → clear → read → act); the path label is a fixed-width, vertically centred slot with the full text on hover; the clear (✕) button is a drawn cross centred on the button rect, aligned with the toolbar row height.
+
+### CLI: track & attachment filtering
+- New flags **--langs <CODES>**, **--no-chapters** and **--no-attachments** mirror the GUI track filter for headless runs; **--dry-run** prints the effective "Track filter" line before encoding.
+
+### Queue completion summary
+- When a complete, non-cancelled run finishes with at least one success, the app logs and shows an aggregate line: `[QUEUE DONE] <ok>/<tot> succeeded | <in> -> <out> (<pct>% of source) | Elapsed: <dur>`.
+
+### Per-item Blu-ray playlist
+- Queue items can carry their own BD playlist override (persisted in queue_state.json); "+ Queue" carries the source bar's selection over. The engine honours the per-item override and falls back to the session selection.
+
+### Screenshots
+- The screenshot capture now grabs exactly the client area (no title bar, no border strips): verified on Windows 10 21H2 LTSC @100% (window 1346x659, client 1330x620, client origin 8,31).
+
 ## v0.99.1 (2026-12-13)
 
 A usability and interface-cleanup release: the batch queue becomes folder-aware, drag-reorderable and self-explanatory, while the options UI gets tighter and the reports more transparent.
