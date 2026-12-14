@@ -45,9 +45,9 @@ pub fn auto_metric_for_source(height: u32, fps: f64) -> MetricDecision {
         let m = if hfr { "version=vmaf_v1.0.16_hfr_3d0h_2160" } else { "version=vmaf_v1.0.16_3d0h_2160" };
         MetricDecision { backend: MetricBackend::VmaF, vmaf_model: Some(m) }
     } else {
-        // HD: keep the v0.6.1 default so historical reports and targets stay
-        // comparable; HFR HD sources get the hfr model.
-        let m = if hfr { Some("version=vmaf_v1.0.16_hfr_3d0h") } else { None };
+        // HD: v1.0.16 3d0h is the default class for 720p/1080p; HFR HD sources get the
+        // hfr-calibrated model of the same class.
+        let m = if hfr { Some("version=vmaf_v1.0.16_hfr_3d0h") } else { Some("version=vmaf_v1.0.16_3d0h") };
         MetricDecision { backend: MetricBackend::VmaF, vmaf_model: m }
     }
 }
@@ -73,6 +73,13 @@ pub fn xpsnr_to_vmaf_target(db: f64) -> f64 {
 /// Retry/accept threshold in the metric's own unit: XPSNR scores are dB while
 /// VMAF/SSIM stay on the 0..100 intent scale. Comparisons must use this, not
 /// the raw intent target, or an XPSNR run can never accept (37 dB < 94).
+/// True when the resolved VMAF model is a v1.0.16-class model.
+pub fn is_v1_model(m: Option<&str>) -> bool { m.map(|s| s.contains("v1.0.16")).unwrap_or(false) }
+
+/// Default target intent for v1.0.16 models: the v1 scale sits a few points below the
+/// historical v0.6.1 intent (94-95 old -> 90-92 new), so an unset target defaults to 92.
+pub const V1_DEFAULT_TARGET: f64 = 92.0;
+
 pub fn metric_threshold(backend: MetricBackend, target: f64) -> f64 {
     match backend {
         MetricBackend::Xpsnr => vmaf_target_to_xpsnr(target),

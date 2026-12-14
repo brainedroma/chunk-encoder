@@ -76,6 +76,9 @@ pub fn run_workflow(
     output: &str,
     encoder_in: &str,
     target_quality: f64,
+    // True when the target was set explicitly by the user; when false and the resolved
+    // model is v1.0.16-class, the v1-calibrated default target is enforced instead.
+    target_custom: bool,
     min_bitrate_fraction: f64,
     film_grain_mode: crate::chunk_encode::FilmGrainMode,
     ten_bit: bool,
@@ -185,6 +188,13 @@ pub fn run_workflow(
         (d.backend, d.vmaf_model)
     } else {
         (backend, None)
+    };
+    // v1.0.16 models score on a stricter scale than the v0.6.1 intent: with no user-set
+    // target, enforce the calibrated v1 default instead of the historical value.
+    let target_quality = if !target_custom && crate::quality::is_v1_model(vmaf_model) {
+        crate::quality::V1_DEFAULT_TARGET
+    } else {
+        target_quality
     };
     let src_avg_bps = src.as_ref().map(|s| {
         if s.avg_bitrate_bps > 0.0 {

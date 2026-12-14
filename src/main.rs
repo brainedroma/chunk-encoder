@@ -615,6 +615,8 @@ struct SavedPrefs {
     workers: usize,
     metric_idx: usize,
     target_quality: f32,
+    /// True once the user set the target explicitly; disables the v1.0.16 default target.
+    target_custom: bool,
     film_grain_mode: FilmGrainMode,
     film_grain_level: usize,
     ten_bit: bool,
@@ -664,6 +666,7 @@ fn load_settings() -> Option<SavedPrefs> {
             migrated.min(METRIC_LABELS.len() - 1)
         },
         target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(94.0).clamp(70.0, 99.0),
+        target_custom: v.get("target_custom").and_then(|x| x.as_bool()).unwrap_or(false),
         film_grain_mode: match v.get("film_grain_mode") {
             Some(m) => serde_json::from_value::<FilmGrainMode>(m.clone()).ok().unwrap_or(FilmGrainMode::Auto),
             None => if v.get("enable_film_grain").and_then(|x| x.as_bool()).unwrap_or(false) {
@@ -740,6 +743,7 @@ fn save_settings(p: &SavedPrefs) {
         "metric_idx": p.metric_idx,
         "metric_scheme": 1,
         "target_quality": p.target_quality,
+        "target_custom": p.target_custom,
         "film_grain_mode": serde_json::to_value(p.film_grain_mode).unwrap_or(serde_json::Value::Null),
         "film_grain_level": p.film_grain_level,
         "ten_bit": p.ten_bit,
@@ -1202,6 +1206,8 @@ pub struct ChunkEncoderApp {
     format_idx: usize,
     metric_idx: usize,
     target_quality: f32,
+    /// True once the user set the target explicitly; disables the v1.0.16 default target.
+    target_custom: bool,
     film_grain_mode: FilmGrainMode,
     film_grain_level: usize,
     ten_bit: bool,
@@ -1363,6 +1369,16 @@ const GRID_GAP_MAX: f32 = 48.0;
 const MAX_GROUP_W: f32 = 1380.0;
 
 impl ChunkEncoderApp {
+    /// When Auto resolves to a v1.0.16 model and the user never set the target
+    /// explicitly, adopt the v1-calibrated default target instead of the v0.6.1-era value.
+    fn apply_v1_default_target(&mut self) {
+        if self.metric_idx != 0 || self.target_custom { return; }
+        let si = match &self.source_info { Some(s) => s, None => return };
+        let fps = if si.fps_den > 0 { si.fps_num as f64 / si.fps_den as f64 } else { 0.0 };
+        let d = quality::auto_metric_for_source(si.height, fps);
+        if quality::is_v1_model(d.vmaf_model) { self.target_quality = quality::V1_DEFAULT_TARGET as f32; }
+    }
+
     pub fn new(_ctx: &eframe::CreationContext<'_>) -> Self {
         let log: CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
         // Startup probes (parallel 1-frame encoder candidate probes + the `-filters` metric
@@ -1384,18 +1400,18 @@ impl ChunkEncoderApp {
         let metric_idx = 0;
         // Restore persisted UI settings from settings.json next to the executable (if present).
         let saved = load_settings();
-        let (encoder_idx, format_idx, target_quality, film_grain_mode, film_grain_level, ten_bit, floor_enabled, floor_pct,
+        let (encoder_idx, format_idx, target_quality, target_custom, film_grain_mode, film_grain_level, ten_bit, floor_enabled, floor_pct,
             theme_mode, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, save_log, hide_ffmpeg_cmds, audio_codec_idx, stereo_3d, saved_prefs) =
             match saved {
                 Some(p) => {
                     let batch_output_dir = if p.batch_output_dir.is_empty() { None } else { Some(PathBuf::from(p.batch_output_dir.clone())) };
-                    (p.encoder_idx, p.format_idx, p.target_quality, p.film_grain_mode, p.film_grain_level, p.ten_bit, p.floor_enabled,
+                    (p.encoder_idx, p.format_idx, p.target_quality, p.target_custom, p.film_grain_mode, p.film_grain_level, p.ten_bit, p.floor_enabled,
                         p.floor_pct, p.theme_mode, p.preset_idx, p.workers,
                         batch_output_dir, p.add_av1_suffix, p.skip_existing, p.save_log, p.hide_ffmpeg_cmds, p.audio_codec_idx, p.stereo_3d, p,
                     )
                 }
                 None => (
-                    0, 0, 94.0, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, 0, stereo3d::Stereo3dSetting::Auto,
+                    0, 0, 94.0, false, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, 0, stereo3d::Stereo3dSetting::Auto,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
@@ -1403,6 +1419,7 @@ impl ChunkEncoderApp {
                         workers: 0,
                         metric_idx,
                         target_quality: 94.0,
+                        target_custom: false,
                         film_grain_mode: FilmGrainMode::Auto,
                         film_grain_level: 8,
                         ten_bit: true,
@@ -1449,6 +1466,7 @@ impl ChunkEncoderApp {
             format_idx,
             metric_idx,
             target_quality,
+            target_custom,
             film_grain_mode,
             film_grain_level,
             ten_bit,
@@ -1758,6 +1776,7 @@ impl ChunkEncoderApp {
         let ten_bit = self.ten_bit;
         let frac = if self.floor_enabled { f64::from(self.floor_pct) / 100.0 } else { 0.0 };
         let auto_metric = self.metric_idx == 0;
+        let target_custom = self.target_custom;
         let backend = match self.metric_idx {
             1 => quality::MetricBackend::VmaF,
             2 => quality::MetricBackend::Xpsnr,
@@ -1795,7 +1814,7 @@ impl ChunkEncoderApp {
             let _ = embed::ffmpeg_path();
             let _ = embed::ffprobe_path();
             let progress_for_finish = Arc::clone(&progress);
-            let res = engine::run_workflow(&input, &output, &encoder_name, tq, frac, grain, ten_bit, backend, auto_metric, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s, audio_codec, audio_bitrate, stereo_3d, bd_playlist, &track_filter, source_track_selection.as_ref());
+            let res = engine::run_workflow(&input, &output, &encoder_name, tq, target_custom, frac, grain, ten_bit, backend, auto_metric, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s, audio_codec, audio_bitrate, stereo_3d, bd_playlist, &track_filter, source_track_selection.as_ref());
             // Persist the complete job log next to the output file when the option is enabled.
             if save_log { crate::ffmpeg::save_job_log(&log, &output); }
             {
@@ -2056,6 +2075,7 @@ impl ChunkEncoderApp {
         self.cached_result = None;
         let encoder_name = String::from(crate::config::encoders()[self.encoder_idx].name);
         let tq = f64::from(self.target_quality);
+        let target_custom = self.target_custom;
         // Global film-grain mode + level: the worker materializes each item's effective grain
         // (per-item override wins) via effective_grain before calling the engine.
         let grain_mode = self.film_grain_mode;
@@ -2106,7 +2126,7 @@ impl ChunkEncoderApp {
         std::thread::spawn(move || {
                 run_queue_worker(
                     queue, log, progress, store, busy, cancelled, reg,
-                    encoder_name, tq, frac, grain_mode, grain_level, ten_bit, backend, metric_idx, workers, preset_idx,
+                    encoder_name, tq, target_custom, frac, grain_mode, grain_level, ten_bit, backend, metric_idx, workers, preset_idx,
                     total_files, skip_existing, save_log, seek_lookback_s, stop_after_current, audio_codec_idx, stereo_3d, bd_playlist,
                     fmt_idx, add_suffix, batch_dir, track_filter,
                 );
@@ -2242,6 +2262,7 @@ impl ChunkEncoderApp {
                 workers: self.workers,
                 metric_idx: self.metric_idx,
                 target_quality: self.target_quality,
+                target_custom: self.target_custom,
                 film_grain_mode: self.film_grain_mode,
                 film_grain_level: self.film_grain_level,
                 ten_bit: self.ten_bit,
@@ -2830,10 +2851,12 @@ impl ChunkEncoderApp {
                                 g.horizontal(|r| {
                                     r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
                                     label_cell(r, OUTPUT_LABEL_W, "Metric");
+                                    let old_metric_idx = self.metric_idx;
                                     egui::ComboBox::from_id_salt("Metric")
                                         .width(135.0)
                                         .show_index(r, &mut self.metric_idx, METRIC_LABELS.len(), |i| RichText::new(METRIC_LABELS[i]))
                                         .on_hover_text("Perceptual quality metric enforced per scene chunk (mean and p5 worst-frame floor). VMAF is the recommended default.");
+                                    if self.metric_idx != old_metric_idx { self.apply_v1_default_target(); }
                                 });
                                 // Row 2, cell 2: 10-bit. Session-level setting: every queued
                                 // item inherits it (old queue files may still carry a
@@ -2898,11 +2921,14 @@ impl ChunkEncoderApp {
                                             .on_hover_text("XPSNR target in dB (converted from the 0-100 intent scale) for this low-res source.");
                                         if (db as f64) != quality::vmaf_target_to_xpsnr(f64::from(self.target_quality)) {
                                             self.target_quality = quality::xpsnr_to_vmaf_target(db as f64) as f32;
+                                            self.target_custom = true;
                                         }
                                         r.add_enabled(target_on, egui::Label::new(RichText::new(format!("{:.1} dB", db)).weak()));
                                     } else {
+                                        let old_tq = self.target_quality;
                                         r.add_enabled(target_on, egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1))
                                             .on_hover_text("Quality score target to enforce per scene chunk; the encoder raises CRF until both mean and p5 worst-frame scores reach it.");
+                                        if self.target_quality != old_tq { self.target_custom = true; }
                                         r.add_enabled(target_on, egui::Label::new(RichText::new(tier_label(self.target_quality)).weak()));
                                     }
                                 });
@@ -4097,6 +4123,8 @@ fn run_queue_worker(
     reg: crate::ffmpeg::ProcessRegistry,
     encoder_name: String,
     target_quality: f64,
+    // True when the global target was set explicitly (see ChunkEncoderApp::target_custom).
+    target_custom: bool,
     min_bitrate_fraction: f64,
     grain_mode: crate::chunk_encode::FilmGrainMode,
     grain_level: usize,
@@ -4130,7 +4158,7 @@ fn run_queue_worker(
             q.iter().position(|it| matches!(it.status, QueueStatus::Pending))
         };
         let Some(idx) = idx else { break };
-        let (input, output, item_target, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks, item_bd) = {
+        let (input, output, item_target, item_custom, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks, item_bd) = {
             let mut q = queue.lock().unwrap();
             let it = match q.get_mut(idx) {
                 Some(it) => it,
@@ -4157,6 +4185,7 @@ fn run_queue_worker(
             // the workflow receives this item's effective configuration (same pattern as the
             // per-item target VMAF override).
             let item_target = effective_target(it, target_quality as f32);
+            let item_custom = it.target_override.is_some() || target_custom;
             let item_grain = effective_grain(it, &grain_mode, grain_level);
             let item_ten_bit = effective_ten_bit(it, ten_bit);
             let item_preset = effective_preset(it, preset_idx);
@@ -4172,10 +4201,10 @@ fn run_queue_worker(
             let input = it.input_path.to_string_lossy().into_owned();
             let output = it.output_path.to_string_lossy().into_owned();
             save_queue_state(&q);
-            (input, output, item_target, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks, item_bd)
+            (input, output, item_target, item_custom, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks, item_bd)
         };
         let res = engine::run_workflow(
-            &input, &output, &encoder_name, item_target, min_bitrate_fraction, item_grain, item_ten_bit, backend, metric_idx == 0,
+            &input, &output, &encoder_name, item_target, item_custom, min_bitrate_fraction, item_grain, item_ten_bit, backend, metric_idx == 0,
             &log, Arc::clone(&progress), workers, item_preset, Some(&cancelled), Some(&reg), seek_lookback_s,
             item_audio.0, item_audio.1, item_stereo, item_bd, &track_filter, item_tracks.as_ref(),
         );
@@ -4850,6 +4879,7 @@ fn run_cli(args: &[String]) -> i32 {
     }
     if let Some(t) = opts.target {
         app.target_quality = (t as f32).clamp(0.0, 200.0);
+        app.target_custom = true;
     }
     if let Some(m) = &opts.metric {
         match m.to_ascii_lowercase().as_str() {
@@ -5814,6 +5844,7 @@ mod tests {
             workers: 4,
             metric_idx: 2,
             target_quality: 88.5,
+            target_custom: false,
             film_grain_mode: FilmGrainMode::Fixed(12),
             film_grain_level: 12,
             ten_bit: false,
