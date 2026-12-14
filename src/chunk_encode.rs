@@ -1675,7 +1675,7 @@ Ok(sc) => {
         let reason = if q_fail { "quality" } else if !met_bits { "bitrate-floor" } else { "p5" };
         retry_reasons.push(reason.to_string());
                                       let step = adaptive_retry_step(m, p, thr, met_bits);
-                                      let floor_crf = if min_bitrate_fraction > 0.0 && !met_bits { FLOOR_CRF_FLOOR } else { HARD_CRF_FLOOR };
+                                      let floor_crf = if (min_bitrate_fraction > 0.0 && !met_bits) || m < thr { FLOOR_CRF_FLOOR } else { HARD_CRF_FLOOR };
                                       let next_crf = (cur_crf - step).clamp(floor_crf, 52.0);
                                       // Anti-duplicate guard: once CRF has hit HARD_CRF_FLOOR the next value clamps back to the
                                       // same CRF, so break out and keep the best attempt instead of re-encoding identical files.
