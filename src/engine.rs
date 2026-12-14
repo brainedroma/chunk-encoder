@@ -189,10 +189,11 @@ pub fn run_workflow(
     } else {
         (backend, None)
     };
-    // v1.0.16 models score on a stricter scale than the v0.6.1 intent: with no user-set
-    // target, enforce the calibrated v1 default instead of the historical value.
-    let target_quality = if !target_custom && crate::quality::is_v1_model(vmaf_model) {
-        crate::quality::V1_DEFAULT_TARGET
+    // v1.0.16 models score on a different scale than the v0.6.1 intent (92 by default,
+    // 102 for the 2160p variants whose scale reaches ~110): with no user-set target,
+    // enforce the calibrated per-model default instead of the historical value.
+    let target_quality = if !target_custom {
+        crate::quality::default_target_for_model(vmaf_model).unwrap_or(target_quality)
     } else {
         target_quality
     };

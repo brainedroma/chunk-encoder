@@ -76,6 +76,15 @@ pub fn xpsnr_to_vmaf_target(db: f64) -> f64 {
 /// True when the resolved VMAF model is a v1.0.16-class model.
 pub fn is_v1_model(m: Option<&str>) -> bool { m.map(|s| s.contains("v1.0.16")).unwrap_or(false) }
 
+/// Default target for the auto-resolved model while the user never set one: 92 for the
+/// v1.0.16 family, 102 for its 2160p variants (their score scale reaches ~110 at the
+/// 2160p viewing class), None for everything else (the saved target applies as-is).
+pub fn default_target_for_model(m: Option<&str>) -> Option<f64> {
+    let name = m?;
+    if !name.contains("v1.0.16") { return None; }
+    if name.contains("_2160") { Some(102.0) } else { Some(92.0) }
+}
+
 /// Default target intent for v1.0.16 models: the v1 scale sits a few points below the
 /// historical v0.6.1 intent (94-95 old -> 90-92 new), so an unset target defaults to 92.
 pub const V1_DEFAULT_TARGET: f64 = 92.0;

@@ -2,6 +2,30 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
 
+## v0.99.3 (2026-12-14)
+
+### Quality measurement: Netflix VMAF CLI v3.2.1 with external models
+- Chunk verification now runs through the bundled **Netflix VMAF CLI v3.2.1** (`bin/vmaf.exe` on Windows, `bin/vmaf` on Linux) with the model files shipped as external JSON in `bin/models/` (v1.0.16 family from the v3.2.1 tag; `hdr_vmaf_v1.1.8` from master, since the v3.2.1 tag does not ship them). The ffmpeg libvmaf filter remains the fallback when the CLI is missing.
+- HDR sources (PQ/HLG) are measured with the v1.1.8 HDR models; the CLI needs no explicit colorimetry flags, removing the zimg limitation of the bundled libvmaf.
+- `build.rs` and `package.ps1` stage the CLI and the models next to the executable and into both release zips.
+
+### Per-model default targets and wider target range
+- With the Auto metric the default target is **92** for the v1.0.16 models and **102** for the 2160p variants (their score scale reaches ~110); it applies only until the user moves the target slider, after which the saved value wins.
+- The target slider and its per-item override now span **70–110** instead of 70–99.
+
+### Target row usability
+- The target row stays disabled until a source is probed or an explicit metric is picked; with no source it shows the VMAF scale (it used to fall into the XPSNR dB scale because an absent source probes as 0 lines).
+- The XPSNR dB write-back tolerates egui's 0.1-step rounding, so an idle slider no longer drifts the target (the 93.9-instead-of-92 artifact) nor marks it user-customized.
+
+### Closed-loop retry
+- The deep CRF sweep (down to CRF 8) triggers on a missing bitrate floor **or** on insufficient quality, and the adaptive retry step is capped at 4 points so the sweep samples the middle of the CRF range within the retry budget.
+
+### Join/remux timestamp precision
+- The concat demuxer quantizes timestamps to whole milliseconds; the remux now re-stamps the video onto the exact source-rate grid (`setts` bitstream filter), so whole-file measurements and players agree with the per-chunk scores again.
+
+### Documentation
+- README and both manual languages document the VMAF model matrix per source type (SD/HD/UHD/HDR, frame-rate classes, default targets) and the measurement engine.
+
 ## v0.99.2 (2026-12-14)
 
 ### Queue toolbar: grouping, "+ Queue", alignment

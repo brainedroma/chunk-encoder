@@ -665,7 +665,7 @@ fn load_settings() -> Option<SavedPrefs> {
             let migrated = if raw <= 2 && v.get("metric_scheme").is_none() { if raw == 0 { 0 } else { raw + 1 } } else { raw };
             migrated.min(METRIC_LABELS.len() - 1)
         },
-        target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(94.0).clamp(70.0, 99.0),
+        target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(94.0).clamp(70.0, 110.0),
         target_custom: v.get("target_custom").and_then(|x| x.as_bool()).unwrap_or(false),
         film_grain_mode: match v.get("film_grain_mode") {
             Some(m) => serde_json::from_value::<FilmGrainMode>(m.clone()).ok().unwrap_or(FilmGrainMode::Auto),
@@ -1376,7 +1376,7 @@ impl ChunkEncoderApp {
         let si = match &self.source_info { Some(s) => s, None => return };
         let fps = if si.fps_den > 0 { si.fps_num as f64 / si.fps_den as f64 } else { 0.0 };
         let d = quality::auto_metric_for_source(si.height, fps);
-        if quality::is_v1_model(d.vmaf_model) { self.target_quality = quality::V1_DEFAULT_TARGET as f32; }
+        if let Some(t) = quality::default_target_for_model(d.vmaf_model) { self.target_quality = t as f32; }
     }
 
     pub fn new(_ctx: &eframe::CreationContext<'_>) -> Self {
@@ -2939,7 +2939,7 @@ impl ChunkEncoderApp {
                                         r.add_enabled(target_on, egui::Label::new(RichText::new(format!("{:.1} dB", db)).weak()));
                                     } else {
                                         let old_tq = self.target_quality;
-                                        r.add_enabled(target_on, egui::Slider::new(&mut self.target_quality, 70.0..=99.0).fixed_decimals(1))
+                                        r.add_enabled(target_on, egui::Slider::new(&mut self.target_quality, 70.0..=110.0).fixed_decimals(1))
                                             .on_hover_text("Quality score target to enforce per scene chunk; the encoder raises CRF until both mean and p5 worst-frame scores reach it.");
                                         if self.target_quality != old_tq { self.target_custom = true; }
                                         r.add_enabled(target_on, egui::Label::new(RichText::new(tier_label(self.target_quality)).weak()));
@@ -5578,7 +5578,7 @@ mod tests {
                     g.horizontal(|r| {
                         r.style_mut().spacing.item_spacing.x = CELL_SPACING_X;
                         r.add_sized(egui::Vec2::new(TARGET_CELL_W, 26.0), egui::Label::new("Target"));
-                        let s = r.add(egui::Slider::new(&mut target, 70.0..=99.0).fixed_decimals(1));
+                        let s = r.add(egui::Slider::new(&mut target, 70.0..=110.0).fixed_decimals(1));
                         x_target = s.rect.min.x;
                         right_target_slider = s.rect.max.x;
                         r.label(egui::RichText::new("High"));
@@ -5884,7 +5884,7 @@ mod tests {
         let loaded = load_settings().expect("should parse");
         assert_eq!(loaded.format_idx, CONTAINERS.len() - 1);
         assert_eq!(loaded.workers, 0, "unknown worker count falls back to Auto");
-        assert_eq!(loaded.target_quality, 99.0);
+        assert_eq!(loaded.target_quality, 110.0);
         assert_eq!(loaded.encoder_idx, 0);
 
         // Legacy fallback: an old settings.json with only the boolean flag maps to Auto.
