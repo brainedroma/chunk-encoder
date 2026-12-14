@@ -180,7 +180,8 @@ pub fn run_workflow(
     let src = ffmpeg::probe_stream_info(input, log, cancelled, registry);
     // Auto metric: resolve backend + VMAF model from the probed source height.
     let (backend, vmaf_model) = if auto_metric {
-        let d = crate::quality::auto_metric_for_height(src.as_ref().map(|s| s.height).unwrap_or(0));
+        let (sh, fps) = src.as_ref().map(|s| (s.height, if s.fps_den > 0 { s.fps_num as f64 / s.fps_den as f64 } else { 0.0 })).unwrap_or((0, 0.0));
+        let d = crate::quality::auto_metric_for_source(sh, fps);
         (d.backend, d.vmaf_model)
     } else {
         (backend, None)

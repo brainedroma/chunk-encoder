@@ -4961,8 +4961,9 @@ fn run_cli(args: &[String]) -> i32 {
 
     // Polling loop: stream logs and progress to stdout until the worker finishes.
     let metric_label = if app.metric_idx == 0 {
-        let h = app.source_info.as_ref().map(|s| s.height).unwrap_or(0);
-        quality::auto_metric_for_height(h).backend.to_string()
+        let si = app.source_info.as_ref();
+        let fps = match si { Some(s) if s.fps_den > 0 => s.fps_num as f64 / s.fps_den as f64, _ => 0.0 };
+        quality::auto_metric_for_source(si.map(|s| s.height).unwrap_or(0), fps).backend.to_string()
     } else {
         METRIC_LABELS[app.metric_idx].to_string()
     };

@@ -25,23 +25,30 @@ impl std::fmt::Display for MetricBackend {
     }
 }
 
-/// What "Auto" resolves to for a given source height.
+/// What "Auto" resolves to for a given source (height + frame rate).
 /// Low-res / old footage sits outside the VMAF training domain (modern content,
-/// ~1080p@3H): XPSNR is signal-based and domain-independent there. UHD sits in a
-/// domain the default VMAF model mis-scores: the compiled-in 4K model fits.
+/// ~1080p@3H): XPSNR is signal-based and domain-independent there. UHD and HFR
+/// sources get the v1.0.16 models calibrated for their viewing condition.
 #[derive(Clone, Copy, PartialEq)]
 pub struct MetricDecision {
     pub backend: MetricBackend,
     pub vmaf_model: Option<&'static str>,
 }
 
-pub fn auto_metric_for_height(height: u32) -> MetricDecision {
+pub fn auto_metric_for_source(height: u32, fps: f64) -> MetricDecision {
+    // HFR sources (above 55 fps) get the hfr-calibrated models of the same class.
+    let hfr = fps > 55.0;
     if height < 576 {
         MetricDecision { backend: MetricBackend::Xpsnr, vmaf_model: None }
     } else if height >= 2000 {
-        MetricDecision { backend: MetricBackend::VmaF, vmaf_model: Some("version=vmaf_4k_v0.6.1") }
+        // 2160p: the v1.0.16 3d0h/2160 models supersede vmaf_4k_v0.6.1.
+        let m = if hfr { "version=vmaf_v1.0.16_hfr_3d0h_2160" } else { "version=vmaf_v1.0.16_3d0h_2160" };
+        MetricDecision { backend: MetricBackend::VmaF, vmaf_model: Some(m) }
     } else {
-        MetricDecision { backend: MetricBackend::VmaF, vmaf_model: None }
+        // HD: keep the v0.6.1 default so historical reports and targets stay
+        // comparable; HFR HD sources get the hfr model.
+        let m = if hfr { Some("version=vmaf_v1.0.16_hfr_3d0h") } else { None };
+        MetricDecision { backend: MetricBackend::VmaF, vmaf_model: m }
     }
 }
 
