@@ -19,7 +19,7 @@ All entries below are reconstructed from git history (one release per commit, ta
 - Queue items can carry their own BD playlist override (persisted in queue_state.json); "+ Queue" carries the source bar's selection over. The engine honours the per-item override and falls back to the session selection.
 
 ### Screenshots
-- The screenshot capture now grabs exactly the client area (no title bar, no border strips): verified on Windows 10 21H2 LTSC @100% (window 1346x659, client 1330x620, client origin 8,31).
+- The screenshot capture now grabs exactly the client area (no title bar, no border strips): verified on Windows 10 21H2 LTSC, 100% scaling (window 1346x659, client 1330x620, client origin 8,31).
 
 ## v0.99.1 (2026-12-13)
 
