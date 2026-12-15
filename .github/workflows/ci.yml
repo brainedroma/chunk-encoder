@@ -168,6 +168,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Checkout FIRST: actions/checkout@v7 cleans untracked files (clean: true),
+      # so the artifact downloads below must happen after it or dist/ is wiped
+      # before the publish step ever sees it (the silent glob failures).
+      - name: Checkout
+        uses: actions/checkout@v7
+
       # Explicit per-artifact downloads: download-artifact v8 with pattern +
       # merge-multiple did NOT flatten into dist/ (release globs matched nothing),
       # while a named download always puts the artifact contents at `path`.
@@ -195,9 +201,6 @@ jobs:
         run: |
           found=$(find . -path ./.git -prune -o -type f -name 'chunk-encoder-v*.zip' -print | tr '\n' ' ')
           echo "::warning title=zip-locations::found=[$found] dist_root=[$(ls dist 2>/dev/null | tr '\n' ' ')]"
-
-      - name: Checkout
-        uses: actions/checkout@v7
 
       - name: Extract changelog section for the release body
         env:
