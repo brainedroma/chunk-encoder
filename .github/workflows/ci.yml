@@ -212,46 +212,23 @@ jobs:
           open("body.md", "w", encoding="utf-8").write(body)
           PY
 
-      # softprops/action-gh-release v3 kept reporting "does not match any files"
-      # even with the zips sitting exactly at dist/*.zip (proven by the
-      # zip-locations annotation), so the release is created and the assets
-      # uploaded with plain curl against the same API paths the manual
-      # releases used (uploads.github.com + the workflow token).
-      - name: Create release via API
-        id: rel
+      # The GitHub CLI is preinstalled on hosted runners and is the standard way
+      # to publish releases from workflows: `gh release create` creates a draft,
+      # uploads every asset and publishes; on re-runs `gh release upload
+      # --clobber` replaces the assets of the existing release (idempotent).
+      - name: Create release and upload zips
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          body=$(python -c 'import json;print(json.dumps(open("body.md",encoding="utf-8").read()))')
-          id=$(curl -sS -X POST "https://api.github.com/repos/$GITHUB_REPOSITORY/releases" \
-            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            -d "{\"tag_name\":\"$GITHUB_REF_NAME\",\"name\":\"ChunkEncoder $GITHUB_REF_NAME\",\"body\":$body}" \
-            | python -c 'import json,sys;print(json.load(sys.stdin).get("id",""))')
-          if [ -z "$id" ]; then
-            id=$(curl -sS "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
-              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-              | python -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/chunk-encoder-v*.zip --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/chunk-encoder-v*.zip \
+              --title "ChunkEncoder $GITHUB_REF_NAME" \
+              --notes-file body.md
           fi
-          echo "release id: $id"
-          echo "id=$id" >> "$GITHUB_OUTPUT"
-
-      - name: Upload zips to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -uo pipefail
-          for f in dist/chunk-encoder-v*.zip; do
-            rc=0
-            curl -sS -X POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/${{ steps.rel.outputs.id }}/assets?name=$(basename "$f")" \
-              -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/zip" \
-              --data-binary "@$f" -o /dev/null || rc=$?
-            echo "upload $(basename "$f") -> exit $rc"
-            if [ $rc -ne 0 ]; then
-              echo "::error::upload $(basename "$f") rc=$rc release_id=[${{ steps.rel.outputs.id }}] pwd=$(pwd) ls=$(ls -l "$f" 2>&1 | head -1)"
-            fi
-          done
-          exit 0
+          gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'
   test-linux:
     name: Test (Linux)
     runs-on: ubuntu-latest
