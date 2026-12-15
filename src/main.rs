@@ -1131,6 +1131,10 @@ mod shot_capture {
         pub fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
         pub fn CreateCompatibleBitmap(hdc: *mut c_void, w: i32, h: i32) -> *mut c_void;
         pub fn SelectObject(hdc: *mut c_void, o: *mut c_void) -> *mut c_void;
+        pub fn BitBlt(
+            d: *mut c_void, x: i32, y: i32, w: i32, h: i32,
+            s: *mut c_void, sx: i32, sy: i32, rop: u32,
+        ) -> i32;
         pub fn GetDIBits(
             hdc: *mut c_void, bmp: *mut c_void, start: u32, lines: u32,
             bits: *mut u8, bmi: *mut BITMAPINFOHEADER, usage: u32,
@@ -1168,12 +1172,28 @@ fn capture_window_to_png(frame: &eframe::Frame, path: &std::path::Path) {
         let mem = shot_capture::CreateCompatibleDC(hdc);
         let bmp = shot_capture::CreateCompatibleBitmap(hdc, w as i32, h as i32);
         let old = shot_capture::SelectObject(mem, bmp);
-        // The window DC already originates at the client top-left: client size from (0,0)
-        // is exactly the client area — no title bar, no border strips, no shadow corners.
         // PrintWindow renders the window's own surface (PW_RENDERFULLCONTENT for
         // DWM-composed content): overlapping topmost windows (agent overlays, toasts)
         // never bleed into the capture the way a BitBlt of the screen region would.
-        shot_capture::PrintWindow(hwnd, mem, 2);
+        // Its surface originates at the WINDOW top-left (frame included), so the client
+        // area sits at the frame offset (ox, oy) inside it: render the whole window into
+        // a second DC first, then crop the client rectangle out of it. Grabbing the
+        // client size from (0,0) directly instead yields the border strips on the left/
+        // top and cuts the bottom/right of the client.
+        let ww = (r.right - r.left).max(0);
+        let hh = (r.bottom - r.top).max(0);
+        let (ox, oy) = (cp.x - r.left, cp.y - r.top);
+        let memw = shot_capture::CreateCompatibleDC(hdc);
+        let bmpw = shot_capture::CreateCompatibleBitmap(hdc, ww, hh);
+        let oldw = shot_capture::SelectObject(memw, bmpw);
+        shot_capture::PrintWindow(hwnd, memw, 2);
+        let crop_ok = ox >= 0 && oy >= 0 && ox + w as i32 <= ww && oy + h as i32 <= hh;
+        if crop_ok {
+            shot_capture::BitBlt(mem, 0, 0, w as i32, h as i32, memw, ox, oy, 0x00CC0020); // SRCCOPY
+        } else {
+            eprintln!("shot: unexpected frame geometry ox={ox} oy={oy} ww={ww} hh={hh}");
+            shot_capture::BitBlt(mem, 0, 0, w as i32, h as i32, memw, 0, 0, 0x00CC0020);
+        }
         let mut bmi = shot_capture::BITMAPINFOHEADER {
             bi_size: std::mem::size_of::<shot_capture::BITMAPINFOHEADER>() as u32,
             bi_width: w as i32,
@@ -1659,7 +1679,7 @@ impl ChunkEncoderApp {
             q.push(demo);
             q.push(busted);
         }
-        if shot == "options" {
+        if shot == "options" || shot == "queue" {
             self.open_options_item = Some(PathBuf::from("demo.mkv"));
         }
         self.shot = Some((shot, 0, std::time::Instant::now()));
@@ -2228,6 +2248,15 @@ impl ChunkEncoderApp {
                 let elapsed = started.elapsed().as_secs_f64();
                 if *frames >= 10 && elapsed >= 2.5 {
                     let name = name.clone();
+                    // Demo log tail for the capture: the external-VMAF verdict lines the
+                    // current builds print (model in use, final whole-file check) plus the
+                    // completion summary, so the screenshots show the real log format.
+                    crate::ffmpeg::log_push(&self.shared_log, "[PHASE] Encoding entire file".to_string());
+                    crate::ffmpeg::log_push(&self.shared_log, "[VMAF] using model version=vmaf_v1.0.16_3d0h".to_string());
+                    crate::ffmpeg::log_success(&self.shared_log, "[CHUNK 0] attempt 0 crf=34 mean=98.41 p5=97.88 bits=4102k ACCEPTED (within -0.00 mean / -0.20 p5 tolerance)".to_string());
+                    crate::ffmpeg::log_success(&self.shared_log, "[CHUNK 1] attempt 0 crf=33 mean=98.62 p5=97.10 bits=5231k ACCEPTED (within -0.00 mean / -0.20 p5 tolerance)".to_string());
+                    crate::ffmpeg::log_push(&self.shared_log, "[VMAF] final whole-file check vs source: mean=98.20 p5=96.51 (model version=vmaf_v1.0.16_3d0h)".to_string());
+                    crate::ffmpeg::log_success(&self.shared_log, "[DONE] 28.87 MB -> 17.34 MB (60.1% of source) | vmaf_v1.0.16_3d0h mean=98.20 | Total: 00:53".to_string());
                     // Debug line (stderr) proving the demo state at capture time.
                     eprintln!(
                         "shot[{name}]: frames={frames} elapsed={elapsed:.2}s options_open={:?} cached_streams={}",

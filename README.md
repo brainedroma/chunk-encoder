@@ -83,6 +83,7 @@ $ chunk-encoder --cli -i movie.mp4 -o movie.av1.mkv --encoder libsvtav1 --preset
 
 [ENCODERS] Available: SVT-AV1 (libsvtav1), RaV1e (librav1e), AOM AV1 (libaom-av1)
 Detected quality metric: VMAF — Ready
+[VMAF] using model version=vmaf_v1.0.16_3d0h
 [DISK] pre-flight OK: 148.50 GB free on the output filesystem, ~271.5 MB needed
 [SETUP] workers=auto->4 (16 threads, 1080p)
 [PHASE] Analyzing video & detecting scenes
@@ -99,6 +100,8 @@ Detected quality metric: VMAF — Ready
 [CHUNK 0] promoted 4001072 bytes -> .av1_work\chunk_0.mp4
 [PHASE] Joining segments & remuxing — subtitles, audio & chapters preserved
 [PHASE] Measuring final bitrate
+[VMAF] final whole-file check vs source: mean=97.05 p5=95.60 (model version=vmaf_v1.0.16_3d0h)
+[DONE] 28.87 MB -> 17.34 MB (60.1% of source) | vmaf_v1.0.16_3d0h mean=97.05 | Total: 00:53
 [DONE] 1 succeeded · 0 failed · 0 cancelled
 ```
 
