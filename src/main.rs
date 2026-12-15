@@ -4010,12 +4010,19 @@ impl ChunkEncoderApp {
             if resp.clicked() {
                 open_url("https://github.com/brainedroma/chunk-encoder/releases");
             }
+            // Same accent as the GLOBAL ENGINE / FILE DEFAULTS card headers; the hover
+            // highlight brightens it and adds the underline.
             let accent = if self.theme_dark {
-                Color32::from_rgb(110, 190, 255)
+                Color32::from_rgb(249, 115, 22)
             } else {
-                Color32::from_rgb(0, 90, 180)
+                Color32::from_rgb(194, 65, 12)
             };
-            let (color, underlined) = if resp.hovered() { (accent, true) } else { (Color32::from_rgb(150, 150, 150), false) };
+            let hover = if self.theme_dark {
+                Color32::from_rgb(251, 146, 60)
+            } else {
+                Color32::from_rgb(234, 88, 12)
+            };
+            let (color, underlined) = if resp.hovered() { (hover, true) } else { (accent, false) };
             notice.painter().galley(rect.min, galley, color);
             if underlined {
                 let y = rect.max.y + 1.0;
