@@ -181,6 +181,14 @@ jobs:
         with:
           name: chunk-encoder-linux
           path: dist/lin/
+      # upload-artifact keeps the matched relative path inside the artifact, so the
+      # downloaded zips can sit one level under dist/win|lin; flatten them into dist/
+      # so the release globs are depth-independent.
+      - name: Flatten downloaded zips into dist/
+        run: |
+          set -euo pipefail
+          find dist -mindepth 2 -type f -name 'chunk-encoder-v*.zip' -exec mv -f {} dist/ \;
+          ls -l dist/
 
       - name: Checkout
         uses: actions/checkout@v7
@@ -205,8 +213,8 @@ jobs:
           name: ChunkEncoder ${{ github.ref_name }}
           body_path: body.md
           files: |
-            dist/win/chunk-encoder-v*-windows.zip
-            dist/lin/chunk-encoder-v*-linux.zip
+            dist/chunk-encoder-v*-windows.zip
+            dist/chunk-encoder-v*-linux.zip
           fail_on_unmatched_files: true
   test-linux:
     name: Test (Linux)
