@@ -1,8 +1,8 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.4`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.5`).
 
-## v0.99.5 (unreleased)
+## v0.99.5 (2026-12-15)
 
 ### Fixes
 - The "New version available" notice now shows only when the latest GitHub tag is actually newer than the running version: 0.99.4 used to announce "v0.99.4 available" on top of itself because the fetched tag was accepted without a comparison.
