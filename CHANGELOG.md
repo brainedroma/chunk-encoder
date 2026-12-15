@@ -24,6 +24,7 @@ All entries below are reconstructed from git history (one release per commit, ta
 
 ### Linux packaging
 - The Linux zip ships `chunk-encoder.desktop`, `icon.png` and `install-linux.sh`: running `sh install-linux.sh` from the extracted folder (optional) registers ChunkEncoder in the system application menu with its icon under `~/.local/share/` only. An ELF carries no icon resource of its own, so the launcher entry is the supported way to get the icon in the desktop/menu; the binary and its in-window/taskbar icon work without the script.
+- `uninstall-linux.sh` removes the entry and icon again (idempotent, no sudo); `install-linux.sh` now warns when the previous entry pointed at a folder that no longer exists, so upgrading by extracting a new version and re-running install repoints the launcher cleanly.
 
 ## v0.99.3 (2026-12-14)
 

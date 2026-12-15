@@ -212,6 +212,7 @@ foreach ($doc in @("LICENSE", "THIRD_PARTY_LICENSES.md", "README.md")) {
 Copy-Item (Join-Path $Root "assets\icon.png") (Join-Path $LinuxStage "icon.png") -Force
 Copy-Item (Join-Path $Root "linux\chunk-encoder.desktop") (Join-Path $LinuxStage "chunk-encoder.desktop") -Force
 Copy-Item (Join-Path $Root "linux\install-linux.sh") (Join-Path $LinuxStage "install-linux.sh") -Force
+Copy-Item (Join-Path $Root "linux\uninstall-linux.sh") (Join-Path $LinuxStage "uninstall-linux.sh") -Force
 Copy-Item (Join-Path $Root "assets\icon.png") (Join-Path $LinuxStage "icon.png") -Force
 Write-Host "=== [4/5] Verifying staging ..."
 if ((Get-Item (Join-Path $WinStage "chunk-encoder.exe")).Length -le 0) { throw "Windows executable is empty" }
