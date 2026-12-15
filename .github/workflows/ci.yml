@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -63,6 +64,142 @@ jobs:
       - name: Run test suite
         run: cargo test --release
 
+  # Release pipeline (tag pushes only): each runner packages its own platform with the
+  # same package.ps1 used locally, then the release job attaches both zips to the tag.
+  package-windows:
+    name: Package (Windows)
+    needs: test-windows
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache downloaded ffmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            vendor/ffmpeg.exe
+            vendor/ffprobe.exe
+          key: ffmpeg-${{ runner.os }}-${{ env.FFMPEG_RELEASE_TAG }}-${{ env.FFMPEG_ASSET }}-v2
+
+      - name: Download ffmpeg + ffprobe into vendor/
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$env:FFMPEG_RELEASE_TAG/$env:FFMPEG_ASSET"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\ffmpeg.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\ffmpeg.zip" -DestinationPath "$env:RUNNER_TEMP\ff" -Force
+          Copy-Item (Get-ChildItem -Recurse "$env:RUNNER_TEMP\ff" -Filter ffmpeg.exe | Select-Object -First 1).FullName vendor/ffmpeg.exe -Force
+          Copy-Item (Get-ChildItem -Recurse "$env:RUNNER_TEMP\ff" -Filter ffprobe.exe | Select-Object -First 1).FullName vendor/ffprobe.exe -Force
+
+      - name: Install manual generator deps
+        run: python -m pip install --quiet fpdf2==2.9.0
+
+      - name: Package windows zip
+        shell: pwsh
+        run: pwsh -NoProfile -File package.ps1 -Platform windows -NoBump
+
+      - name: Upload windows zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-encoder-windows
+          path: dist/chunk-encoder-v*-windows.zip
+
+  package-linux:
+    name: Package (Linux)
+    needs: test-linux
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache downloaded ffmpeg
+        id: ffmpeg-cache-linux
+        uses: actions/cache@v6
+        with:
+          path: |
+            vendor/ffmpeg
+            vendor/ffprobe
+          key: ffmpeg-${{ runner.os }}-${{ env.FFMPEG_RELEASE_TAG }}-${{ env.FFMPEG_ASSET_LINUX }}-v2
+
+      - name: Download ffmpeg + ffprobe into vendor/
+        if: steps.ffmpeg-cache-linux.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -sSL -o "$RUNNER_TEMP/ffmpeg.tar.xz" "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${FFMPEG_RELEASE_TAG}/${FFMPEG_ASSET_LINUX}"
+          mkdir -p "$RUNNER_TEMP/ff"
+          tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ff"
+          cp "$(find "$RUNNER_TEMP/ff" -maxdepth 3 -type f -name ffmpeg | head -1)" vendor/ffmpeg
+          cp "$(find "$RUNNER_TEMP/ff" -maxdepth 3 -type f -name ffprobe | head -1)" vendor/ffprobe
+          chmod +x vendor/ffmpeg vendor/ffprobe
+
+      - name: Install manual generator deps
+        run: python -m pip install --quiet fpdf2==2.9.0
+
+      - name: Package linux zip
+        run: pwsh -NoProfile -File package.ps1 -Platform linux -NoBump
+
+      - name: Upload linux zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-encoder-linux
+          path: dist/chunk-encoder-v*-linux.zip
+
+  release:
+    name: Release
+    needs: [package-windows, package-linux]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged zips
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-encoder-*
+          path: dist/
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Extract changelog section for the release body
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os, re
+          ver = os.environ["TAG"].lstrip("v")
+          txt = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(r"(?ms)^## v" + re.escape(ver) + r"\b(.*?)^## ", txt)
+          body = ("## v" + ver + "\n" + m.group(1)) if m else txt[:4000]
+          open("body.md", "w", encoding="utf-8").write(body)
+          PY
+
+      - name: Create release with both zips
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ChunkEncoder ${{ github.ref_name }}
+          body_path: body.md
+          files: |
+            dist/chunk-encoder-v*-windows.zip
+            dist/chunk-encoder-v*-linux.zip
+          fail_on_unmatched_files: true
   test-linux:
     name: Test (Linux)
     runs-on: ubuntu-latest

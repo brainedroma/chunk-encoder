@@ -1615,7 +1615,14 @@ impl ChunkEncoderApp {
     fn poll_startup_probes(&mut self) {
         if let Some(urx) = self.update_rx.take() {
             match urx.try_recv() {
-                Ok(Some(tag)) => { self.update_tag = Some(tag); self.update_rx = None; }
+                Ok(Some(tag)) => {
+                    // Only announce when the tag is actually newer than the running build:
+                    // releasing 0.99.4 must not announce "new version v0.99.4" to 0.99.4.
+                    if version_is_newer(&tag, env!("CARGO_PKG_VERSION")) {
+                        self.update_tag = Some(tag);
+                    }
+                    self.update_rx = None;
+                }
                 Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.update_rx = None; }
                 Err(std::sync::mpsc::TryRecvError::Empty) => self.update_rx = Some(urx),
             }

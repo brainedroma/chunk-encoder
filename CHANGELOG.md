@@ -2,6 +2,15 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.4`).
 
+## v0.99.5 (unreleased)
+
+### Fixes
+- The "New version available" notice now shows only when the latest GitHub tag is actually newer than the running version: 0.99.4 used to announce "v0.99.4 available" on top of itself because the fetched tag was accepted without a comparison.
+
+### Packaging & CI
+- `package.ps1` gains `-Platform windows|linux` so each platform is packaged on its own runner; the automatic version bump now steps the patch component (0.99.4 -> 0.99.5) instead of the minor one, which turned 0.99.3 into 0.100.0.
+- CI publishes releases: pushing a `v*` tag builds both zips on the GitHub runners after the test suites pass and creates the release with them via `GITHUB_TOKEN`, so the shipped zips are always the tested binaries.
+
 ## v0.99.4 (2026-12-15)
 
 ### Update notice
