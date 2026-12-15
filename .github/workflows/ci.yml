@@ -14,6 +14,7 @@ env:
   # Bump these two values together to move the CI ffmpeg to a newer FFmpeg-Builds release.
   FFMPEG_RELEASE_TAG: autobuild-2026-12-12-12-49
   FFMPEG_ASSET: ffmpeg-N-129927-g09108af8f4-win64-gpl.zip
+  FFMPEG_ASSET_LINUX: ffmpeg-N-129927-g09108af8f4-linux64-gpl.tar.xz
 
 jobs:
   test-windows:
@@ -58,6 +59,50 @@ jobs:
           Copy-Item $ff.FullName "vendor/ffmpeg.exe" -Force
           Copy-Item $fp.FullName "vendor/ffprobe.exe" -Force
           & "vendor/ffmpeg.exe" -version | Select-Object -First 1
+
+      - name: Run test suite
+        run: cargo test --release
+
+  test-linux:
+    name: Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache downloaded ffmpeg
+        id: ffmpeg-cache-linux
+        uses: actions/cache@v6
+        with:
+          # Same trap as the Windows job: both binaries must be cached together, and the
+          # key must carry the OS so the win64 and linux64 caches never cross over.
+          path: |
+            vendor/ffmpeg
+            vendor/ffprobe
+          key: ffmpeg-${{ runner.os }}-${{ env.FFMPEG_RELEASE_TAG }}-${{ env.FFMPEG_ASSET_LINUX }}-v2
+
+      - name: Download ffmpeg + ffprobe into vendor/
+        if: steps.ffmpeg-cache-linux.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${FFMPEG_RELEASE_TAG}/${FFMPEG_ASSET_LINUX}"
+          echo "Downloading $url"
+          curl -sSL -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$url"
+          mkdir -p "$RUNNER_TEMP/ff"
+          tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ff"
+          ff=$(find "$RUNNER_TEMP/ff" -maxdepth 2 -type f -name ffmpeg | head -1)
+          fp=$(find "$RUNNER_TEMP/ff" -maxdepth 2 -type f -name ffprobe | head -1)
+          [ -n "$ff" ] && [ -n "$fp" ] || { echo "ffmpeg/ffprobe not found in archive" >&2; exit 1; }
+          cp "$ff" vendor/ffmpeg
+          cp "$fp" vendor/ffprobe
+          chmod +x vendor/ffmpeg vendor/ffprobe
+          ./vendor/ffmpeg -version | head -1
 
       - name: Run test suite
         run: cargo test --release
