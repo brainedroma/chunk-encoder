@@ -1569,9 +1569,8 @@ impl ChunkEncoderApp {
             };
         }
         crate::ffmpeg::log_success(&self.shared_log, format!(
-            "Detected quality metric: {} ({}) — Ready",
+            "Detected quality metric: {} — Ready",
             METRIC_LABELS[self.metric_idx],
-            backend,
         ));
     }
 
@@ -2555,9 +2554,15 @@ impl ChunkEncoderApp {
                         let out_mb = out.len() as f64 / (1024.0 * 1024.0);
                         let pct = if src_mb > 0.0 { out_mb / src_mb * 100.0 } else { 0.0 };
                         let secs = self.final_elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                        // Show the exact VMAF model used for this file: the measurement engine is
+                        // the bundled VMAF CLI with an external model, not necessarily libvmaf.
+                        // Falls back to the metric family name when no model was resolved.
+                        let metric_label = res.vmaf_model.as_deref()
+                            .map(|m| m.strip_prefix("version=").unwrap_or(m))
+                            .unwrap_or(res.quality.metric.as_str());
                         let summary = format!(
                             "[DONE] {:.2} MB -> {:.2} MB ({:.1}% of source) | {} mean={:.2} | Total: {}",
-                            src_mb, out_mb, pct, res.quality.metric.as_str(), res.quality.mean, fmt_duration(secs),
+                            src_mb, out_mb, pct, metric_label, res.quality.mean, fmt_duration(secs),
                         );
                         self.final_summary = Some(summary.clone());
                         crate::ffmpeg::log_success(&self.shared_log, summary);

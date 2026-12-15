@@ -18,7 +18,7 @@ pub enum MetricBackend {
 impl std::fmt::Display for MetricBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MetricBackend::VmaF => write!(f, "libvmaf"),
+            MetricBackend::VmaF => write!(f, "vmaf"),
             MetricBackend::Xpsnr => write!(f, "xpsnr"),
             MetricBackend::Ssim => write!(f, "ssim"),
         }
@@ -97,7 +97,7 @@ pub fn metric_threshold(backend: MetricBackend, target: f64) -> f64 {
 /// Aggregate quality metrics on a 0..100 perceptual scale.
 #[derive(Clone)]
 pub struct QualityMetrics {
-    pub metric: String,       // e.g. "libvmaf", "xpsnr", "ssim"
+    pub metric: String,       // e.g. "vmaf", "xpsnr", "ssim"
     pub mean: f64,            // 0..100
     pub percentile5: f64,     // worst-case 5th percentile, 0..100
 }

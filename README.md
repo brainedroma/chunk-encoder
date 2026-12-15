@@ -82,7 +82,7 @@ or the Resume button.*
 $ chunk-encoder --cli -i movie.mp4 -o movie.av1.mkv --encoder libsvtav1 --preset "Ultra Fast" --target 92
 
 [ENCODERS] Available: SVT-AV1 (libsvtav1), RaV1e (librav1e), AOM AV1 (libaom-av1)
-Detected quality metric: VMAF (libvmaf) — Ready
+Detected quality metric: VMAF — Ready
 [DISK] pre-flight OK: 148.50 GB free on the output filesystem, ~271.5 MB needed
 [SETUP] workers=auto->4 (16 threads, 1080p)
 [PHASE] Analyzing video & detecting scenes
