@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "chunk-encoder"
-version = "0.99.3"
+version = "0.99.4"
 dependencies = [
  "eframe",
  "embed-resource",

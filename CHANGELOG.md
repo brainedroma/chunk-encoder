@@ -1,6 +1,26 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.82`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.4`).
+
+## v0.99.4 (2026-12-15)
+
+### Update notice
+- The GUI checks the GitHub releases API once at startup; when a newer tag exists, a centred orange text link appears in the bottom bar (between Reset and Open Output Folder), highlighted on hover, and opens the releases page in the browser. No self-update: download and install stay manual.
+
+### Audit fixes (security & robustness)
+- `embed::find_in_path` split `PATH` on the Windows main separator, so the system-ffmpeg fallback never resolved on Windows; it now uses `std::env::split_paths`.
+- The single-file and queue worker threads are panic-contained (`catch_unwind`): a panic no longer leaves the busy flag stuck true or poisons the shared mutexes (which made every later GUI frame panic too).
+- VMAF CLI y4m/json temp artifacts are PID-unique: two concurrent ChunkEncoder processes no longer stomp on each other's measurement files.
+- Blu-ray extraction zero-length check: `!len > 0` parsed as a bitwise NOT of the u64 and worked only by accident via the second clause; now an explicit comparison.
+- Persist failures (state.json, whole_state.json, settings.json, queue_state.json) and the source fps-probe fallback in the remux now log instead of being swallowed.
+
+### Audit follow-ups
+- `get_video_packets` replaces the ffprobe json value tree with csv line parsing: hundreds of MB of small allocations on multi-hour 4K sources become a few MB.
+- A reference clip is reused only when its decoded frame count equals the chunk's range; references truncated by a Cancel are re-extracted (exact-seek fallback) instead of burning the retry loop on misaligned scores.
+- Removed the never-read `EngineResult.scene_crf` and `PassRecord/passes`; `Encoder.desc` is surfaced in the encoder combo tooltip instead of carrying `#[allow(dead_code)]`.
+
+### CI
+- New Linux test job (FFmpeg-Builds `linux64-gpl` static tarball into `vendor/`): the Linux zip is now built and tested on every push, not only locally via WSL.
 
 ## v0.99.3 (2026-12-14)
 

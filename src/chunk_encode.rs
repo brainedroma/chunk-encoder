@@ -3392,6 +3392,38 @@ use std::sync::{Arc, Mutex};
     }
 
     #[test]
+    fn pre_extract_references_replaces_truncated_reference() {
+        let base = std::env::temp_dir().join(format!("chunk_encoder_reftrunc_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(&base).unwrap();
+        // A reference killed by a Cancel stays on disk above the 1 KB trust threshold but
+        // decodes too few frames: it must not be reused as-is, or the encode verifies
+        // against a short/misaligned reference and burns the retry loop.
+        let ref0 = base.join("ref_0.mp4");
+        std::fs::write(&ref0, vec![7u8; 3000]).unwrap();
+        let ranges = vec![
+            ChunkRange { start_idx: 0, end_idx: 10, crf: 30, duration_s: 1.0, grain_level: 0, start_s: 0.0 },
+        ];
+        let job_state = super::current_job_state(&fixture_input(), "libsvtav1", &[], 90.0, super::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
+        let job_state = Arc::new(Mutex::new(job_state));
+        let log: crate::ffmpeg::CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
+        let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(1)));
+        let extracted = super::pre_extract_references(&fixture_input(), &ranges, &base, &job_state, &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S, progress);
+        assert_eq!(extracted, 1, "the truncated reference must be re-extracted");
+        let frames = super::probe_chunk_frame_count(&ref0, &log).unwrap_or(0);
+        assert_eq!(frames, 10, "re-extracted reference must hold the full frame range");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn get_video_packets_parses_fixture_sizes() {
+        let log: crate::ffmpeg::CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
+        let pkts = crate::analyze::get_video_packets(&fixture_input(), &log, None, None);
+        assert!(!pkts.is_empty(), "fixture must yield video packets (csv parse path)");
+        assert!(pkts.iter().all(|(pt, sz)| *pt >= 0.0 && *sz > 0), "csv fields must parse to sane pts/size");
+    }
+
+    #[test]
     fn reference_extraction_args_use_two_stage_fast_seek() {
         let out = std::path::PathBuf::from("ref_2.mp4");
         let args = super::reference_extraction_args("in.mp4", 0.833333, 10, 10.0, 1, &out);
