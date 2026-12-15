@@ -205,6 +205,14 @@ foreach ($doc in @("LICENSE", "THIRD_PARTY_LICENSES.md", "README.md")) {
     }
 }
 
+# Linux desktop launcher: .desktop entry + icon + one-shot install script so the
+# binary appears in the system menu (XFCE/GNOME/KDE) with its icon. The install
+# script rewrites Exec= to the absolute path of the extracted folder; run it with
+# "sh install-linux.sh" so a lost exec bit after unzip cannot break it.
+Copy-Item (Join-Path $Root "assets\icon.png") (Join-Path $LinuxStage "icon.png") -Force
+Copy-Item (Join-Path $Root "linux\chunk-encoder.desktop") (Join-Path $LinuxStage "chunk-encoder.desktop") -Force
+Copy-Item (Join-Path $Root "linux\install-linux.sh") (Join-Path $LinuxStage "install-linux.sh") -Force
+Copy-Item (Join-Path $Root "assets\icon.png") (Join-Path $LinuxStage "icon.png") -Force
 Write-Host "=== [4/5] Verifying staging ..."
 if ((Get-Item (Join-Path $WinStage "chunk-encoder.exe")).Length -le 0) { throw "Windows executable is empty" }
 if (-not (Test-Path (Join-Path $WinBin "ffmpeg.exe"))) { throw "ffmpeg.exe not staged in Windows bin/" }

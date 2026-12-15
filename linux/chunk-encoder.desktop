@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ChunkEncoder
+GenericName=AV1 encoder
+Comment=Closed-loop per-scene AV1 encoding with VMAF/XPSNR/SSIM targets
+Exec=CHUNK_ENCODER_BIN
+Icon=chunk-encoder
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=av1;video;encode;vmaf;

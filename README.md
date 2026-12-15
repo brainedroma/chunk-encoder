@@ -108,7 +108,8 @@ encoded, measured with the bundled Netflix VMAF CLI and re-tried until it meets 
 ## Download & quick start
 
 **[⬇ Download v0.99.4 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v0.99.4)** —
-unpack and run: no installer, no dependencies.
+unpack and run: no installer, no dependencies. On Linux, `sh install-linux.sh` inside the
+extracted folder registers ChunkEncoder in the application menu with its icon.
 
 ```
 chunk-encoder --cli -i video.mp4 -o out.mkv --target 95
