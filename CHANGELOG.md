@@ -22,6 +22,18 @@ All entries below are reconstructed from git history (one release per commit, ta
 
 ### Join/remux timestamp precision
 - The concat demuxer quantizes timestamps to whole milliseconds; the remux now re-stamps the video onto the exact source-rate grid (`setts` bitstream filter), so whole-file measurements and players agree with the per-chunk scores again.
+- Second timestamp fix: on MP4-family outputs with an audio track, `-avoid_negative_ts make_zero` shifted the video track by the B-frame composition offset (first video pts landed at ~0.044 s instead of 0, 44 ms out of sync with audio), and the VMAF CLI's y4m conversion used the default CFR vsync, duplicating the first frame so every frame was compared against the previous source frame — the whole-file check read 21.73 against a per-chunk 96.87. `make_zero` is now MKV/WebM-only and the y4m conversions use `-fps_mode passthrough`; verified end-to-end: whole-file 96.87 == per-chunk aggregate, video and audio both start at 0.000000.
+
+### Final whole-file check
+- After a successful run the joined output is re-measured once against the source with the same model as the chunks: a green `[VMAF] final whole-file check vs source: mean=… p5=…` log line and `Model used` / `Final whole-file check` report lines. A join artifact can no longer slip through unnoticed.
+- An always-visible green `[VMAF] using model version=…` line announces the model that will judge the chunks and the final check.
+- The queue's "Hide cmds" filter also hides the VMAF CLI command lines; the green `[VMAF]` lines are never hidden by it.
+
+### Metric labels
+- The `[DONE]` summary now shows the exact VMAF model used for the file (e.g. `| vmaf_v1.0.16_3d0h mean=98.20 |`); the backend name is `vmaf` (queue rows, report) since the engine is the bundled VMAF CLI with external models, not necessarily libvmaf; the startup line no longer prints `(libvmaf)` — the green model line already announces the engine.
+
+### Licensing
+- The bundled Netflix VMAF CLI and its model files are **BSD-2-Clause-Patent** (Copyright 2020 Netflix): `LICENSE-VMAF.txt` ships in both release zips next to the other license files, and `THIRD_PARTY_LICENSES.md` gained a section covering CLI v3.2.1, the `bin/models/` JSONs and their origins.
 
 ### Documentation
 - README and both manual languages document the VMAF model matrix per source type (SD/HD/UHD/HDR, frame-rate classes, default targets) and the measurement engine.
