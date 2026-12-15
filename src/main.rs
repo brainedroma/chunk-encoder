@@ -3933,7 +3933,7 @@ impl ChunkEncoderApp {
         // Both cells use with_layout (not g.horizontal) so they are measured against the same
         // cell rect; combined with Align::Center this makes every widget share one vertical
         // midline and keeps the left group left-aligned and the right group right-aligned.
-        egui::Grid::new("bottom_bar").num_columns(2).show(s, |g| {
+        let grid_resp = egui::Grid::new("bottom_bar").num_columns(2).show(s, |g| {
             g.with_layout(Layout::left_to_right(Align::Center), |h| {
                 if !busy {
                     // Amber accent button: an explicit fill overrides egui's hover/press states,
@@ -3997,14 +3997,33 @@ impl ChunkEncoderApp {
             });
             g.end_row();
         });
-        // "New version" notice: centred and discreet, at the very bottom of the window.
+        // "New version" notice: plain text centred over the free middle of the bar
+        // (between the two button groups), highlighted on hover, click opens the releases page. Only
+        // present when the startup check found a newer release.
         if let Some(tag) = self.update_tag.clone() {
-            s.add_space(4.0);
-            s.with_layout(Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-                if ui.button(RichText::new(format!("New version {tag} available - open the releases page")).strong()).clicked() {
-                    open_url("https://github.com/brainedroma/chunk-encoder/releases");
-                }
-            });
+            let label = format!("New version {tag} available");
+            let mut notice = egui::Ui::new(s.ctx().clone(), s.id().with("update_notice"), egui::UiBuilder::new().max_rect(grid_resp.response.rect));
+            let galley = egui::WidgetText::from(RichText::new(&label))
+                .into_galley(&notice, None, f32::INFINITY, egui::FontSelection::default());
+            let rect = egui::Rect::from_center_size(grid_resp.response.rect.center(), galley.size());
+            let resp = notice.interact(rect, s.id().with("update_notice_click"), egui::Sense::click());
+            if resp.clicked() {
+                open_url("https://github.com/brainedroma/chunk-encoder/releases");
+            }
+            let accent = if self.theme_dark {
+                Color32::from_rgb(110, 190, 255)
+            } else {
+                Color32::from_rgb(0, 90, 180)
+            };
+            let (color, underlined) = if resp.hovered() { (accent, true) } else { (Color32::from_rgb(150, 150, 150), false) };
+            notice.painter().galley(rect.min, galley, color);
+            if underlined {
+                let y = rect.max.y + 1.0;
+                notice.painter().line_segment(
+                    [egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y)],
+                    egui::Stroke::new(1.0, color),
+                );
+            }
         }
     }
 
@@ -4367,7 +4386,8 @@ fn run_queue_worker(
 fn open_url(url: &str) {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("cmd").args(["/C", "start", "", &format!("\"{url}\"")]).status();
+        // explorer delegates http(s) URLs to the default browser; more reliable than cmd start.
+        let _ = std::process::Command::new("explorer").arg(url).status();
     }
     #[cfg(not(windows))]
     {
