@@ -1216,6 +1216,10 @@ pub struct ChunkEncoderApp {
     /// Receives the background startup-probe results (encoder availability + quality-metric
     /// backend). The GUI polls it every frame; the headless CLI blocks on it once.
     startup_probe_rx: Option<std::sync::mpsc::Receiver<(Vec<String>, crate::quality::MetricBackend)>>,
+    /// Receives the one-shot GitHub "latest release" tag (None = same version or check failed).
+    update_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    /// Tag of a newer release when the background check found one (drives the bottom banner).
+    update_tag: Option<String>,
     format_idx: usize,
     metric_idx: usize,
     target_quality: f32,
@@ -1409,6 +1413,15 @@ impl ChunkEncoderApp {
                 let _ = probe_tx.send((available, backend));
             });
         }
+        // "New version" notice: one unauthenticated GitHub releases/latest query per session
+        // on a background thread; the GUI polls it like the startup probes and shows a centred
+        // banner at the bottom of the window when a newer tag exists. Silent on failure.
+        let (update_tx, update_rx) = std::sync::mpsc::channel::<Option<String>>();
+        std::thread::spawn(move || {
+            // CHUNKENCODER_FAKE_UPDATE previews the banner without waiting for a real release.
+            let forced = std::env::var("CHUNKENCODER_FAKE_UPDATE").ok().filter(|s| !s.is_empty());
+            let _ = update_tx.send(forced.or_else(fetch_latest_release_tag));
+        });
         // Default until the probe completes; `apply_startup_probes` refines it.
         let metric_idx = 0;
         // Restore persisted UI settings from settings.json next to the executable (if present).
@@ -1476,6 +1489,8 @@ impl ChunkEncoderApp {
             encoder_idx,
             available_encoders: Vec::new(),
             startup_probe_rx: Some(probe_rx),
+            update_rx: Some(update_rx),
+            update_tag: None,
             format_idx,
             metric_idx,
             target_quality,
@@ -1573,6 +1588,13 @@ impl ChunkEncoderApp {
     /// GUI hook: non-blocking poll of the startup-probe results, called every frame from
     /// `logic()`. The receiver is kept alive until the probe thread delivers.
     fn poll_startup_probes(&mut self) {
+        if let Some(urx) = self.update_rx.take() {
+            match urx.try_recv() {
+                Ok(Some(tag)) => { self.update_tag = Some(tag); self.update_rx = None; }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.update_rx = None; }
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.update_rx = Some(urx),
+            }
+        }
         let rx = match self.startup_probe_rx.take() {
             Some(rx) => rx,
             None => return,
@@ -3975,6 +3997,15 @@ impl ChunkEncoderApp {
             });
             g.end_row();
         });
+        // "New version" notice: centred and discreet, at the very bottom of the window.
+        if let Some(tag) = self.update_tag.clone() {
+            s.add_space(4.0);
+            s.with_layout(Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+                if ui.button(RichText::new(format!("New version {tag} available - open the releases page")).strong()).clicked() {
+                    open_url("https://github.com/brainedroma/chunk-encoder/releases");
+                }
+            });
+        }
     }
 
     fn source_info_label(&self) -> String {
@@ -4330,6 +4361,45 @@ fn run_queue_worker(
         if cancelled.load(Ordering::Relaxed) { p.cancel(); } else { p.finish(); }
     }
     busy.store(false, Ordering::Relaxed);
+}
+
+/// Open a URL in the default browser (cmd start on Windows, xdg-open elsewhere).
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", &format!("\"{url}\"")]).status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).status();
+    }
+}
+
+/// Numeric comparison of dotted versions: true when `latest` is newer than `current`.
+/// A leading "v" is ignored; missing trailing parts count as 0.
+fn version_is_newer(latest: &str, current: &str) -> bool {
+    let parts = |v: &str| v.trim_start_matches(['v', 'V']).split('.').map(|p| p.trim().parse::<u64>().unwrap_or(0)).collect::<Vec<u64>>();
+    let a = parts(latest);
+    let b = parts(current);
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y { return x > y; }
+    }
+    false
+}
+
+/// One unauthenticated query of the GitHub releases API (5 s timeout). Returns the
+/// tag_name of the latest release; None on any network/parse failure (silent by design).
+fn fetch_latest_release_tag() -> Option<String> {
+    let resp = ureq::get("https://api.github.com/repos/brainedroma/chunk-encoder/releases/latest")
+        .set("User-Agent", "chunk-encoder")
+        .set("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(5))
+        .call()
+        .ok()?;
+    let body: serde_json::Value = resp.into_json().ok()?;
+    body.get("tag_name")?.as_str().map(|s| s.to_string())
 }
 
 /// Open a folder in the OS file manager (Explorer on Windows, xdg-open elsewhere).
@@ -6089,6 +6159,16 @@ mod tests {
         ]), |ui| app.draw_queue_panel(ui));
         let order: Vec<PathBuf> = app.queue.lock().unwrap().iter().map(|it| it.input_path.clone()).collect();
         assert_eq!(order, vec![p1, p0], "releasing on the other row must swap the order");
+    }
+
+    #[test]
+    fn version_is_newer_compares_dotted_versions() {
+        assert!(version_is_newer("v0.99.4", "0.99.3"));
+        assert!(version_is_newer("v0.100.0", "0.99.3"));
+        assert!(version_is_newer("1.0", "0.99.3"));
+        assert!(!version_is_newer("v0.99.3", "0.99.3"));
+        assert!(!version_is_newer("v0.99.2", "0.99.3"));
+        assert!(!version_is_newer("v0.99", "0.99.0"));
     }
 
     #[test]
