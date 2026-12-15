@@ -389,9 +389,9 @@ fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_mode
         None => String::new(),
     };
     let pix = if ten_bit { "yuv420p10le" } else { "yuv420p" };
-    let ref_y4m = format!("vmaf_{seq}_ref.y4m");
-    let enc_y4m = format!("vmaf_{seq}_enc.y4m");
-    let out_json = format!("vmaf_{seq}.json");
+    let ref_y4m = format!("vmaf_{}_{}_ref.y4m", std::process::id(), seq);
+    let enc_y4m = format!("vmaf_{}_{}_enc.y4m", std::process::id(), seq);
+    let out_json = format!("vmaf_{}_{}.json", std::process::id(), seq);
     let ff: String = embed::ffmpeg_path().to_string_lossy().into();
     for (src, dst) in [(ref_path, ref_y4m.as_str()), (encoded, enc_y4m.as_str())] {
         let cmd = vec![

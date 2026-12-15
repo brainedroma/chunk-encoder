@@ -140,9 +140,13 @@ impl WorkDir {
 }
 /// Create the job's temp working folder next to the output file:
 /// <output_parent>/.av1_work_<output_stem>/; kept across runs so chunks can be resumed.
-fn new_workdir(output: &str) -> WorkDir {
+fn new_workdir(output: &str, log: &crate::ffmpeg::CmdLog) -> WorkDir {
     let d = embed::job_tmp_dir(Path::new(output));
-    fs::create_dir_all(&d).ok();
+    // A swallowed create_dir_all error turned into a generic spawn failure far away;
+    // surface it here where the cause is still obvious.
+    if let Err(e) = fs::create_dir_all(&d) {
+        crate::ffmpeg::log_warning(log, format!("[WORK] could not create working dir {}: {e}", d.display()));
+    }
     WorkDir { path: d }
 }
 
@@ -200,11 +204,14 @@ impl JobState {
     }
 
     /// Atomically persist this state to `<wd>/state.json` (write tmp, then rename over the target).
-    pub fn save(wd: &Path, state: &Self) {
+    pub fn save(wd: &Path, state: &Self, log: Option<&crate::ffmpeg::CmdLog>) {
         let tmp = wd.join("state.json.tmp");
         if let Ok(json) = serde_json::to_string_pretty(state) {
-            let _ = fs::write(&tmp, json);
-            let _ = fs::rename(&tmp, wd.join("state.json"));
+            let renamed = fs::write(&tmp, json).and_then(|()| fs::rename(&tmp, wd.join("state.json")));
+            if renamed.is_err()
+                && let Some(log) = log {
+                crate::ffmpeg::log_warning(log, format!("[STATE] could not persist state.json in {} - a resume will recompute", wd.display()));
+            }
         }
     }
 }
@@ -243,10 +250,10 @@ fn clean_orphan_files(wd: &Path) {
 
 /// Record a verified chunk in the shared job-state ledger and persist it atomically so the next run
 /// can resume instantly (zero recompute).
-fn record_chunk(job_state: &Arc<Mutex<JobState>>, wd: &Path, idx: usize, file_size: u64, frames: usize, mean_score: f64, p5_score: f64, crf: f64, grain_level: u32) {
-    let mut st = job_state.lock().unwrap();
+fn record_chunk(job_state: &Arc<Mutex<JobState>>, wd: &Path, idx: usize, file_size: u64, frames: usize, mean_score: f64, p5_score: f64, crf: f64, grain_level: u32, log: &crate::ffmpeg::CmdLog) {
+    let mut st = job_state.lock().unwrap_or_else(|e| e.into_inner());
     st.completed_chunks.insert(idx, VerifiedChunk { file_size, frames, mean_score, p5_score, crf, grain_level });
-    JobState::save(wd, &st);
+    JobState::save(wd, &st, Some(log));
 }
 
 /// Query the decoded packet/frame count of a cached chunk via ffprobe. Returns None when the file
@@ -1338,7 +1345,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
 /// Encode an explicit list of ChunkRanges in parallel with per-chunk verification and closed-loop
 /// retry, then join via concat demuxer and remux with the source's non-video streams into `output`.
     pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, vmaf_model: Option<&str>, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String], lookback_s: f64, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection, audio_src: &str, bd_root: Option<&std::path::Path>, tracks: Option<&crate::tracks::ResolvedTracks>) -> ChunkRunResult {
-    let wd_owner = new_workdir(output);
+    let wd_owner = new_workdir(output, log);
     let wd = wd_owner.path.clone();
     let n = ranges.len();
     if n == 0 {
@@ -1393,7 +1400,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                 }
             }
         }
-        JobState::save(&wd, &current_state);
+        JobState::save(&wd, &current_state, Some(log));
     }
     // Shared, mutable job-state ledger (completed_chunks) that the workers update as they verify
     // chunks, so resume is instant. An Arc lets every worker read + write the same copy.
@@ -1567,7 +1574,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                         if let Ok(mm) = fs::metadata(&canonical) {
                                             let mean = best_score.as_ref().map(|s| s.mean).unwrap_or(0.0);
                                             let p5 = best_score.as_ref().map(|s| s.p5).unwrap_or(0.0);
-                                            record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, r.crf as f64, grain);
+                                            record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, r.crf as f64, grain, log);
                                         }
                                         crf_history.record(r.crf as f64);
                                     }
@@ -1741,7 +1748,7 @@ Ok(sc) => {
                             && let Ok(mm) = fs::metadata(&canonical) {
                                 let mean = best_score.as_ref().map(|s| s.mean).unwrap_or(0.0);
                                 let p5 = best_score.as_ref().map(|s| s.p5).unwrap_or(0.0);
-                                record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, best_crf, grain);
+                                record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, best_crf, grain, log);
                             }
                     }
                     // Warn when we had to settle for best-effort without fully meeting quality + bitrate floor.
@@ -2255,6 +2262,11 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
     let fps = crate::ffmpeg::probe_stream_info(input, log, cancelled, registry)
         .map(|s| (s.fps_num, s.fps_den))
         .filter(|(n, d)| *n > 0 && *d > 0);
+    if fps.is_none() {
+        // Without the fps grid the concat millisecond timestamps stay quantized and
+        // pts-synced consumers (whole-file VMAF, some players) can mispair frames.
+        crate::ffmpeg::log_warning(log, "[REMUX] source fps probe failed - timestamps stay on the concat millisecond grid; whole-file VMAF may mispair frames".to_string());
+    }
 
     for (ci, maps) in candidates.iter().enumerate() {
         let ext_inputs = ci == 0 && (!ext_subs.is_empty() || !all_ext_audio.is_empty());
@@ -2275,7 +2287,7 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
 
 /// Encode the entire input at a CRF (no trim), then remux non-video streams into `output`.
 pub fn encode_whole_file(input: &str, audio_src: &str, output: &str, encoder: &str, crf: u32, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, preset_args: &[String], grain_level: u32, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection, bd_root: Option<&std::path::Path>, tracks: Option<&crate::tracks::ResolvedTracks>) -> bool {
-    let wd_owner = new_workdir(output);
+    let wd_owner = new_workdir(output, log);
     let wd = wd_owner.path.clone();
     let ff = embed::ffmpeg_path();
     let combined = wd.join("combined_video.mp4");
@@ -2327,7 +2339,9 @@ pub fn encode_whole_file(input: &str, audio_src: &str, output: &str, encoder: &s
         }
         // Persist the fingerprint so a future resume only reuses this cache when parameters match.
         if let Ok(json) = serde_json::to_string_pretty(&fingerprint) {
-            let _ = fs::write(wd.join("whole_state.json"), json);
+            if fs::write(wd.join("whole_state.json"), json).is_err() {
+                crate::ffmpeg::log_warning(log, "[WHOLE] could not persist whole_state.json - resume will re-encode the combined video".to_string());
+            }
         }
     } else {
         crate::ffmpeg::log_push(log, format!("[WHOLE] Resuming from cached combined video ({} bytes)", cache_len));
@@ -2639,7 +2653,7 @@ use std::sync::{Arc, Mutex};
         use std::fs;
         let input = fixture_input();
         assert!(std::path::Path::new(&input).exists(), "short test source missing");
-        let wd_owner = super::new_workdir(&fixture_output("_repro_out.mp4"));
+        let wd_owner = super::new_workdir(&fixture_output("_repro_out.mp4"), &crate::ffmpeg::CmdLog::default());
         let wd = wd_owner.path.clone();
         let refp = wd.join("ref_repro_0.mp4");
         let encp = wd.join("enc_repro_0.mp4");
@@ -2879,7 +2893,7 @@ use std::sync::{Arc, Mutex};
             let frames = r.end_idx.saturating_sub(r.start_idx);
             state.completed_chunks.insert(i, super::VerifiedChunk { file_size: size, frames, mean_score: 91.5, p5_score: 70.0, crf: r.crf as f64, grain_level: 0 });
         }
-        super::JobState::save(&wd, &state);
+        super::JobState::save(&wd, &state, None);
 
         // Second run must take the instant-resume path for every chunk (no reference extraction, no
         // VMAF verification) and produce valid output.
@@ -3002,7 +3016,7 @@ use std::sync::{Arc, Mutex};
             let frames = r.end_idx.saturating_sub(r.start_idx);
             state.completed_chunks.insert(i, super::VerifiedChunk { file_size: size, frames, mean_score: 0.0, p5_score: 0.0, crf: r.crf as f64, grain_level: 4 });
         }
-        super::JobState::save(&wd, &state);
+        super::JobState::save(&wd, &state, None);
 
         // Resume run with the same fixed grain level: every legacy-0.0 chunk must be re-verified and
         // re-persisted with a real score.
@@ -3154,6 +3168,16 @@ use std::sync::{Arc, Mutex};
         let igndts = joined.find("+igndts").expect("+igndts present");
         let f_concat = joined.find("-f concat").expect("-f concat present");
         assert!(igndts < f_concat, "+igndts must precede -f concat: {}", joined);
+    }
+
+    #[test]
+    fn remux_args_setts_restamp_present_only_when_fps_known() {
+        let ff = std::path::PathBuf::from("ffmpeg");
+        let combined = std::path::PathBuf::from("combined_video.mkv");
+        let mk = |fps: Option<(u32, u32)>| super::remux_args(&ff, &combined, "input.mp4", &[], "mp4", &crate::ffmpeg::HdrMetadata::default(), "out.mp4", "copy", 0, &[], None, false, &crate::stereo3d::Detection::off(), &[], &[], fps);
+        let joined = mk(Some((24, 1))).join(" ");
+        assert!(joined.contains("setts=pts=round(PTS):time_base=1/24:prescale=true"), "setts re-stamp missing: {}", joined);
+        assert!(!mk(None).join(" ").contains("setts="), "setts must be absent when the fps probe failed");
     }
 
     #[test]

@@ -760,7 +760,9 @@ fn save_settings(p: &SavedPrefs) {
         "track_filter": serde_json::to_value(&p.track_filter).unwrap_or(serde_json::Value::Null),
         "last_folder": p.last_folder,
     });
-    let _ = write_text_atomic(&path, &serde_json::to_string_pretty(&json).unwrap_or_default());
+    if let Err(e) = write_text_atomic(&path, &serde_json::to_string_pretty(&json).unwrap_or_default()) {
+        eprintln!("settings save failed ({}): {e}", path.display());
+    }
 }
 
 /// Compute the output path for a queued item: under the batch output directory in a subfolder
@@ -884,7 +886,10 @@ fn save_queue_state(items: &[QueueItem]) {
             .collect::<Vec<_>>(),
     )
     .unwrap_or_default();
-    let _ = write_text_atomic(&embed::exe_dir().join("queue_state.json"), &json);
+    let qpath = embed::exe_dir().join("queue_state.json");
+    if let Err(e) = write_text_atomic(&qpath, &json) {
+        eprintln!("queue save failed ({}): {e}", qpath.display());
+    }
 }
 
 /// Load the persisted queue (if any) and restore it as Pending items.
@@ -4002,11 +4007,11 @@ impl ChunkEncoderApp {
         // present when the startup check found a newer release.
         if let Some(tag) = self.update_tag.clone() {
             let label = format!("New version {tag} available");
-            let mut notice = egui::Ui::new(s.ctx().clone(), s.id().with("update_notice"), egui::UiBuilder::new().max_rect(grid_resp.response.rect));
+            let notice = egui::Ui::new(s.ctx().clone(), s.scope_id().with("update_notice"), egui::UiBuilder::new().max_rect(grid_resp.response.rect));
             let galley = egui::WidgetText::from(RichText::new(&label))
                 .into_galley(&notice, None, f32::INFINITY, egui::FontSelection::default());
             let rect = egui::Rect::from_center_size(grid_resp.response.rect.center(), galley.size());
-            let resp = notice.interact(rect, s.id().with("update_notice_click"), egui::Sense::click());
+            let resp = notice.interact(rect, s.scope_id().with("update_notice_click"), egui::Sense::click());
             if resp.clicked() {
                 open_url("https://github.com/brainedroma/chunk-encoder/releases");
             }
@@ -4171,30 +4176,6 @@ impl ChunkEncoderApp {
                         }
                     });
             });
-    }
-
-    #[allow(dead_code)]
-    fn draw_results(&self, s: &mut Ui, r: &EngineResult) {
-        s.horizontal(|h| { h.add_space(4.0); h.heading(RichText::new("Analysis results").strong()); });
-        if let Some(err) = &r.error {
-            s.label(RichText::new(format!("ERROR: {}", err)).monospace().color(Color32::from_rgb(235, 90, 90)));
-        }
-        s.label(format!("Encoder: {}   Quality: {}={:.2} (p5 {:.2})", r.encoder, r.quality.metric, r.quality.mean, r.quality.percentile5));
-        s.label(format!("Requested {}.1 kb/s -> Actual {}.1 kb/s", (r.final_requested_bps / 1000.0) as i64, (r.final_actual_bps / 1000.0) as i64));
-        s.label(format!("Passes: {} | Output: {}", r.num_passes, r.output));
-        for p in &r.passes {
-            let ok = if p.accepted { "OK" } else { "retry" };
-            s.label(format!("[{}] pass {} crf {:.0} score mean={:.3} p5={:.3}", p.pass, ok, p.crf, p.score_mean, p.score_p5));
-        }
-        if !r.distribution.is_empty() {
-            s.horizontal(|h| { h.label(format!("Scenes ({})", r.distribution.len())); h.add_space(2.0); });
-            for (i, d) in r.distribution.iter().enumerate() {
-                s.label(format!("[{}] scene {}-{}s bit={:.0}kb/s size={}B", i + 1, d.start as u32, d.end as u32, (d.bitrate_bps / 1000.0), d.size_bytes));
-            }
-        }
-        if let Some(src) = &r.source {
-            s.label(format!("Source: {:.2}s @ {:.0}kb/s {}", src.duration, (src.avg_bitrate_bps / 1000.0), format!("{}x{}", src.width, src.height)));
-        }
     }
 }
 

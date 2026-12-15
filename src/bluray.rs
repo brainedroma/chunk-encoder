@@ -769,7 +769,10 @@ pub fn extract_playlist(
         ));
         extract_from_clips(root, &sel, &work, chapters.as_deref(), log, cancelled, registry)?;
     }
-    if !std::fs::metadata(&work).map(|m| m.len()).unwrap_or(0) > 0 && !std::fs::metadata(&work).is_ok() {
+    // (!len > 0) parsed as a bitwise NOT of the u64 and was only correct by accident via
+    // the second clause; an empty working file must fail the extraction like a missing one.
+    let work_len = std::fs::metadata(&work).map(|m| m.len()).unwrap_or(0);
+    if work_len == 0 {
         return Err(format!("Blu-ray extraction produced no working file at {}", work.display()));
     }
     if let Some(c) = cancelled

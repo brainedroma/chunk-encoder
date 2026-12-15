@@ -73,42 +73,6 @@ pub fn get_video_packets(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Op
     pkts
 }
 
-/// Compute per-scene bitrate distribution. Scenes from scene detection; bitrates from packet data.
-#[allow(dead_code)]
-pub fn analyze_bitrate_distribution(input: &str, log: &crate::ffmpeg::CmdLog) -> Vec<Segment> {
-    // 1. Overall duration (for the last segment's end).
-    let dur = crate::ffmpeg::probe_stream_info(input, log, None, None).map(|s| s.duration).unwrap_or(0.0);
-    if dur <= 0.0 { return vec![]; }
-
-    // 2. Scene boundaries.
-    let scenes = detect_scenes(input);
-
-    // 3. Build segment boundaries: [0, s1, s2, ..., duration]
-    let mut bounds = Vec::new();
-    bounds.push(0.0);
-    for s in &scenes {
-        if *s > dur * 0.98 { continue; } // ignore boundary too close to end
-        bounds.push(*s);
-    }
-    bounds.push(dur);
-    if bounds.len() < 2 { return vec![]; }
-
-    // 4. Packet data for accurate per-segment bitrates.
-    let pkts = get_video_packets(input, log, None, None);
-
-    let mut segments = Vec::new();
-    for i in 0..bounds.len().saturating_sub(1) {
-        let start = bounds[i];
-        let end = bounds[i + 1];
-        let dur_seg = (end - start).max(0.0);
-        // Sum packet sizes within [start, end)
-        let size: u64 = pkts.iter().filter(|(pt, _)| pt >= &start && pt < &end).map(|(_, sz)| *sz).sum();
-        let bitrate_bps = if dur_seg > 0.0 { (size as f64 * 8.0) / dur_seg } else { 0.0 };
-        segments.push(Segment { start, end, duration: dur_seg, size_bytes: size, bitrate_bps });
-    }
-    segments
-}
-
 /// A simple summary of the distribution for display (min/max/avg).
 pub struct DistributionSummary {
     pub min_bitrate_bps: f64,

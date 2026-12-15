@@ -28,11 +28,13 @@ fn out_dir_bin() -> PathBuf {
 
 /// Find an executable by name on the system PATH (with or without the .exe extension).
 fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?.to_string_lossy().into_owned();
-    for dir in path.split(std::path::MAIN_SEPARATOR) {
-        if dir.is_empty() { continue; }
+    // split_paths honours the platform separator (';' on Windows, ':' on Unix); splitting
+    // on MAIN_SEPARATOR ('\' on Windows) made every PATH entry unresolvable, so the
+    // system-ffmpeg fallback never fired.
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
         for cand in [name, format!("{}{}", name, ".exe").as_str()] {
-            let p = Path::new(&dir).join(cand);
+            let p = dir.join(cand);
             if p.is_file() { return Some(p); }
         }
     }
@@ -95,10 +97,4 @@ pub fn job_tmp_dir(output: &Path) -> PathBuf {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "video".to_string());
     parent.join(format!(".av1_work_{stem}"))
-}
-
-/// Build a full command-args slice for an executable path.
-#[allow(dead_code)]
-pub fn cmd(args: &[PathBuf]) -> Vec<String> {
-    args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
 }

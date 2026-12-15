@@ -163,7 +163,7 @@ See `vendor/README.md` for decoder resolution order and licenses.
 | `vendor/` | Bundled runtime binaries (FFmpeg, Netflix VMAF CLI + model JSONs), the JM decoder builder and the bundled licenses (see `vendor/README.md`) |
 | `make_manual.py` | Generates the versioned PDF manuals (IT + EN) |
 | `bench_charts.py` | Regenerates the benchmark charts used in the manuals |
-| `package.ps1` / `package.sh` | Release packaging (Windows + Linux zips) |
+| `package.ps1` | Release packaging (Windows + Linux zips; Linux build via WSL) |
 | `CHANGELOG.md` | Version history |
 
 ## License

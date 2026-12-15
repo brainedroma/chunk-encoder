@@ -192,9 +192,6 @@ impl LiveProgress {
         self.started_at.map_or(0.0, |t| t.elapsed().as_secs_f64())
     }
 
-    #[allow(dead_code)]
-    pub fn eta_secs(&self) -> f64 { self.eta_secs }
-
     /// Record one more chunk as complete (called only when its final accepted attempt is done)
     /// and recompute ETA from remaining work.
     pub fn advance(&mut self) {
