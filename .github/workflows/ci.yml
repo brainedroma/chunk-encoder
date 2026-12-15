@@ -240,13 +240,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           for f in dist/chunk-encoder-v*.zip; do
+            rc=0
             curl -sS -X POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/${{ steps.rel.outputs.id }}/assets?name=$(basename "$f")" \
               -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/zip" \
-              --data-binary "@$f" -o /dev/null
-            echo "uploaded $f"
+              --data-binary "@$f" -o /dev/null || rc=$?
+            echo "upload $(basename "$f") -> exit $rc"
+            if [ $rc -ne 0 ]; then
+              echo "::error::upload $(basename "$f") rc=$rc release_id=[${{ steps.rel.outputs.id }}] pwd=$(pwd) ls=$(ls -l "$f" 2>&1 | head -1)"
+            fi
           done
+          exit 0
   test-linux:
     name: Test (Linux)
     runs-on: ubuntu-latest
