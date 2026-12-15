@@ -173,6 +173,9 @@ jobs:
         with:
           pattern: chunk-encoder-*
           path: dist/
+          # Without this, each artifact lands in dist/<artifact-name>/ and the
+          # release step's flat globs match nothing.
+          merge-multiple: true
 
       - name: Checkout
         uses: actions/checkout@v7
