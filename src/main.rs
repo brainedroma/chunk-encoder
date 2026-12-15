@@ -1075,7 +1075,7 @@ fn custom_visuals(dark: bool) -> egui::Visuals {
     v
 }
 
-/// Screenshot mode: capture the window's full rect to `path` as a PNG (BitBlt + GetDIBits,
+/// Screenshot mode: capture the window's full rect to `path` as a PNG (PrintWindow + GetDIBits,
 /// no extra runtime dependencies) and exit. Only used by the CHUNKENCODER_SHOT hook.
 #[cfg(windows)]
 mod shot_capture {
@@ -1126,10 +1126,6 @@ mod shot_capture {
         pub fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
         pub fn CreateCompatibleBitmap(hdc: *mut c_void, w: i32, h: i32) -> *mut c_void;
         pub fn SelectObject(hdc: *mut c_void, o: *mut c_void) -> *mut c_void;
-        pub fn BitBlt(
-            d: *mut c_void, x: i32, y: i32, w: i32, h: i32,
-            s: *mut c_void, sx: i32, sy: i32, rop: u32,
-        ) -> i32;
         pub fn GetDIBits(
             hdc: *mut c_void, bmp: *mut c_void, start: u32, lines: u32,
             bits: *mut u8, bmi: *mut BITMAPINFOHEADER, usage: u32,
@@ -6095,6 +6091,7 @@ mod tests {
         assert_eq!(order, vec![p1, p0], "releasing on the other row must swap the order");
     }
 
+    #[test]
     fn queue_append_filters_video_extensions_and_dedupes() {
         let mut app = test_app();
         let p_mp4 = fixture_output("tA.mp4");
