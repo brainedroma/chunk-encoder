@@ -22,6 +22,9 @@ All entries below are reconstructed from git history (one release per commit, ta
 ### CI
 - New Linux test job (FFmpeg-Builds `linux64-gpl` static tarball into `vendor/`): the Linux zip is now built and tested on every push, not only locally via WSL.
 
+### Linux packaging
+- The Linux zip ships `chunk-encoder.desktop`, `icon.png` and `install-linux.sh`: running `sh install-linux.sh` from the extracted folder (optional) registers ChunkEncoder in the system application menu with its icon under `~/.local/share/` only. An ELF carries no icon resource of its own, so the launcher entry is the supported way to get the icon in the desktop/menu; the binary and its in-window/taskbar icon work without the script.
+
 ## v0.99.3 (2026-12-14)
 
 ### Quality measurement: Netflix VMAF CLI v3.2.1 with external models
