@@ -20,8 +20,7 @@ pub struct Encoder {
     pub name: &'static str,   // ffmpeg encoder id used in -c:v
     pub kind: EncKind,
     pub label: &'static str,  // human readable display name
-    #[allow(dead_code)]
-    pub desc: &'static str,   // short description shown next to each menu item
+    pub desc: &'static str,   // short description shown in the encoder combo tooltip
 }
 
 /// Get the encoder catalog (software fast first, then GPU options). libsvtav1 is preferred default.

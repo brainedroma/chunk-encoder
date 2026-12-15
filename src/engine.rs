@@ -25,12 +25,10 @@ pub struct EngineResult {
     pub final_actual_bps: f64,
     pub quality: QualityMetrics,
     pub num_passes: u32,
-    pub passes: Vec<PassRecord>,
     pub report_path: PathBuf,
     pub error: Option<String>,
     /// Per-scene initial CRF used by the accepted run (aligned with `distribution`).
     #[allow(dead_code)]
-    pub scene_crf: Vec<u32>,
     /// Human-readable encoder speed tier label applied to the accepted run.
     pub preset: String,
     /// Whether ten-bit encoding was requested for this run.
@@ -61,17 +59,6 @@ pub struct EngineResult {
     pub external_audio: Vec<String>,
     /// Human-readable 3D stereoscopy detection/applied label (e.g. "SBS (Half-SBS, ...)").
     pub stereo_3d: String,
-}
-
-/// Per-chunk record for the live log / report.
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub struct PassRecord {
-    pub pass: u32,
-    pub crf: u32,
-    pub score_mean: f64,  // 0..100
-    pub score_p5: f64,    // worst-case 5th percentile, 0..100
-    pub accepted: bool,
 }
 
 /// Run the full analysis + encoding workflow. Returns a result (with error field on failure).
@@ -126,10 +113,8 @@ pub fn run_workflow(
                     final_actual_bps: 0.0,
                     quality: QualityMetrics { metric: backend.to_string(), mean: 0.0, percentile5: 0.0 },
                     num_passes: 0,
-                    passes: vec![],
                     report_path: std::path::PathBuf::new(),
                     error: Some(e),
-                    scene_crf: vec![],
                     preset: crate::config::preset_label(preset_idx).to_string(),
                     ten_bit,
                     film_grain_mode,
@@ -329,10 +314,8 @@ pub fn run_workflow(
             final_actual_bps: 0.0,
             quality: QualityMetrics { metric: backend.to_string(), mean: 0.0, percentile5: 0.0 },
             num_passes: 0,
-            passes: vec![],
             report_path: std::path::PathBuf::new(),
             error: Some(e.clone()),
-            scene_crf: vec![],
             preset: crate::config::preset_label(preset_idx).to_string(),
             ten_bit,
             film_grain_mode,
@@ -434,8 +417,7 @@ pub fn run_workflow(
 
     let metric_name = backend.to_string();
     let mut quality = QualityMetrics { metric: metric_name.clone(), mean: 0.0, percentile5: 0.0 };
-    let mut passes: Vec<PassRecord> = Vec::new();
-    let mut scene_crf: Vec<u32> = Vec::new();
+    let mut n_passes: u32 = 0;
     let mut ok_passes = 0usize;
     let mut chunks: Vec<crate::chunk_encode::ChunkOutcome> = Vec::new();
 
@@ -447,7 +429,6 @@ pub fn run_workflow(
             p.start();
         }
         let crf = chunk_encode::quality_to_crf(target_quality);
-        scene_crf.push(crf);
         crate::ffmpeg::log_push(log, "[PHASE] Encoding entire file".to_string());
         { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding entire file".into(); }
         let ok = chunk_encode::encode_whole_file(&video_input, input, output, &encoder, crf, log, cancelled, registry, ten_bit, &hdr, &preset_args, 0, audio_codec, audio_bitrate, &stereo, bd_root.as_deref(), resolved_tracks.as_ref());
@@ -470,7 +451,7 @@ pub fn run_workflow(
             crate::ffmpeg::log_push(log, "[VERIFY] whole-file encode failed".to_string());
         }
           { let mut p = progress.lock().unwrap(); p.advance(); }
-         passes.push(PassRecord { pass: 1, crf, score_mean: quality.mean, score_p5: quality.percentile5, accepted: ok });
+         n_passes += 1;
           // Degraded (whole-file) run: record a single synthetic chunk outcome so the report's
           // bitrate distribution and CRF/grain stats include the whole-file output.
           chunks.push(crate::chunk_encode::ChunkOutcome {
@@ -492,7 +473,6 @@ pub fn run_workflow(
               .zip(scene_crfs.iter())
                .map(|(sc, crf)| chunk_encode::ChunkRange { start_idx: sc.start_idx, end_idx: sc.end_idx, crf: *crf, duration_s: sc.duration_s, grain_level: 0, start_s: sc.start_s })
               .collect();
-         scene_crf = scene_crfs.clone();
 
          crate::ffmpeg::log_push(log, "[PHASE] Encoding & checking scenes".to_string());
          { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding & checking scenes".into(); }
@@ -514,7 +494,7 @@ pub fn run_workflow(
             let sp5 = match sc { Some(s) => s.p5, None => 0.0 };
             let thr = crate::quality::metric_threshold(backend, target_quality);
             let acc = film_grain_mode.is_on() || (smean >= thr && sp5 >= thr);
-            passes.push(PassRecord { pass: i as u32 + 1, crf: ranges[i].crf, score_mean: smean, score_p5: sp5, accepted: acc });
+            n_passes += 1;
         }
     }
 
@@ -636,11 +616,9 @@ pub fn run_workflow(
         final_requested_bps: target_quality,
         final_actual_bps: actual_bps,
         quality,
-        num_passes: passes.len() as u32,
-        passes: vec![],
+        num_passes: n_passes,
         report_path: PathBuf::new(),
         error: hard_error,
-        scene_crf,
         preset: crate::config::preset_label(preset_idx).to_string(),
         ten_bit,
         film_grain_mode,
@@ -657,7 +635,6 @@ pub fn run_workflow(
         external_audio,
         stereo_3d: stereo.label(),
     };
-    result.passes = passes;
 
     // Report path: next to output, same filename minus extension + "_report.txt".
     let out_p = std::path::PathBuf::from(output);

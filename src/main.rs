@@ -2875,8 +2875,9 @@ impl ChunkEncoderApp {
                                             }
                                         })
                                         .on_hover_text(format!(
-                                            "Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient. Entries marked '(not detected)' are missing from this ffmpeg build.\nSelected: {}",
-                                            encoder_entry_label(encs[self.encoder_idx].label, enc_detected[self.encoder_idx])
+                                            "Video encoder. SVT-AV1 is the software reference encoder; hardware encoders (NVENC, QSV, AMF, ...) are faster but less efficient. Entries marked '(not detected)' are missing from this ffmpeg build.\nSelected: {}\n{}",
+                                            encoder_entry_label(encs[self.encoder_idx].label, enc_detected[self.encoder_idx]),
+                                            encs[self.encoder_idx].desc
                                         ));
                                 });
                                 // Row 1, cell 2: Workers.

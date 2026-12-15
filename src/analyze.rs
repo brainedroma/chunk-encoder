@@ -48,28 +48,28 @@ fn detect_scenes(input: &str) -> Vec<f64> {
     times
 }
 
-/// Get all video packets (pts_time + size) via ffprobe -show_packets.
+/// Get all video packets (pts_time + size) via ffprobe -show_packets in csv form.
+/// csv instead of json: the json value tree of a multi-hour 4K source costs hundreds of
+/// MB of small allocations before any parsing; csv lines parse into the same Vec at a
+/// fraction of that (the line text itself is ~3x smaller than the json text).
 pub fn get_video_packets(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Vec<(f64, u64)> {
     let ff = crate::embed::ffprobe_path();
     let args: Vec<String> = vec![
         ff.to_string_lossy().to_string(), "-v".into(), "error".into(),
         "-select_streams".into(), "v:0".into(),
-        "-show_packets".into(), "-of".into(), "json".into(), input.into(),
+        "-show_entries".into(), "packet=pts_time,size".into(), "-of".into(), "csv=p=0".into(), input.into(),
     ];
     let (ok, out, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
     if !ok { return vec![]; }
-    // ffprobe -show_packets JSON: "packets" array; pts_time and size are quoted strings.
-    let mut pkts = Vec::new();
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out)
-        && let Some(packets) = v.get("packets").and_then(|p| p.as_array()) {
-            for pkt in packets {
-                let pts = pkt.get("pts_time").and_then(|t| t.as_str()).and_then(|s| s.parse::<f64>().ok());
-                let sz = pkt.get("size").and_then(|t| t.as_str()).and_then(|s| s.parse::<u64>().ok());
-                if let (Some(pt), Some(sz)) = (pts, sz) {
-                    pkts.push((pt, sz));
-                }
-            }
+    let mut pkts = Vec::with_capacity(out.len() / 24);
+    for line in out.lines() {
+        let mut fields = line.split(',');
+        let pts = fields.next().and_then(|s| s.parse::<f64>().ok());
+        let sz = fields.next().and_then(|s| s.parse::<u64>().ok());
+        if let (Some(pt), Some(sz)) = (pts, sz) {
+            pkts.push((pt, sz));
         }
+    }
     pkts
 }
 

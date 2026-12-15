@@ -863,7 +863,15 @@ fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_sta
         });
         if trusted { continue; }
         let ref_path = wd.join(format!("ref_{idx}.mp4"));
-        if fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024 { continue; }
+        // An existing ref is trusted only when it holds exactly the chunk's frame range:
+        // a clip truncated by a Cancel (> 1 KB but short) would otherwise be reused and
+        // waste the whole retry loop on misaligned VMAF scores.
+        if fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024 {
+            let ref_frames = probe_chunk_frame_count(&ref_path, log).unwrap_or(0);
+            if ref_frames == expected_frames { continue; }
+            crate::ffmpeg::log_push(log, format!("[PHASE] stale reference for chunk {idx} ({ref_frames}/{expected_frames} frames) — re-extracting"));
+            let _ = fs::remove_file(&ref_path);
+        }
         if expected_frames > 0 { pending.push(idx); }
     }
     let total = pending.len();
@@ -1591,11 +1599,15 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     if best_enc.is_none() {
                         // Reference segment must exist before the first verification.
                         let _have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024 || extract_reference(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), ref_path.clone(), log, cancelled, registry, threads_per_worker, lookback_s);
-                        // Fallback: if the fast two-stage seek produced an empty/corrupt reference (0 frames), re-extract it with
-                        // exact frame-accurate decoding so the encode starts from a correctly-aligned reference.
-                        if probe_chunk_frame_count(&ref_path, log).unwrap_or(0) == 0 {
-                            if extract_reference_exact_seek(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), ref_path.clone(), log, cancelled, registry, threads_per_worker) {
-                                crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] empty reference suspected PTS misalignment -> re-extracting ref with exact seek"));
+                        // Fallback: if the fast two-stage seek produced an empty or truncated
+                        // reference (frame count != the chunk's range, e.g. killed mid-extraction
+                        // by Cancel), re-extract it with exact frame-accurate decoding so the
+                        // encode starts from a correctly-aligned reference.
+                        let expected_ref_frames = r.end_idx.saturating_sub(r.start_idx);
+                        let ref_frames = probe_chunk_frame_count(&ref_path, log).unwrap_or(0);
+                        if ref_frames != expected_ref_frames {
+                            if extract_reference_exact_seek(input, r.start_s, expected_ref_frames, ref_path.clone(), log, cancelled, registry, threads_per_worker) {
+                                crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] reference misaligned/truncated ({ref_frames}/{expected_ref_frames} frames) -> re-extracting ref with exact seek"));
                             }
                             ref_exact_seek_done = true;
                         }
@@ -3352,9 +3364,12 @@ use std::sync::{Arc, Mutex};
         // Chunk 0 is trusted: its on-disk file size matches the state.json record.
         let chunk0 = base.join("chunk_0.mp4");
         std::fs::write(&chunk0, vec![0u8; 2000]).unwrap();
-        // Chunk 1 has an existing reference clip (> 1 KB) and must be reused as-is.
+        let log: crate::ffmpeg::CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
+        // Chunk 1 has an existing reference clip with the full frame range and must be
+        // reused as-is (the frame-count validation accepts it without re-extraction).
         let ref1 = base.join("ref_1.mp4");
-        std::fs::write(&ref1, vec![1u8; 3000]).unwrap();
+        assert!(super::extract_reference(&fixture_input(), 1.0, 10, ref1.clone(), &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S), "fixture must yield chunk 1's reference");
+        let ref1_bytes = std::fs::read(&ref1).unwrap();
 
         let ranges = vec![
             ChunkRange { start_idx: 0, end_idx: 10, crf: 30, duration_s: 1.0, grain_level: 0, start_s: 0.0 },
@@ -3365,14 +3380,13 @@ use std::sync::{Arc, Mutex};
         let mut job_state = job_state;
         job_state.completed_chunks.insert(0, super::VerifiedChunk { file_size: 2000, frames: 10, mean_score: 90.0, p5_score: 80.0, crf: 30.0, grain_level: 0 });
         let job_state = Arc::new(Mutex::new(job_state));
-        let log: crate::ffmpeg::CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
 
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(3)));
         let extracted = super::pre_extract_references(&fixture_input(), &ranges, &base, &job_state, &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S, progress);
         assert_eq!(extracted, 1, "only chunk 2's reference should be newly extracted (got {extracted})");
         assert!(!base.join("ref_0.mp4").exists(), "trusted chunk 0 must not get a new reference");
         assert!(base.join("ref_1.mp4").exists(), "existing reference for chunk 1 must be reused");
-        assert_eq!(std::fs::read(&ref1).unwrap(), vec![1u8; 3000], "reused reference must stay unmodified");
+        assert_eq!(std::fs::read(&ref1).unwrap(), ref1_bytes, "reused reference must stay unmodified");
         assert!(base.join("ref_2.mp4").exists(), "chunk 2 reference must be extracted");
         let _ = std::fs::remove_dir_all(&base);
     }
