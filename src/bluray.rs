@@ -524,10 +524,18 @@ pub fn input_args(root: &Path, number: Option<u32>) -> Vec<String> {
 
 /// Output stem for a BD root: the root folder's name (`Movie_Name/` -> `Movie_Name`).
 pub fn output_stem(root: &Path) -> String {
-    root.file_name()
+    let name = root
+        .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Movie".to_string())
+        .unwrap_or_else(|| "Movie".to_string());
+    // Windows-style paths can reach this code on a Unix host (queue state or CLI args
+    // synced from Windows): backslashes are not separators there, so `file_name()`
+    // returns the whole string. Strip everything up to the last separator either way.
+    match name.rsplit(['/', '\\']).next() {
+        Some(tail) if !tail.is_empty() => tail.to_string(),
+        _ => name,
+    }
 }
 
 /// Format a duration as `HhMMmSSs` / `MmSSs` for logs and UI labels.
