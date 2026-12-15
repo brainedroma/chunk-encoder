@@ -96,8 +96,8 @@ jobs:
           curl -sSL -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$url"
           mkdir -p "$RUNNER_TEMP/ff"
           tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ff"
-          ff=$(find "$RUNNER_TEMP/ff" -maxdepth 2 -type f -name ffmpeg | head -1)
-          fp=$(find "$RUNNER_TEMP/ff" -maxdepth 2 -type f -name ffprobe | head -1)
+          ff=$(find "$RUNNER_TEMP/ff" -maxdepth 3 -type f -name ffmpeg | head -1)
+          fp=$(find "$RUNNER_TEMP/ff" -maxdepth 3 -type f -name ffprobe | head -1)
           [ -n "$ff" ] && [ -n "$fp" ] || { echo "ffmpeg/ffprobe not found in archive" >&2; exit 1; }
           cp "$ff" vendor/ffmpeg
           cp "$fp" vendor/ffprobe
