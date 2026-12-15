@@ -220,13 +220,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/chunk-encoder-v*.zip --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist/chunk-encoder-v*.zip \
-              --title "ChunkEncoder $GITHUB_REF_NAME" \
-              --notes-file body.md
+          set -uo pipefail
+          out=$(
+            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+              gh release upload "$GITHUB_REF_NAME" dist/chunk-encoder-v*.zip --clobber
+            else
+              gh release create "$GITHUB_REF_NAME" dist/chunk-encoder-v*.zip \
+                --title "ChunkEncoder $GITHUB_REF_NAME" \
+                --notes-file body.md
+            fi
+          ) 2>&1
+          rc=$?
+          echo "$out"
+          if [ $rc -ne 0 ]; then
+            echo "::error::release step rc=$rc :: $(echo "$out" | tail -8 | tr '\n' ' ')"
+            exit $rc
           fi
           gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'
   test-linux:
