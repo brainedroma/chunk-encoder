@@ -189,6 +189,12 @@ jobs:
           set -euo pipefail
           find dist -mindepth 2 -type f -name 'chunk-encoder-v*.zip' -exec mv -f {} dist/ \;
           ls -l dist/
+      # The job logs are not readable with the current PAT, so record where the zips
+      # actually landed as a warning annotation for the next diagnosis round.
+      - name: Record zip locations
+        run: |
+          found=$(find . -path ./.git -prune -o -type f -name 'chunk-encoder-v*.zip' -print | tr '\n' ' ')
+          echo "::warning title=zip-locations::found=[$found] dist_root=[$(ls dist 2>/dev/null | tr '\n' ' ')]"
 
       - name: Checkout
         uses: actions/checkout@v7
@@ -213,8 +219,8 @@ jobs:
           name: ChunkEncoder ${{ github.ref_name }}
           body_path: body.md
           files: |
-            dist/chunk-encoder-v*-windows.zip
-            dist/chunk-encoder-v*-linux.zip
+            **/chunk-encoder-v*-windows.zip
+            **/chunk-encoder-v*-linux.zip
           fail_on_unmatched_files: true
   test-linux:
     name: Test (Linux)
