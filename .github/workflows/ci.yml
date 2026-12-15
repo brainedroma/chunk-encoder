@@ -168,14 +168,19 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download packaged zips
+      # Explicit per-artifact downloads: download-artifact v8 with pattern +
+      # merge-multiple did NOT flatten into dist/ (release globs matched nothing),
+      # while a named download always puts the artifact contents at `path`.
+      - name: Download windows zip
         uses: actions/download-artifact@v8
         with:
-          pattern: chunk-encoder-*
-          path: dist/
-          # Without this, each artifact lands in dist/<artifact-name>/ and the
-          # release step's flat globs match nothing.
-          merge-multiple: true
+          name: chunk-encoder-windows
+          path: dist/win/
+      - name: Download linux zip
+        uses: actions/download-artifact@v8
+        with:
+          name: chunk-encoder-linux
+          path: dist/lin/
 
       - name: Checkout
         uses: actions/checkout@v7
@@ -200,8 +205,8 @@ jobs:
           name: ChunkEncoder ${{ github.ref_name }}
           body_path: body.md
           files: |
-            dist/chunk-encoder-v*-windows.zip
-            dist/chunk-encoder-v*-linux.zip
+            dist/win/chunk-encoder-v*-windows.zip
+            dist/lin/chunk-encoder-v*-linux.zip
           fail_on_unmatched_files: true
   test-linux:
     name: Test (Linux)
