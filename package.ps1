@@ -82,14 +82,16 @@ foreach ($dir in $stageDirs) {
 
 if ($WantWin) {
     Write-Host "=== [1/5] Building Windows release binary ..."
-    # Run the native build via Start-Process so its stdout does not surface as a
-    # terminating NativeCommandError under $ErrorActionPreference = "Stop".
-    $proc = Start-Process -FilePath "cargo" -ArgumentList "build", "--release", "--manifest-path", (Join-Path $Root "Cargo.toml") -Wait -NoNewWindow -PassThru
-    if ($proc.ExitCode -ne 0) { throw "cargo build failed (exit $($proc.ExitCode))" }
+    # Direct invocation: with $ErrorActionPreference = "Stop" cargo's stderr still flows to
+    # the console (no 2>&1 redirect), so no NativeCommandError is raised. The earlier
+    # Start-Process -Wait variant hung on the Windows runner after cargo printed its final
+    # line (job stuck ~1 h with no further output).
+    & cargo build --release --manifest-path (Join-Path $Root "Cargo.toml")
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
+    Write-Host "=== [1b/5] Making the in-place executable self-contained ..."
     $Exe = Join-Path $ReleaseDir "chunk-encoder.exe"
     if (-not (Test-Path $Exe)) { throw "Release binary not found: $Exe" }
-    # Make the in-place release executable self-contained as well:
-    # the runtime looks for the binaries in <exe_dir>\bin before falling back to PATH.
+    # The runtime looks for the binaries in <exe_dir>\bin before falling back to PATH.
     $ExeBinDir = Join-Path $ReleaseDir "bin"
     New-Item -ItemType Directory -Path $ExeBinDir -Force | Out-Null
     foreach ($name in @("ffmpeg.exe", "ffprobe.exe", "vmaf.exe")) {
@@ -99,6 +101,7 @@ if ($WantWin) {
     # External VMAF model files next to the CLI (src/quality.rs resolves bin/models/<name>.json).
     $ModelSrc = Join-Path $VendorDir "models"
     if (Test-Path $ModelSrc) { Copy-Item $ModelSrc (Join-Path $ExeBinDir "models") -Recurse -Force }
+    Write-Host "=== [1c/5] Windows binary staged in place ..."
 }
 
 if ($WantLinux) {
@@ -166,8 +169,8 @@ echo STAGED_OK
         # fall back to building here when it is missing (manual local runs on Linux).
         $native = Join-Path $ReleaseDir "chunk-encoder"
         if (-not (Test-Path $native)) {
-            $proc = Start-Process -FilePath "cargo" -ArgumentList "build", "--release", "--manifest-path", (Join-Path $Root "Cargo.toml") -Wait -NoNewWindow -PassThru
-            if ($proc.ExitCode -ne 0) { throw "cargo build failed (exit $($proc.ExitCode))" }
+            & cargo build --release --manifest-path (Join-Path $Root "Cargo.toml")
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
         }
         if (-not (Test-Path $native)) { throw "Linux release binary not found: $native" }
         Copy-Item $native $LinuxExe -Force
