@@ -212,16 +212,41 @@ jobs:
           open("body.md", "w", encoding="utf-8").write(body)
           PY
 
-      - name: Create release with both zips
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ChunkEncoder ${{ github.ref_name }}
-          body_path: body.md
-          files: |
-            **/chunk-encoder-v*-windows.zip
-            **/chunk-encoder-v*-linux.zip
-          fail_on_unmatched_files: true
+      # softprops/action-gh-release v3 kept reporting "does not match any files"
+      # even with the zips sitting exactly at dist/*.zip (proven by the
+      # zip-locations annotation), so the release is created and the assets
+      # uploaded with plain curl against the same API paths the manual
+      # releases used (uploads.github.com + the workflow token).
+      - name: Create release via API
+        id: rel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          body=$(python -c 'import json;print(json.dumps(open("body.md",encoding="utf-8").read()))')
+          id=$(curl -sS -X POST "https://api.github.com/repos/$GITHUB_REPOSITORY/releases" \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -d "{\"tag_name\":\"$GITHUB_REF_NAME\",\"name\":\"ChunkEncoder $GITHUB_REF_NAME\",\"body\":$body}" \
+            | python -c 'import json,sys;print(json.load(sys.stdin).get("id",""))')
+          if [ -z "$id" ]; then
+            id=$(curl -sS "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              | python -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+          fi
+          echo "release id: $id"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Upload zips to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for f in dist/chunk-encoder-v*.zip; do
+            curl -sS -X POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/${{ steps.rel.outputs.id }}/assets?name=$(basename "$f")" \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/zip" \
+              --data-binary "@$f" -o /dev/null
+            echo "uploaded $f"
+          done
   test-linux:
     name: Test (Linux)
     runs-on: ubuntu-latest
