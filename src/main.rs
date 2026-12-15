@@ -4382,12 +4382,33 @@ fn run_queue_worker(
     busy.store(false, Ordering::Relaxed);
 }
 
-/// Open a URL in the default browser (cmd start on Windows, xdg-open elsewhere).
+/// Open a URL in the default browser (ShellExecute on Windows with a browser-path
+/// fallback, xdg-open elsewhere).
 fn open_url(url: &str) {
     #[cfg(windows)]
     {
-        // explorer delegates http(s) URLs to the default browser; more reliable than cmd start.
-        let _ = std::process::Command::new("explorer").arg(url).status();
+        // ShellExecute honours the default-browser association. On machines where that
+        // association points at a missing executable it fails (<= 32) and the shell shows
+        // "Application not found", so fall back to well-known browser paths.
+        unsafe extern "system" {
+            fn ShellExecuteW(hwnd: *mut std::ffi::c_void, verb: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> i32;
+        }
+        let utf16: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let ok = unsafe { ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), utf16.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+        if ok > 32 {
+            return;
+        }
+        for cand in [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+        ] {
+            if std::path::Path::new(cand).exists() {
+                let _ = std::process::Command::new(cand).arg(url).status();
+                return;
+            }
+        }
     }
     #[cfg(not(windows))]
     {
