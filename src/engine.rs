@@ -489,13 +489,7 @@ pub fn run_workflow(
         let (agg_mean, agg_p5) = chunk_encode::aggregate_chunk_quality(&res.scores, &ranges);
         quality.mean = agg_mean;
         quality.percentile5 = agg_p5;
-        for (i, sc) in res.scores.iter().enumerate() {
-            let smean = match sc { Some(s) => s.mean, None => 0.0 };
-            let sp5 = match sc { Some(s) => s.p5, None => 0.0 };
-            let thr = crate::quality::metric_threshold(backend, target_quality);
-            let acc = film_grain_mode.is_on() || (smean >= thr && sp5 >= thr);
-            n_passes += 1;
-        }
+        n_passes += res.scores.len() as u32;
     }
 
     crate::ffmpeg::log_push(log, "[PHASE] Measuring final bitrate".to_string());

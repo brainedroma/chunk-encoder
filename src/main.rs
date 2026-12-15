@@ -1212,6 +1212,9 @@ fn capture_window_to_png(frame: &eframe::Frame, path: &std::path::Path) {
         shot_capture::SelectObject(mem, old);
         shot_capture::DeleteObject(bmp);
         shot_capture::DeleteDC(mem);
+        shot_capture::SelectObject(memw, oldw);
+        shot_capture::DeleteObject(bmpw);
+        shot_capture::DeleteDC(memw);
         shot_capture::ReleaseDC(hwnd, hdc);
         // GetDIBits yields BGRA; PNG wants RGBA.
         for px in buf.chunks_exact_mut(4) {

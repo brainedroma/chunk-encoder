@@ -108,7 +108,7 @@ jobs:
         run: pwsh -NoProfile -File package.ps1 -Platform windows -NoBump
 
       - name: Upload windows zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: chunk-encoder-windows
           path: dist/chunk-encoder-v*-windows.zip
@@ -155,7 +155,7 @@ jobs:
         run: pwsh -NoProfile -File package.ps1 -Platform linux -NoBump
 
       - name: Upload linux zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: chunk-encoder-linux
           path: dist/chunk-encoder-v*-linux.zip
@@ -169,7 +169,7 @@ jobs:
       contents: write
     steps:
       - name: Download packaged zips
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           pattern: chunk-encoder-*
           path: dist/
