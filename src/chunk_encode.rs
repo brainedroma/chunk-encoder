@@ -156,6 +156,10 @@ fn new_workdir(output: &str, log: &crate::ffmpeg::CmdLog) -> WorkDir {
 pub struct JobState {
     pub input_path: String,
     pub input_size: u64,
+    /// Source mtime (unix secs, 0 when unknown): an in-place edit that keeps the file
+    /// size would otherwise slip past the size check and resume stale chunks.
+    #[serde(default)]
+    pub input_mtime: u64,
     pub encoder: String,
     pub preset_args: Vec<String>,
     pub target_quality: f64,
@@ -188,6 +192,7 @@ impl JobState {
         serde_json::json!({
             "input_path": self.input_path,
             "input_size": self.input_size,
+            "input_mtime": self.input_mtime,
             "encoder": self.encoder,
             "preset_args": self.preset_args,
             "target_quality": self.target_quality,
@@ -197,7 +202,7 @@ impl JobState {
         })
     }
 
-    /// True when `other` has the identical fingerprint (the 8 job-identity fields). `completed_chunks`
+    /// True when `other` has the identical fingerprint (the 9 job-identity fields). `completed_chunks`
     /// is intentionally excluded so a richer persisted ledger never invalidates an otherwise matching job.
     pub fn matches_job_params(&self, other: &JobState) -> bool {
         self.to_json() == other.to_json()
@@ -218,10 +223,17 @@ impl JobState {
 
 /// Build the JobState for the current run from the given parameters + on-disk input size.
 fn current_job_state(input: &str, encoder: &str, preset_args: &[String], target_quality: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool) -> JobState {
-    let input_size = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    let meta = fs::metadata(input).ok();
+    let input_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let input_mtime = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     JobState {
         input_path: input.to_string(),
         input_size,
+        input_mtime,
         encoder: encoder.to_string(),
         preset_args: preset_args.to_vec(),
         target_quality,
@@ -2854,8 +2866,28 @@ use std::sync::{Arc, Mutex};
         assert!((rec.p5_score - 70.0).abs() < 1e-6);
         assert!((rec.crf - 26.0).abs() < 1e-6);
         assert_eq!(rec.grain_level, 12);
-        // The fingerprint (8 job-identity fields) must survive the round-trip too.
+        // The fingerprint (9 job-identity fields) must survive the round-trip too.
         assert!(parsed.matches_job_params(&state), "fingerprint must round-trip");
+    }
+
+    #[test]
+    fn source_mtime_change_invalidates_resume_cache() {
+        // An in-place edit that keeps the file size must still invalidate the cached
+        // chunks: the fingerprint carries the source mtime next to the size.
+        let dir = std::env::temp_dir().join(format!("chunk_enc_mtime_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("src.mp4");
+        std::fs::write(&input, vec![7u8; 256]).unwrap();
+        let before = super::current_job_state(input.to_str().unwrap(), "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(&input, vec![7u8; 256]).unwrap();
+        let after = super::current_job_state(input.to_str().unwrap(), "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
+        assert_eq!(before.input_size, after.input_size, "size must not change");
+        assert_ne!(before.input_mtime, after.input_mtime, "mtime must move");
+        assert!(!before.matches_job_params(&after), "same-size edit must invalidate the cache");
+        let untouched = super::current_job_state(input.to_str().unwrap(), "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
+        assert!(after.matches_job_params(&untouched), "unchanged source must still resume");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
