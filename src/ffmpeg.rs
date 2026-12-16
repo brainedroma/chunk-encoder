@@ -643,6 +643,11 @@ pub fn run_cmd_cancelled(args: &[String], log: &CmdLog, cancelled: Option<&Atomi
         Err(e) => return (false, String::new(), e.to_string()),
     };
     let pid = child_opt.id();
+    // Process lifetime tracking: start/end lines per spawned child so the console (and the
+    // saved log) shows exactly what htop shows — which process, when it started and how long
+    // it lived — without needing the terminal next to the app.
+    let t0 = Instant::now();
+    log_push(log, format!("[PROC] pid={pid} start"));
     if let Some(reg) = registry { reg.lock().unwrap().push(TrackedCmd { pid }); }
     // Take the pipes out of the Child so they can be drained on dedicated threads concurrently with
     // the try_wait() polling loop. If we only drained after the child exited, any child that writes more
@@ -672,6 +677,7 @@ pub fn run_cmd_cancelled(args: &[String], log: &CmdLog, cancelled: Option<&Atomi
                 let out = drain_output(stdout_thread);
                 let _err = drain_output(stderr_thread);
                 if let Some(reg) = registry { reg.lock().unwrap().retain(|t| t.pid != pid); }
+                log_push(log, format!("[PROC] pid={pid} killed after {:.1}s", t0.elapsed().as_secs_f64()));
                 return (false, String::from_utf8_lossy(&out).to_string(), "cancelled".into());
             }
         match child_opt.try_wait() {
@@ -679,6 +685,7 @@ pub fn run_cmd_cancelled(args: &[String], log: &CmdLog, cancelled: Option<&Atomi
                 let out = drain_output(stdout_thread);
                 let err = drain_output(stderr_thread);
                 if let Some(reg) = registry { reg.lock().unwrap().retain(|t| t.pid != pid); }
+                log_push(log, format!("[PROC] pid={pid} done rc={} {:.1}s", status.success(), t0.elapsed().as_secs_f64()));
                 return (status.success(),
                     String::from_utf8_lossy(&out).to_string(),
                     String::from_utf8_lossy(&err).to_string());
@@ -691,6 +698,7 @@ pub fn run_cmd_cancelled(args: &[String], log: &CmdLog, cancelled: Option<&Atomi
                 let _out = drain_output(stdout_thread);
                 let _err = drain_output(stderr_thread);
                 if let Some(reg) = registry { reg.lock().unwrap().retain(|t| t.pid != pid); }
+                log_push(log, format!("[PROC] pid={pid} error after {:.1}s: {e}", t0.elapsed().as_secs_f64()));
                 return (false, String::new(), e.to_string());
             }
         }
