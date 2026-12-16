@@ -59,6 +59,7 @@ pub fn get_video_packets(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Op
         "-select_streams".into(), "v:0".into(),
         "-show_entries".into(), "packet=pts_time,size".into(), "-of".into(), "csv=p=0".into(), input.into(),
     ];
+    crate::ffmpeg::set_proc_label("scene analysis");
     let (ok, out, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
     if !ok { return vec![]; }
     let mut pkts = Vec::with_capacity(out.len() / 24);

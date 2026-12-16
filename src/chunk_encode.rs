@@ -313,6 +313,7 @@ fn probe_chunk_frame_count(canonical: &Path, log: &crate::ffmpeg::CmdLog) -> Opt
         "-of".into(), "default=noprint_wrappers=1:nokey=1".into(),
         canonical.to_string_lossy().into(),
     ];
+    crate::ffmpeg::set_proc_label("counting frames (packets)");
     let out = crate::ffmpeg::run_cmd(&args, log);
     if let Some(n) = parse_count(&out.1) {
         return Some(n);
@@ -327,6 +328,7 @@ fn probe_chunk_frame_count(canonical: &Path, log: &crate::ffmpeg::CmdLog) -> Opt
         "-of".into(), "default=noprint_wrappers=1:nokey=1".into(),
         canonical.to_string_lossy().into(),
     ];
+    crate::ffmpeg::set_proc_label("counting frames (decode)");
     let out = crate::ffmpeg::run_cmd(&args, log);
     parse_count(&out.1)
 }
@@ -390,6 +392,7 @@ pub fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<
         "-show_entries".into(), "frame=pts_time,pict_type,pkt_size,tags:frame_tags".into(),
         "-of".into(), "json".into(),
     ];
+    crate::ffmpeg::set_proc_label("probing source frames");
     let (_ok, stdout, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
     let mut json = stdout;
     // Transient probe failures (CPU-starved runners, antivirus interference with freshly
@@ -397,6 +400,7 @@ pub fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<
     // before giving up.
     if json.trim().is_empty() && file.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
         std::thread::sleep(std::time::Duration::from_millis(250));
+        crate::ffmpeg::set_proc_label("probing source frames (retry)");
         let (_, retry_stdout, _) =
             crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
         if !retry_stdout.trim().is_empty() {
@@ -494,6 +498,7 @@ fn run_scdet_pass(
         "-f".into(), "null".into(),
         "-".into(),
     ];
+    crate::ffmpeg::set_proc_label("running scene detection");
     let (ok, _, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
     // Collect the raw scene-change events the filter reported.
     let mut events: Vec<(f64, f64)> = Vec::new();
@@ -818,6 +823,7 @@ fn encode_one(input: &str, encoder: &str, crf: u32, out: PathBuf, log: &crate::f
     a.push(if ten_bit || hdr.force_ten_bit() { "yuv420p10le".to_string() } else { "yuv420p".to_string() });
     a.push("-an".into());
     a.push(out.display().to_string());
+    crate::ffmpeg::set_proc_label(format!("encoding {} at crf {crf}", out.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()));
     crate::ffmpeg::run_cmd_cancelled(&a, log, cancelled, registry, None).0
 }
 
@@ -829,6 +835,7 @@ fn extract_reference(input: &str, start_s: f64, frames: usize, out: PathBuf, log
         return false;
     }
     let args = reference_extraction_args(input, start_s, frames, lookback_s, threads_per_worker, &out);
+    crate::ffmpeg::set_proc_label("extracting reference clip");
     crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None).0 && fs::exists(&out).unwrap_or(false)
 }
 
@@ -884,6 +891,7 @@ fn extract_reference_exact_seek(input: &str, start_s: f64, frames: usize, out: P
         return false;
     }
     let args = reference_extraction_args_exact_seek(input, start_s, frames, threads_per_worker, &out);
+    crate::ffmpeg::set_proc_label("re-extracting reference (exact seek)");
     crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None).0 && fs::exists(&out).unwrap_or(false)
 }
 
@@ -940,6 +948,7 @@ fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_sta
         let r = &ranges[idx];
         let ref_path = wd.join(format!("ref_{idx}.mp4"));
         let args = reference_extraction_args(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), lookback_s, threads_per_worker, &ref_path);
+        crate::ffmpeg::set_proc_label(format!("pre-extracting reference for chunk {idx}"));
         if crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None).0 && fs::exists(&ref_path).unwrap_or(false) {
             extracted += 1;
         } else {
@@ -1383,10 +1392,11 @@ fn probe_clip_noise_luma_motion(ref_path: &Path, log: &crate::ffmpeg::CmdLog) ->
         ff.to_string_lossy().to_string(),
         "-hide_banner".into(),
         "-loglevel".into(), "error".into(),
-        "-i".into(), base,
+        "-i".into(), base.clone(),
         "-filter_complex".into(), fc,
         "-f".into(), "null".into(), "-".into(),
     ];
+    crate::ffmpeg::set_proc_label(format!("probing {base} (luma, motion, noise)"));
     let (ok, _, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, None, None, Some(&cwd));
     let read_series = |name: &str, f: fn(&str) -> Vec<f64>| -> Vec<f64> {
         let path = cwd.join(name);
@@ -2010,6 +2020,7 @@ Ok(sc) => {
     let ff = embed::ffmpeg_path();
     let combined = wd.join("combined_video.mkv");
     let (concat_ok, _stdout, concat_stderr) = {
+        crate::ffmpeg::set_proc_label("concatenating chunks");
         let args = concat_args(&ff, &list_path, &combined);
         crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&wd))
     };
@@ -2449,6 +2460,7 @@ fn join_and_remux(combined: &PathBuf, input: &str, output: &str, log: &crate::ff
         let ext_inputs = ci == 0 && (!ext_subs.is_empty() || !all_ext_audio.is_empty());
         let args = remux_args(&ff, combined, input, maps, &ext, hdr, output, audio_codec, audio_bitrate, &ext_subs, src_stream_counts, ext_inputs, stereo, &all_ext_audio, &ext_audio_copy_safe, fps);
         if let Some(c) = cancelled && c.load(Ordering::Relaxed) { return false; }
+        crate::ffmpeg::set_proc_label("remuxing output");
         let (ok, _stdout, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None);
         if ok && file_non_empty(output) {
             return true;
@@ -2511,6 +2523,7 @@ pub fn encode_whole_file(input: &str, audio_src: &str, output: &str, encoder: &s
         a.push("-an".into());
         a.push(combined.display().to_string());
         if let Some(c) = cancelled && c.load(Ordering::Relaxed) { return false; }
+        crate::ffmpeg::set_proc_label(format!("encoding whole file at crf {crf}"));
         if !crate::ffmpeg::run_cmd_cancelled(&a, log, cancelled, registry, None).0 || !file_non_empty(&combined) {
             return false;
         }

@@ -647,7 +647,11 @@ pub fn run_cmd_cancelled(args: &[String], log: &CmdLog, cancelled: Option<&Atomi
     // saved log) shows exactly what htop shows — which process, when it started and how long
     // it lived — without needing the terminal next to the app.
     let t0 = Instant::now();
-    log_push(log, format!("[PROC] pid={pid} start"));
+    let proc_label = NEXT_PROC_LABEL.with(|c| c.borrow_mut().take());
+    log_push(log, match proc_label {
+        Some(l) => format!("[PROC] pid={pid} start: {l}"),
+        None => format!("[PROC] pid={pid} start"),
+    });
     if let Some(reg) = registry { reg.lock().unwrap().push(TrackedCmd { pid }); }
     // Take the pipes out of the Child so they can be drained on dedicated threads concurrently with
     // the try_wait() polling loop. If we only drained after the child exited, any child that writes more
@@ -703,6 +707,25 @@ pub fn run_cmd_cancelled(args: &[String], log: &CmdLog, cancelled: Option<&Atomi
             }
         }
     }
+}
+
+thread_local! {
+    /// Human-readable purpose tag for the next process this thread spawns; consumed once by
+    /// `run_cmd_cancelled` and shown on the `[PROC] ... start` console line.
+    static NEXT_PROC_LABEL: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+}
+
+/// Tag the next process spawned on this thread with a purpose that appears on the
+/// `[PROC] pid=... start: <label>` console line. Labels are per-thread, so parallel
+/// chunk workers never mix them up.
+pub fn set_proc_label(label: impl Into<String>) {
+    NEXT_PROC_LABEL.with(|c| *c.borrow_mut() = Some(label.into()));
+}
+
+/// True for console lines that report a process lifecycle (`[PROC] pid=...`), which the
+/// "Hide procs" console filter removes from the view and the copy buffer.
+pub fn is_proc_line(msg: &str) -> bool {
+    msg.starts_with("[PROC]")
 }
 
 /// Join a drained-output reader thread (if any) and return the bytes it captured.

@@ -232,6 +232,7 @@ fn measure_pair_metric(source: &str, output: &str, metric: &str, log: &crate::ff
         "-f".into(), "null".into(), "-".into(),
     ];
 if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+    crate::ffmpeg::set_proc_label(format!("measuring {metric}"));
     let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(cwd));
     if !ok {
         return None;
@@ -466,6 +467,7 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
                 cmd
             };
             if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
+            crate::ffmpeg::set_proc_label(if denoise { "grain-matched VMAF check".to_string() } else { "measuring VMAF".to_string() });
             let (mut ok, _, mut err) = crate::ffmpeg::run_cmd_cancelled(&build(vmaf_model), log, cancelled, registry, Some(cwd));
             // The bundled libvmaf only loads built-in or parseable model configs: external CLI
             // model names fail with "could not parse model config" and zimg-dependent HDR models
@@ -485,6 +487,7 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
                 // The bundled libvmaf lacks zimg, so the v1.1.8 HDR models cannot run on it: fall
                 // back to the default SDR model (scores stay on the SDR scale) instead of failing
                 // every chunk verification on HDR sources.
+                crate::ffmpeg::set_proc_label("measuring VMAF (default model)");
                 let (ok2, _, err2) = crate::ffmpeg::run_cmd_cancelled(&build(None), log, cancelled, registry, Some(cwd));
                 ok = ok2;
                 err = err2;
@@ -590,6 +593,7 @@ fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_mode
                 // against the reference and collapsing the measurement (21.7 instead of ~97).
                 "-fps_mode".into(), "passthrough".into(), dst.into(),
             ]);
+            crate::ffmpeg::set_proc_label("converting to y4m for VMAF CLI");
             let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&cmd, log, cancelled, registry, Some(&dir));
             if !ok {
                 conv_err = Some(format!("y4m conversion failed: {}", err.lines().last().map(|l| l.trim()).unwrap_or("no stderr")));
@@ -610,6 +614,7 @@ fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_mode
             cmd.push(model_arg);
         }
         cmd.extend(["-o".into(), out_json.clone(), "--json".into()]);
+        crate::ffmpeg::set_proc_label("running VMAF CLI");
         let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&cmd, log, cancelled, registry, Some(&dir));
         let content = fs::read_to_string(dir.join(&out_json)).ok();
         let _ = fs::remove_file(dir.join(&out_json));
@@ -641,6 +646,7 @@ fn run_xpsnr_compare(encoded: &str, ref_path: &str, log: &crate::ffmpeg::CmdLog,
         "-f".into(), "null".into(), "-".into(),
     ];
     if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
+    crate::ffmpeg::set_proc_label("measuring XPSNR");
     let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(cwd));
     let mut scores: Vec<f64> = Vec::new();
     for line in err.lines() {
