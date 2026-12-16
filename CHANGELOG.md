@@ -1,6 +1,25 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.7`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.8`).
+
+## v0.99.8 (2026-12-17)
+
+A speed-and-polish release: fewer decodes per chunk, scratch files off the job disk, a measurement policy that matches what each ffmpeg build can actually do, and readable process logs.
+
+### Measurement policy (SDR vs HDR)
+- SDR measurements run entirely through the libvmaf built into the bundled ffmpeg (filter path, no CLI): faster and without y4m scratch, as since v0.99.7 for the whole-file check.
+- HDR measurements (the hdr_vmaf v1.1.8 models) run through the external Netflix CLI, which is the only build whose libvmaf carries zimg. The HDR models declare an ICtCp 420 16-bit `conversion_target` inside the JSON; only libvmaf's own converter can produce it, and pre-converting with `zscale` was verified not to help (same "built without zimg support" error on a tagged HDR10 clip). SDR stays on the bundled filter, HDR on the CLI — each on the strongest available path.
+
+### One decode per chunk for the dark/motion/noise probe
+- The per-chunk probe now measures noise (SSIM against a Gaussian-blurred copy), luma (`signalstats` YAVG) and inter-frame motion (frame-difference YAVG) in a single ffmpeg decode: one sub-sampled stream split into three filter branches, each writing its series to a scratch file. Values are bit-identical to the previous two-pass probe.
+- The dark-scene/motion warm-start reuses that same decode instead of scanning the reference clip a second time, so an encoded chunk costs one probe decode in total instead of two or three.
+
+### Scratch files: RAM first, never the system temp
+- The probe's scratch files go to `/dev/shm` on Linux when it exists and is writable (per-job subdirectory, removed after use; writability checked with a probe file), otherwise to the job's working directory next to the reference clip, and only as a last resort to the folder the program was launched from. The system temp directory is never used, per the project rule; on Windows the working directory is the effective destination.
+
+### Observability
+- `[PROC] pid=N start` lines now carry the spawned process's purpose when the call site knows it — e.g. "probing ref_435.mp4 (luma, motion, noise)", "encoding chunk_435_0.mp4 at crf 31", "measuring VMAF", "remuxing output" — via a one-shot per-thread label consumed by the process runner; unlabeled calls keep the plain line.
+- A persisted "Hide procs" checkbox next to "Hide cmds" filters the `[PROC]` lifecycle lines (start/done/killed) off both the console view and the copy buffer.
 
 ## v0.99.7 (2026-12-16)
 
