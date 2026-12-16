@@ -368,13 +368,12 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
     // cannot load external model paths and lacks zimg (so its v1.1.8 HDR models fail),
     // while the CLI runs the v1.0.16 and HDR models from JSON. When the CLI is absent or
     // fails, fall through to the ffmpeg libvmaf filter below.
-    let content: String = if denoise {
-        // The denoised diagnostic runs the libvmaf filter directly: the CLI would need extra
-        // filtered y4m conversions of both sides for no benefit.
-        String::new()
-    } else {
+    let content: String = {
         match cli_measure(seq, ref_path, encoded, ten_bit, vmaf_model, log, cancelled, registry) {
-        Some(Ok(c)) => c,
+        // The denoise diagnostic skips the CLI (it would need extra filtered y4m
+        // conversions) and falls through to the libvmaf filter path below, where
+        // hqdn3d is applied to both sides.
+        Some(Ok(c)) if !denoise => c,
         _ => {
             // Use a RELATIVE log_path (colon-free): this ffmpeg build rejects absolute
             // paths because the drive-letter colon breaks filter-graph option parsing.
