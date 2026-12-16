@@ -1337,6 +1337,8 @@ pub struct ChunkEncoderApp {
     final_summary: Option<String>,
     // Batch queue: files to encode sequentially with the current settings.
     queue: Arc<Mutex<Vec<QueueItem>>>,
+    // One-shot guard: the remembered track selection is armed once at startup.
+    remembered_armed: bool,
     // Pending multi-file dialog result, resolved on a background thread and polled each frame.
     queue_dialog: Option<std::sync::mpsc::Receiver<Option<Vec<PathBuf>>>>,
     // Pending folder dialog result (Add Folder), resolved on a background thread and polled each frame.
@@ -1636,6 +1638,7 @@ impl ChunkEncoderApp {
             saved_prefs,
             final_summary: None,
             queue: Arc::new(Mutex::new(load_queue_state())),
+            remembered_armed: false,
             queue_dialog: None,
             queue_folder_dialog: None,
             progress_snapshot: LiveProgress::default(),
@@ -2009,54 +2012,10 @@ impl ChunkEncoderApp {
                 bd_playlist: None,
             });
         }
-        // Remembered track selection: when a choice was made earlier on a matching track
-        // layout, probe the new items in the background and pre-apply it so the deselection
-        // survives restarts and re-queued batches without touching Options again.
-        if self.last_track_selection.is_some() && !self.last_track_fingerprint.is_empty() {
-            let sel = self.last_track_selection.clone().unwrap();
-            let fp = self.last_track_fingerprint.clone();
-            let new_paths: Vec<PathBuf> = self
-                .queue
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|it| it.track_selection.is_none())
-                .map(|it| it.input_path.clone())
-                .collect();
-            if !new_paths.is_empty() {
-                let langs = self.last_track_langs.clone();
-                let queue = self.queue.clone();
-                let log = self.shared_log.clone();
-                std::thread::spawn(move || {
-                    for p in new_paths {
-                        let pi = tracks::probe_item(&p, &log, None, None);
-                        // Exact layout match carries the selection as-is; a different layout
-                        // still receives it re-derived by language (extra/missing tracks on
-                        // other episodes of the same series must not block the propagation).
-                        let (applied, label) = if tracks::fingerprint(&pi) == fp {
-                            (Some(sel.clone()), String::new())
-                        } else if langs.0.is_empty() && langs.1.is_empty() {
-                            continue;
-                        } else {
-                            (Some(tracks::selection_by_langs(&pi, &langs.0, &langs.1)), " (by language)".to_string())
-                        };
-                        let mut q = queue.lock().unwrap();
-                        if let Some(it) = q.iter_mut().find(|it| it.input_path == p && it.track_selection.is_none()) {
-                            it.track_selection = applied;
-                            save_queue_state(&q);
-                            crate::ffmpeg::log_push(
-                                &log,
-                                format!(
-                                    "[QUEUE] remembered track selection{} applied to {}",
-                                    label,
-                                    p.file_name().map(|f| f.to_string_lossy()).unwrap_or_default()
-                                ),
-                            );
-                        }
-                    }
-                });
-            }
-        }
+        // Remembered track selection: probe the still-unselected items (newly added here
+        // or restored at startup) in the background and pre-apply the choice so the
+        // deselection survives restarts and re-queued batches without touching Options.
+        self.apply_remembered_selection();
         // Queue added with no single source loaded: the target slider stays greyed out and
         // the metric/model probe never runs ("riconoscimento" missing), so the per-item
         // Options window would show a stale global target. Adopt the first queued video as
@@ -2105,6 +2064,57 @@ impl ChunkEncoderApp {
     }
 
     /// Persist the current queue state next to the executable (queue_state.json) for recovery.
+    /// Background-apply the remembered track selection to every pending item that has
+    /// none yet (newly added or restored at startup). An exact layout match carries the
+    /// selection as-is; a different layout receives it re-derived by language, so other
+    /// episodes of the same series never end up with every track selected again.
+    fn apply_remembered_selection(&self) {
+        if self.last_track_selection.is_none() || self.last_track_fingerprint.is_empty() {
+            return;
+        }
+        let sel = self.last_track_selection.clone().unwrap();
+        let fp = self.last_track_fingerprint.clone();
+        let new_paths: Vec<PathBuf> = self
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|it| it.track_selection.is_none())
+            .map(|it| it.input_path.clone())
+            .collect();
+        if new_paths.is_empty() {
+            return;
+        }
+        let langs = self.last_track_langs.clone();
+        let queue = self.queue.clone();
+        let log = self.shared_log.clone();
+        std::thread::spawn(move || {
+            for p in new_paths {
+                let pi = tracks::probe_item(&p, &log, None, None);
+                let (applied, label) = if tracks::fingerprint(&pi) == fp {
+                    (Some(sel.clone()), String::new())
+                } else if langs.0.is_empty() && langs.1.is_empty() {
+                    continue;
+                } else {
+                    (Some(tracks::selection_by_langs(&pi, &langs.0, &langs.1)), " (by language)".to_string())
+                };
+                let mut q = queue.lock().unwrap();
+                if let Some(it) = q.iter_mut().find(|it| it.input_path == p && it.track_selection.is_none()) {
+                    it.track_selection = applied;
+                    save_queue_state(&q);
+                    crate::ffmpeg::log_push(
+                        &log,
+                        format!(
+                            "[QUEUE] remembered track selection{} applied to {}",
+                            label,
+                            p.file_name().map(|f| f.to_string_lossy()).unwrap_or_default()
+                        ),
+                    );
+                }
+            }
+        });
+    }
+
     fn persist_queue(&self) {
         let items = self.queue.lock().unwrap().clone();
         save_queue_state(&items);
@@ -2324,6 +2334,12 @@ impl ChunkEncoderApp {
             // Pick up the background startup-probe results as soon as they arrive so the
             // encoder dropdown markers and the quality metric update without a restart.
             self.poll_startup_probes();
+            // Arm the remembered track selection once at startup so pending items
+            // restored from queue_state.json receive it without touching Options.
+            if !self.remembered_armed {
+                self.remembered_armed = true;
+                self.apply_remembered_selection();
+            }
             // Same for the lazy per-item track probes opened from the queue "Options..." popups.
             if self.track_probe_rx.is_some() { self.poll_track_probes(); }
             // Queue-run completion notice: flash the window title with the ok/failed counts when
