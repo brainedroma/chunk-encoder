@@ -633,6 +633,11 @@ struct SavedPrefs {
     hide_ffmpeg_cmds: bool,
     /// Prefix every console line with its local wall-clock time (persisted).
     log_timestamps: bool,
+    /// Last track selection made in an Options window, plus the fingerprint of the probed
+    /// layout it was made on: newly queued items whose layout matches get it pre-applied, so
+    /// the choice survives restarts and re-queued batches of the same series.
+    last_track_selection: Option<tracks::TrackSelection>,
+    last_track_fingerprint: String,
     audio_codec_idx: usize,
     /// 3D stereoscopy mode: Auto / Off / SBS / TAB (persisted as "stereo_3d_mode").
     stereo_3d: stereo3d::Stereo3dSetting,
@@ -706,6 +711,8 @@ fn load_settings() -> Option<SavedPrefs> {
         save_log: v.get("save_log").and_then(|x| x.as_bool()).unwrap_or(false),
         hide_ffmpeg_cmds: v.get("hide_ffmpeg_cmds").and_then(|x| x.as_bool()).unwrap_or(true),
         log_timestamps: v.get("log_timestamps").and_then(|x| x.as_bool()).unwrap_or(true),
+        last_track_selection: v.get("last_track_selection").and_then(|x| serde_json::from_value::<tracks::TrackSelection>(x.clone()).ok()),
+        last_track_fingerprint: v.get("last_track_fingerprint").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         audio_codec_idx: v.get("audio_codec_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(AUDIO_CODEC_OPTIONS.len() - 1),
         stereo_3d: v.get("stereo_3d_mode")
             .and_then(|x| x.as_str())
@@ -1332,6 +1339,11 @@ pub struct ChunkEncoderApp {
     hide_ffmpeg_cmds: bool,
     /// Prefix every console line with its local wall-clock time (persisted).
     log_timestamps: bool,
+    /// Last track selection made in an Options window, plus the fingerprint of the probed
+    /// layout it was made on: newly queued items whose layout matches get it pre-applied, so
+    /// the choice survives restarts and re-queued batches of the same series.
+    last_track_selection: Option<tracks::TrackSelection>,
+    last_track_fingerprint: String,
     // Index into AUDIO_CODEC_OPTIONS for the non-video stream's remux codec.
     audio_codec_idx: usize,
     // Index into stereo3d::STEREO_3D_LABELS for the 3D mode selection (Auto/Off/SBS/TAB).
@@ -1464,17 +1476,17 @@ impl ChunkEncoderApp {
         // Restore persisted UI settings from settings.json next to the executable (if present).
         let saved = load_settings();
         let (encoder_idx, format_idx, target_quality, target_custom, film_grain_mode, film_grain_level, ten_bit, floor_enabled, floor_pct,
-            theme_mode, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, save_log, hide_ffmpeg_cmds, log_timestamps, audio_codec_idx, stereo_3d, saved_prefs) =
+            theme_mode, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, save_log, hide_ffmpeg_cmds, log_timestamps, last_track_selection, last_track_fingerprint, audio_codec_idx, stereo_3d, saved_prefs) =
             match saved {
                 Some(p) => {
                     let batch_output_dir = if p.batch_output_dir.is_empty() { None } else { Some(PathBuf::from(p.batch_output_dir.clone())) };
                     (p.encoder_idx, p.format_idx, p.target_quality, p.target_custom, p.film_grain_mode, p.film_grain_level, p.ten_bit, p.floor_enabled,
                         p.floor_pct, p.theme_mode, p.preset_idx, p.workers,
-                        batch_output_dir, p.add_av1_suffix, p.skip_existing, p.save_log, p.hide_ffmpeg_cmds, p.log_timestamps, p.audio_codec_idx, p.stereo_3d, p,
+                        batch_output_dir, p.add_av1_suffix, p.skip_existing, p.save_log, p.hide_ffmpeg_cmds, p.log_timestamps, p.last_track_selection.clone(), p.last_track_fingerprint.clone(), p.audio_codec_idx, p.stereo_3d, p,
                     )
                 }
                 None => (
-                    0, 0, 94.0, false, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, true, 0, stereo3d::Stereo3dSetting::Auto,
+                    0, 0, 94.0, false, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, true, None, String::new(), 0, stereo3d::Stereo3dSetting::Auto,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
@@ -1495,6 +1507,8 @@ impl ChunkEncoderApp {
                         save_log: false,
                         hide_ffmpeg_cmds: true,
                         log_timestamps: true,
+            last_track_selection: None,
+            last_track_fingerprint: String::new(),
                         audio_codec_idx: 0,
                         stereo_3d: stereo3d::Stereo3dSetting::Auto,
                         track_filter: tracks::TrackFilter::default(),
@@ -1573,6 +1587,8 @@ impl ChunkEncoderApp {
             seek_lookback_s: chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
             hide_ffmpeg_cmds,
             log_timestamps,
+            last_track_selection,
+            last_track_fingerprint,
             audio_codec_idx,
             stereo_3d_idx,
             track_filter: saved_prefs.track_filter.clone(),
@@ -1970,6 +1986,43 @@ impl ChunkEncoderApp {
                 folder_sync: false,
                 bd_playlist: None,
             });
+        }
+        // Remembered track selection: when a choice was made earlier on a matching track
+        // layout, probe the new items in the background and pre-apply it so the deselection
+        // survives restarts and re-queued batches without touching Options again.
+        if self.last_track_selection.is_some() && !self.last_track_fingerprint.is_empty() {
+            let sel = self.last_track_selection.clone().unwrap();
+            let fp = self.last_track_fingerprint.clone();
+            let new_paths: Vec<PathBuf> = self
+                .queue
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|it| it.track_selection.is_none())
+                .map(|it| it.input_path.clone())
+                .collect();
+            if !new_paths.is_empty() {
+                let queue = self.queue.clone();
+                let log = self.shared_log.clone();
+                std::thread::spawn(move || {
+                    for p in new_paths {
+                        let pi = tracks::probe_item(&p, &log, None, None);
+                        if tracks::fingerprint(&pi) != fp { continue; }
+                        let mut q = queue.lock().unwrap();
+                        if let Some(it) = q.iter_mut().find(|it| it.input_path == p && it.track_selection.is_none()) {
+                            it.track_selection = Some(sel.clone());
+                            save_queue_state(&q);
+                            crate::ffmpeg::log_push(
+                                &log,
+                                format!(
+                                    "[QUEUE] remembered track selection applied to {}",
+                                    p.file_name().map(|f| f.to_string_lossy()).unwrap_or_default()
+                                ),
+                            );
+                        }
+                    }
+                });
+            }
         }
         // Queue added with no single source loaded: the target slider stays greyed out and
         // the metric/model probe never runs ("riconoscimento" missing), so the per-item
@@ -2379,6 +2432,8 @@ impl ChunkEncoderApp {
                 save_log: self.save_log,
                 hide_ffmpeg_cmds: self.hide_ffmpeg_cmds,
             log_timestamps: self.log_timestamps,
+            last_track_selection: self.last_track_selection.clone(),
+            last_track_fingerprint: self.last_track_fingerprint.clone(),
                 audio_codec_idx: self.audio_codec_idx,
                 stereo_3d: match self.stereo_3d_idx {
                     1 => stereo3d::Stereo3dSetting::Off,
@@ -3818,9 +3873,13 @@ impl ChunkEncoderApp {
             let (new_sel, reset) = draw_stream_selection_menu(ui, &pi, &current, true);
             if let Some(ns) = new_sel {
                 let mut q = self.queue.lock().unwrap();
-                if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.track_selection = Some(ns); }
+                if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.track_selection = Some(ns.clone()); }
                 save_queue_state(&q);
                 streams_sel_changed = true;
+                // Remember the choice plus the layout fingerprint it was made on: re-added
+                // batches with the same track layout get it pre-applied (see append_to_queue).
+                self.last_track_selection = Some(ns.clone());
+                self.last_track_fingerprint = tracks::fingerprint(&pi);
             }
             reset_all = reset;
         } else {
@@ -6174,6 +6233,8 @@ mod tests {
             save_log: true,
             hide_ffmpeg_cmds: true,
             log_timestamps: true,
+            last_track_selection: None,
+            last_track_fingerprint: String::new(),
             audio_codec_idx: 2,
             stereo_3d: stereo3d::Stereo3dSetting::Sbs,
             track_filter: tracks::TrackFilter { keep_all: false, langs: vec!["ita".to_string()], chapters: false, attachments: true },
