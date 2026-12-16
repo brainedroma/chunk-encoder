@@ -346,7 +346,10 @@ fn options_summary(item: &QueueItem) -> String {
 /// directory form one "apply to folder" group (e.g. one TV season per folder).
 fn folder_master<'a>(items: &'a [QueueItem], folder: &std::path::Path) -> Option<&'a QueueItem> {
     items.iter().find(|it| {
-        matches!(it.status, QueueStatus::Pending)
+        // A Running master still commands its folder: while it encodes, the dependent
+        // rows keep inheriting its settings, so their Options stay read-only instead
+        // of flipping back to clickable mid-run.
+        matches!(it.status, QueueStatus::Pending | QueueStatus::Running)
             && it.input_path.parent() == Some(folder)
             && it.folder_sync
     })
@@ -5478,9 +5481,16 @@ mod tests {
                 input_path: "s2/ep01.mkv".into(), output_path: "o3".into(),
                 folder_sync: true, ..Default::default()
             },
+            // A Running master still commands: dependent rows must keep their
+            // read-only Options while the folder's encode is in flight.
+            super::QueueItem {
+                input_path: "s4/ep01.mkv".into(), output_path: "o4".into(),
+                status: super::QueueStatus::Running,
+                folder_sync: true, ..Default::default()
+            },
             // A finished item keeps its flag but must not command the folder anymore.
             super::QueueItem {
-                input_path: "s3/ep01.mkv".into(), output_path: "o4".into(),
+                input_path: "s3/ep01.mkv".into(), output_path: "o5".into(),
                 status: super::QueueStatus::Done("ok".into()),
                 folder_sync: true, ..Default::default()
             },
@@ -5488,6 +5498,8 @@ mod tests {
         let m = super::folder_master(&items, std::path::Path::new("s1")).expect("s1 master");
         assert_eq!(m.input_path, std::path::Path::new("s1/ep01.mkv"));
         assert!(super::folder_master(&items, std::path::Path::new("s2")).is_some(), "other folder has its own master");
+        let m4 = super::folder_master(&items, std::path::Path::new("s4")).expect("running master commands");
+        assert_eq!(m4.input_path, std::path::Path::new("s4/ep01.mkv"));
         assert!(super::folder_master(&items, std::path::Path::new("s3")).is_none(), "Done item does not command");
     }
 
