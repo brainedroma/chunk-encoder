@@ -1,6 +1,25 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.5`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.6`).
+
+## v0.99.6 (2026-12-16)
+
+### Queue & folder propagation
+- Adding files to the queue with no source loaded now probes the first queued video and adopts it as the representative source (source card, target slider, per-model default target, e.g. 92 for 720p), instead of leaving the UI stale.
+- The folder master's Options stay read-only while the master is Running, not only Pending.
+- The folder master's track selection is inherited at encode time by items that have none, when the probed track layouts match (fingerprint check): closes the race where the background "Apply to folder" sync finished after Start and later episodes got remuxed with every track kept.
+
+### Resume & caching
+- state.json now carries the source mtime: same-size in-place edits invalidate the chunk cache; legacy states without mtime still match (mtime==0 tolerance).
+- The scene plan is persisted in state.json: a matching resume skips the frame probe and scene detection ("[RESUME] scene plan recovered from state.json").
+- Dark scenes: a per-chunk luma/motion probe applies a -2/-4 CRF warm-start offset so near-black content starts closer to lossless.
+
+### Report & diagnostics
+- The final whole-file check reports the low-score frame distribution ("Low-score frames (<50): X% over N runs; worst run A-B s") and, when the p5 is below 60, a grain-matched denoise re-measurement ("Whole-file check (grain-matched denoise)") to separate synthesized-grain mismatch from real quality loss.
+
+### UI
+- Bottom bar: Start becomes "Resume Queue" with a tooltip listing the skipped-chunk count when a resumable state exists; the grey "Stop" button pauses non-destructively (chunks, state and reference clips kept); the destructive "Cancel" moves to the right slot (where Open Output Folder used to be) and Open Output Folder is removed.
+- Console lines carry a local-time HH:MM:SS.mmm prefix; a persisted "Timestamps" checkbox next to "Hide cmds" toggles them.
 
 ## v0.99.5 (2026-12-15)
 
