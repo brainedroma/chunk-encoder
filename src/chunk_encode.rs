@@ -1370,13 +1370,14 @@ fn probe_ref_noise_luma_motion(input: &str, start_s: f64, frames: usize, ref_pat
 
 /// Probe an existing reference clip in a single decode for three per-frame series: noise (SSIM
 /// against a Gaussian-blurred copy), luma (`signalstats` YAVG) and inter-frame motion (YAVG of the
-/// frame difference). The sub-sampled stream fans out into three branches, each writing its series
-/// to a temporary file next to the clip (relative names avoid the colon/backslash trap in
-/// filtergraph values). Returns (luma samples, motion samples, noise samples); each series is
-/// empty when its branch failed to produce parsable output.
+/// frame difference). Scratch files follow a priority order — RAM (`/dev/shm` on Linux), then the
+/// job's working directory (NAS), then the folder the program was launched from; never the system
+/// temp directory (project rule). The first root that accepts a writable scratch location wins.
+/// Filtergraph values stay relative (no colon/backslash trap) and the clip is passed as a plain
+/// argument, so any root works. Returns (luma samples, motion samples, noise samples); each series
+/// is empty when its branch failed to produce parsable output.
 fn probe_clip_noise_luma_motion(ref_path: &Path, log: &crate::ffmpeg::CmdLog) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let ff = embed::ffmpeg_path();
-    let cwd = ref_path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
     let base = ref_path.file_name().map(|b| b.to_string_lossy().to_string()).unwrap_or_default();
     if base.is_empty() {
         return (Vec::new(), Vec::new(), Vec::new());
@@ -1384,6 +1385,42 @@ fn probe_clip_noise_luma_motion(ref_path: &Path, log: &crate::ffmpeg::CmdLog) ->
     let noise_file = format!("{base}.noise.tmp");
     let luma_file = format!("{base}.luma.tmp");
     let motion_file = format!("{base}.motion.tmp");
+    // Scratch priority: RAM -> job working directory (NAS) -> launch folder (never the system
+    // temp, project rule). Shared roots (RAM, launch folder) get a per-job+clip subdirectory;
+    // the working directory is already per-job and holds the clip, so files go next to it.
+    let job = ref_path.parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "probe".to_string());
+    let mut roots: Vec<(PathBuf, bool)> = Vec::new(); // (root, needs_subdir)
+    if cfg!(target_os = "linux") && Path::new("/dev/shm").is_dir() {
+        roots.push((PathBuf::from("/dev/shm"), true));
+    }
+    if let Some(p) = ref_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        roots.push((p.to_path_buf(), false));
+    }
+    if let Ok(launch) = std::env::current_dir() {
+        roots.push((launch, true));
+    }
+    let mut cwd: Option<PathBuf> = None;
+    let mut made_subdir = false;
+    for (root, needs_sub) in roots {
+        let dir = if needs_sub { root.join(format!("{job}-{base}")) } else { root.clone() };
+        let ok = if needs_sub {
+            fs::create_dir_all(&dir).is_ok() && {
+                let t = dir.join(".wtest");
+                let writable = fs::write(&t, b"x").is_ok();
+                let _ = fs::remove_file(&t);
+                writable
+            }
+        } else {
+            dir.is_dir()
+        };
+        if ok { cwd = Some(dir); made_subdir = needs_sub; break; }
+    }
+    let Some(cwd) = cwd else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
     let _ = fs::remove_file(cwd.join(&noise_file));
     let _ = fs::remove_file(cwd.join(&luma_file));
     let _ = fs::remove_file(cwd.join(&motion_file));
@@ -1392,7 +1429,7 @@ fn probe_clip_noise_luma_motion(ref_path: &Path, log: &crate::ffmpeg::CmdLog) ->
         ff.to_string_lossy().to_string(),
         "-hide_banner".into(),
         "-loglevel".into(), "error".into(),
-        "-i".into(), base.clone(),
+        "-i".into(), ref_path.to_string_lossy().to_string(),
         "-filter_complex".into(), fc,
         "-f".into(), "null".into(), "-".into(),
     ];
@@ -1408,8 +1445,11 @@ fn probe_clip_noise_luma_motion(ref_path: &Path, log: &crate::ffmpeg::CmdLog) ->
     let noise = read_series(&noise_file, parse_ssim_noise_metrics);
     let luma = read_series(&luma_file, parse_signalstats_yavg);
     let motion = read_series(&motion_file, parse_signalstats_yavg);
+    if made_subdir {
+        let _ = fs::remove_dir(&cwd);
+    }
     if !ok {
-        crate::ffmpeg::log_push(log, format!("[PROBE] noise/luma/motion probe on {} exited abnormally", ref_path.file_name().unwrap_or_default().to_string_lossy()));
+        crate::ffmpeg::log_push(log, format!("[PROBE] noise/luma/motion probe on {base} exited abnormally"));
     }
     (luma, motion, noise)
 }
