@@ -73,8 +73,100 @@ impl Default for TrackFilter {
     }
 }
 
-/// Per-file explicit track override (the queue "Options…" popup / single-file Tracks).
+/// Languages of the tracks a selection keeps, per kind (audio ordinals first, then
+/// subtitles). Used to carry a remembered selection across files whose track layout
+/// differs: languages travel with the choice, ordinals do not.
+pub fn selected_langs(pi: &ItemProbe, sel: &TrackSelection) -> (Vec<String>, Vec<String>) {
+    let audio_ord: Vec<usize> = sel.audio.clone().unwrap_or_else(|| {
+        (0..pi.tracks.iter().filter(|t| t.kind == TrackKind::Audio).count()).collect()
+    });
+    let sub_ord: Vec<usize> = sel.subs.clone().unwrap_or_else(|| {
+        (0..pi.tracks.iter().filter(|t| t.kind == TrackKind::Subtitle).count()).collect()
+    });
+    let al: Vec<String> = pi.tracks.iter()
+        .filter(|t| t.kind == TrackKind::Audio && audio_ord.contains(&t.ordinal))
+        .map(|t| t.language.clone())
+        .collect();
+    let sl: Vec<String> = pi.tracks.iter()
+        .filter(|t| t.kind == TrackKind::Subtitle && sub_ord.contains(&t.ordinal))
+        .map(|t| t.language.clone())
+        .collect();
+    (al, sl)
+}
+
+/// Re-derive a selection on a different probe by matching track languages: keeps, per
+/// kind, the ordinals whose language is listed. Episodes of the same series differ in
+/// extra audio/subtitle tracks, where a fingerprint match would fail but the languages
+/// still identify the intended tracks.
+pub fn selection_by_langs(pi: &ItemProbe, audio_langs: &[String], sub_langs: &[String]) -> TrackSelection {
+    let audio: Vec<usize> = pi.tracks.iter()
+        .filter(|t| t.kind == TrackKind::Audio && audio_langs.iter().any(|l| *l == t.language))
+        .map(|t| t.ordinal)
+        .collect();
+    let subs: Vec<usize> = pi.tracks.iter()
+        .filter(|t| t.kind == TrackKind::Subtitle && sub_langs.iter().any(|l| *l == t.language))
+        .map(|t| t.ordinal)
+        .collect();
+    TrackSelection { audio: Some(audio), subs: Some(subs), ext_subs: None, ext_audio: None, chapters: None, attachments: None }
+}
+
+#[cfg(test)]
+mod remembered_langs_tests {
+    use super::*;
+
+    fn ti(kind: TrackKind, index: usize, ordinal: usize, language: &str) -> TrackInfo {
+        TrackInfo { kind, index, ordinal, language: language.to_string(), title: String::new(), codec: "ac3".into(), channels: 6, forced: false }
+    }
+
+    #[test]
+    fn selected_langs_and_remap_survive_a_different_layout() {
+        // Master layout: audio ita/eng/spa, subs ita/eng/spa/spa.
+        let master = ItemProbe {
+            tracks: vec![
+                ti(TrackKind::Audio, 1, 0, "ita"),
+                ti(TrackKind::Audio, 2, 1, "eng"),
+                ti(TrackKind::Audio, 3, 2, "spa"),
+                ti(TrackKind::Subtitle, 4, 0, "ita"),
+                ti(TrackKind::Subtitle, 5, 1, "eng"),
+                ti(TrackKind::Subtitle, 6, 2, "spa"),
+            ],
+            ext_subs: Vec::new(),
+            ext_audio: Vec::new(),
+        };
+        // User keeps ita+eng audio and ita+eng subs (deselects everything spa).
+        let sel = TrackSelection {
+            audio: Some(vec![0, 1]),
+            subs: Some(vec![0, 1]),
+            ext_subs: None,
+            ext_audio: None,
+            chapters: None,
+            attachments: None,
+        };
+        let (al, sl) = selected_langs(&master, &sel);
+        assert_eq!(al, vec!["ita".to_string(), "eng".to_string()]);
+        assert_eq!(sl, vec!["ita".to_string(), "eng".to_string()]);
+        // A sibling episode with an extra audio track and two spa subs: the fingerprint
+        // would differ, but the language remap lands on the same intended tracks.
+        let sibling = ItemProbe {
+            tracks: vec![
+                ti(TrackKind::Audio, 1, 0, "ita"),
+                ti(TrackKind::Audio, 2, 1, "spa"),
+                ti(TrackKind::Audio, 3, 2, "eng"),
+                ti(TrackKind::Subtitle, 4, 0, "ita"),
+                ti(TrackKind::Subtitle, 5, 1, "eng"),
+                ti(TrackKind::Subtitle, 6, 2, "spa"),
+                ti(TrackKind::Subtitle, 7, 3, "spa"),
+            ],
+            ext_subs: Vec::new(),
+            ext_audio: Vec::new(),
+        };
+        let remapped = selection_by_langs(&sibling, &al, &sl);
+        assert_eq!(remapped.audio, Some(vec![0, 2]));
+        assert_eq!(remapped.subs, Some(vec![0, 1]));
+    }
+}
 /// Every field is optional: `None` inherits from the SESSION [`TrackFilter`] (or keep-all).
+/// Per-file explicit track override (the queue "Options…" popup / single-file Tracks).
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct TrackSelection {
     /// Internal audio stream ordinals to keep.
