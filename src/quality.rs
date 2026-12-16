@@ -369,7 +369,7 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
     // while the CLI runs the v1.0.16 and HDR models from JSON. When the CLI is absent or
     // fails, fall through to the ffmpeg libvmaf filter below.
     let content: String = {
-        match cli_measure(seq, ref_path, encoded, ten_bit, vmaf_model, log, cancelled, registry) {
+        match cli_measure(seq, ref_path, encoded, ten_bit, vmaf_model, log, cancelled, registry, cwd) {
         // The denoise diagnostic skips the CLI (it would need extra filtered y4m
         // conversions) and falls through to the libvmaf filter path below, where
         // hqdn3d is applied to both sides.
@@ -464,7 +464,7 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
 /// falls back to the ffmpeg libvmaf filter). The CLI only reads y4m/yuv inputs and parses
 /// its `-m` value as colon-delimited params, so everything is passed relative to the exe
 /// directory (drive-letter colons would break the option string).
-fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_model: Option<&str>, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Option<Result<String, String>> {
+fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_model: Option<&str>, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path) -> Option<Result<String, String>> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     // The CLI ships as vmaf.exe on Windows and as a plain ELF (vmaf) on Linux.
     let vexe_name = if cfg!(windows) { "vmaf.exe" } else { "vmaf" };
@@ -508,6 +508,9 @@ fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_mode
         let shm = std::path::Path::new("/dev/shm");
         if shm.is_dir() { work_dirs.push(shm.to_path_buf()); }
     }
+    // Prefer the job's own hidden scratch (same NAS/mechanical disk as the work files)
+    // over the system SSD; the OS temp dir stays only as the last resort.
+    if cwd.is_dir() { work_dirs.push(cwd.to_path_buf()); }
     work_dirs.push(std::env::temp_dir());
     let last = work_dirs.len() - 1;
     let mut attempt = 0usize;

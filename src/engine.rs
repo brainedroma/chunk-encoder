@@ -549,6 +549,13 @@ pub fn run_workflow(
     if success && matches!(backend, crate::quality::MetricBackend::VmaF) {
         let vt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
         let fps = src.as_ref().map(|s| if s.fps_den > 0 { s.fps_num as f64 / s.fps_den as f64 } else { 0.0 }).unwrap_or(0.0);
+        // VMAF scratch lives next to the output — the same NAS/mechanical disk as the job —
+        // instead of the system SSD: a hidden temp dir removed with the check.
+        let vmaftmp = std::path::Path::new(output)
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join(format!(".av1_vmaftmp_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&vmaftmp);
         match crate::quality::verify_chunk_with_drops(
             output,
             &video_input,
@@ -557,7 +564,7 @@ pub fn run_workflow(
             log,
             cancelled,
             registry,
-            std::env::temp_dir().as_path(),
+            vmaftmp.as_path(),
             vt,
             vmaf_model,
             &hdr.vmaf_color_flags(),
@@ -604,7 +611,7 @@ pub fn run_workflow(
                 log,
                 cancelled,
                 registry,
-                std::env::temp_dir().as_path(),
+                vmaftmp.as_path(),
                 vt,
                 vmaf_model,
                 &hdr.vmaf_color_flags(),
@@ -619,6 +626,7 @@ pub fn run_workflow(
                 Err(e) => crate::ffmpeg::log_warning(log, format!("[VMAF] grain-matched whole-file check failed: {e}")),
             }
         }
+        let _ = std::fs::remove_dir_all(&vmaftmp);
     }
     // The MVC stacking workdir is a build artifact: drop it once the output is complete.
     if success && video_input != input
