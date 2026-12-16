@@ -500,40 +500,60 @@ fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_mode
     let enc_y4m = format!("vmaf_{}_{}_enc.y4m", std::process::id(), seq);
     let out_json = format!("vmaf_{}_{}.json", std::process::id(), seq);
     let ff: String = embed::ffmpeg_path().to_string_lossy().into();
-    for (src, dst) in [(ref_path, ref_y4m.as_str()), (encoded, enc_y4m.as_str())] {
-        let cmd = vec![
-            ff.clone(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
-            "-i".into(), src.into(), "-pix_fmt".into(), pix.into(), "-strict".into(), "-1".into(),
-            // passthrough: never resample to a CFR grid. A constant start offset in the encoded
-            // file (a few ms, e.g. introduced by the remux stage) would otherwise make the muxer
-            // duplicate the first frame to fill the empty t=0 slot, shifting every frame by one
-            // against the reference and collapsing the measurement (21.7 instead of ~97).
-            "-fps_mode".into(), "passthrough".into(), dst.into(),
-        ];
-        let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&cmd, log, cancelled, registry, Some(&dir));
-        if !ok {
-            let _ = fs::remove_file(dir.join(&ref_y4m));
-            let _ = fs::remove_file(dir.join(&enc_y4m));
-            return Some(Err(format!("y4m conversion failed: {}", err.lines().last().map(|l| l.trim()).unwrap_or("no stderr"))));
+    // The y4m copies live in RAM-backed tmpfs when available (/dev/shm on Linux): a
+    // whole-file conversion is tens of GB, and keeping it off the job disk removes both
+    // the wear and the wait. A pair that does not fit falls back to the OS temp dir.
+    let mut work_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if cfg!(unix) {
+        let shm = std::path::Path::new("/dev/shm");
+        if shm.is_dir() { work_dirs.push(shm.to_path_buf()); }
+    }
+    work_dirs.push(std::env::temp_dir());
+    let last = work_dirs.len() - 1;
+    let mut attempt = 0usize;
+    loop {
+        let dir = work_dirs[attempt].clone();
+        let mut conv_err: Option<String> = None;
+        for (src, dst) in [(ref_path, ref_y4m.as_str()), (encoded, enc_y4m.as_str())] {
+            let cmd = vec![
+                ff.clone(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
+                "-i".into(), src.into(), "-pix_fmt".into(), pix.into(), "-strict".into(), "-1".into(),
+                // passthrough: never resample to a CFR grid. A constant start offset in the encoded
+                // file (a few ms, e.g. introduced by the remux stage) would otherwise make the muxer
+                // duplicate the first frame to fill the empty t=0 slot, shifting every frame by one
+                // against the reference and collapsing the measurement (21.7 instead of ~97).
+                "-fps_mode".into(), "passthrough".into(), dst.into(),
+            ];
+            let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&cmd, log, cancelled, registry, Some(&dir));
+            if !ok {
+                conv_err = Some(format!("y4m conversion failed: {}", err.lines().last().map(|l| l.trim()).unwrap_or("no stderr")));
+                break;
+            }
         }
-    }
-    let mut cmd: Vec<String> = vec![
-        vexe.to_string_lossy().into(), "-r".into(), ref_y4m.clone(), "-d".into(), enc_y4m.clone(),
-    ];
-    if !model_arg.is_empty() {
-        cmd.push("-m".into());
-        cmd.push(model_arg);
-    }
-    cmd.extend(["-o".into(), out_json.clone(), "--json".into()]);
-    let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&cmd, log, cancelled, registry, Some(&dir));
-    let content = fs::read_to_string(dir.join(&out_json)).ok();
-    let _ = fs::remove_file(dir.join(&out_json));
-    let _ = fs::remove_file(dir.join(&ref_y4m));
-    let _ = fs::remove_file(dir.join(&enc_y4m));
-    match (ok, content) {
-        (true, Some(c)) => Some(Ok(c)),
-        (true, None) => Some(Err("vmaf CLI produced no json".into())),
-        (false, _) => Some(Err(format!("vmaf CLI failed: {}", err.lines().last().map(|l| l.trim()).unwrap_or("no stderr")))),
+        let _ = fs::remove_file(dir.join(&ref_y4m));
+        let _ = fs::remove_file(dir.join(&enc_y4m));
+        if let Some(e) = conv_err {
+            if attempt < last { attempt += 1; continue; }
+            return Some(Err(e));
+        }
+        let mut cmd: Vec<String> = vec![
+            vexe.to_string_lossy().into(), "-r".into(), ref_y4m.clone(), "-d".into(), enc_y4m.clone(),
+        ];
+        if !model_arg.is_empty() {
+            cmd.push("-m".into());
+            cmd.push(model_arg);
+        }
+        cmd.extend(["-o".into(), out_json.clone(), "--json".into()]);
+        let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&cmd, log, cancelled, registry, Some(&dir));
+        let content = fs::read_to_string(dir.join(&out_json)).ok();
+        let _ = fs::remove_file(dir.join(&out_json));
+        let _ = fs::remove_file(dir.join(&ref_y4m));
+        let _ = fs::remove_file(dir.join(&enc_y4m));
+        return Some(match (ok, content) {
+            (true, Some(c)) => Ok(c),
+            (true, None) => Err("vmaf CLI produced no json".into()),
+            (false, _) => Err(format!("vmaf CLI failed: {}", err.lines().last().map(|l| l.trim()).unwrap_or("no stderr"))),
+        });
     }
 }
 
