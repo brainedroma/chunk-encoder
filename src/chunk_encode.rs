@@ -1347,6 +1347,67 @@ fn parse_ssim_noise_metrics(text: &str) -> Vec<f64> {
     out
 }
 
+/// Probe an existing reference clip for per-frame luma (`signalstats` YAVG) and inter-frame motion
+/// energy (YAVG of the frame difference). Two short filter passes over the already-extracted clip;
+/// returns (luma samples, motion samples), each empty when the probe fails.
+fn probe_clip_luma_motion(ref_path: &Path, log: &crate::ffmpeg::CmdLog) -> (Vec<f64>, Vec<f64>) {
+    let ff = embed::ffmpeg_path();
+    let run = |vf: &str| -> Vec<f64> {
+        let args: Vec<String> = vec![
+            ff.to_string_lossy().to_string(),
+            "-hide_banner".into(),
+            "-loglevel".into(), "error".into(),
+            "-i".into(), ref_path.to_string_lossy().into(),
+            "-vf".into(), vf.into(),
+            "-an".into(), "-f".into(), "null".into(), "-".into(),
+        ];
+        let (ok, stdout, stderr) = crate::ffmpeg::run_cmd(&args, log);
+        if !ok { return Vec::new(); }
+        parse_signalstats_yavg(&format!("{}\n{}", stdout, stderr))
+    };
+    let luma = run("select='not(mod(n,3))',setpts=PTS-STARTPTS,signalstats,metadata=print:file=-");
+    let motion = run("select='not(mod(n,3))',setpts=PTS-STARTPTS,tblend=all_mode=difference,signalstats,metadata=print:file=-");
+    (luma, motion)
+}
+
+/// Parse `lavfi.signalstats.YAVG=<v>` lines produced by `metadata=print`.
+fn parse_signalstats_yavg(text: &str) -> Vec<f64> {
+    const KEY: &str = "lavfi.signalstats.YAVG=";
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(pos) = line.find(KEY)
+            && let Some(v) = parse_leading_number(&line[pos + KEY.len()..]) {
+                out.push(v);
+            }
+    }
+    out
+}
+
+/// Aggregate per-frame luma samples into (mean luma 0..255, fraction of frames under the dark
+/// threshold 48) plus the mean inter-frame motion energy. Empty input yields zeros.
+fn aggregate_luma_stats(yavg: &[f64], motion: &[f64]) -> (f64, f64, f64) {
+    let mean = |v: &[f64]| if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 };
+    let dark_frac = if yavg.is_empty() {
+        0.0
+    } else {
+        yavg.iter().filter(|v| **v < 48.0).count() as f64 / yavg.len() as f64
+    };
+    (mean(yavg), dark_frac, mean(motion))
+}
+
+/// Warm-start CRF offset (negative = start closer to lossless) for dark chunks: shadows amplify
+/// banding and noise, so the closed loop needs more quality headroom up front and burns fewer
+/// retries. Pure logic so it is unit-testable without ffmpeg.
+fn darkness_offset(luma_avg: f64, dark_frac: f64) -> f64 {
+    if dark_frac >= 0.8 || luma_avg < 25.0 {
+        -4.0
+    } else if dark_frac >= 0.5 || luma_avg < 40.0 {
+        -2.0
+    } else {
+        0.0
+    }
+}
+
 /// Parse the leading decimal number of a string, e.g. `"0.967866 (14.93)"` -> `Some(0.967866)`.
 fn parse_leading_number(s: &str) -> Option<f64> {
     let digits: String = s.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
@@ -1623,6 +1684,17 @@ fn percentile_25(vals: &[f64]) -> f64 {
                             }
                             ref_exact_seek_done = true;
                         }
+                        // Darkness / motion probe on the reference clip (already extracted):
+                        // shadows and heavy inter-frame motion are the content classes the base
+                        // CRF under-provisions, so measure them here and start the closed loop
+                        // closer to lossless when the chunk is dark. Two short filter passes on
+                        // a clip that already exists; skipped for chunks reused from cache.
+                        let (yavg_samples, motion_samples) = probe_clip_luma_motion(&ref_path, log);
+                        let (luma_avg, dark_frac, motion_avg) = aggregate_luma_stats(&yavg_samples, &motion_samples);
+                        let dark_off = darkness_offset(luma_avg, dark_frac);
+                        if dark_off != 0.0 {
+                            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] dark scene luma avg={luma_avg:.1} dark={:.0}% motion={motion_avg:.2} -> warm-start offset {dark_off:+.0}", dark_frac * 100.0));
+                        }
                         // Warm-start the initial CRF from the rolling mean of recent winning CRFs, blended
                         // with this chunk's relative scene-complexity offset vs. the base CRF.
                         let base_crf = quality_to_crf(target_quality) as f64;
@@ -1640,6 +1712,15 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         cur_crf = high_grain_initial_crf(cur_crf, target_quality, grain);
                         if cur_crf != pre_grain_crf {
                             crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] high-grain warm-start crf={pre_grain_crf:.1} -> {cur_crf:.1} (grain={grain}, target={target_quality:.0})"));
+                        }
+                        // Dark-scene offset: shadows amplify banding/noise, so start closer to
+                        // lossless when the probe flagged the chunk as dark.
+                        if dark_off != 0.0 {
+                            let pre_dark_crf = cur_crf;
+                            cur_crf = (cur_crf + dark_off).clamp(HARD_CRF_FLOOR, CRF_CEIL);
+                            if cur_crf != pre_dark_crf {
+                                crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] dark warm-start crf={pre_dark_crf:.1} -> {cur_crf:.1}"));
+                            }
                         }
                         
                          for a in 0..=MAX_RETRIES {
@@ -2386,6 +2467,24 @@ use std::sync::{Arc, Mutex};
 
     fn fixture_output(stem: &str) -> String {
         crate::test_utils::temp_output(stem).to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn parses_signalstats_yavg_and_darkness_tiers() {
+        let text = "frame:0    pts:0       pts_time:0\nlavfi.signalstats.YAVG=181.426\nlavfi.signalstats.YMIN=102\nlavfi.signalstats.YAVG=12.5\n";
+        let v = super::parse_signalstats_yavg(text);
+        assert_eq!(v, vec![181.426, 12.5]);
+        assert_eq!(super::darkness_offset(90.0, 0.1), 0.0);
+        assert_eq!(super::darkness_offset(35.0, 0.2), -2.0);
+        assert_eq!(super::darkness_offset(80.0, 0.6), -2.0);
+        assert_eq!(super::darkness_offset(20.0, 0.3), -4.0);
+        assert_eq!(super::darkness_offset(80.0, 0.9), -4.0);
+        let (luma, dark, motion) = super::aggregate_luma_stats(&[10.0, 20.0, 200.0], &[5.0, 5.0]);
+        assert!((luma - 76.6667).abs() < 0.001);
+        assert!((dark - 2.0 / 3.0).abs() < 0.001);
+        assert!((motion - 5.0).abs() < 1e-9);
+        let (luma, dark, motion) = super::aggregate_luma_stats(&[], &[]);
+        assert_eq!((luma, dark, motion), (0.0, 0.0, 0.0));
     }
 
     #[test]
