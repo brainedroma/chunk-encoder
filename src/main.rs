@@ -4321,6 +4321,22 @@ fn run_queue_worker(
         let Some(idx) = idx else { break };
         let (input, output, item_target, item_custom, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks, item_bd) = {
             let mut q = queue.lock().unwrap();
+            // Folder-master stream selection for the encode-time inheritance fallback below.
+            let (my_path, my_parent) = match q.get(idx) {
+                Some(it) => (it.input_path.clone(), it.input_path.parent().map(|p| p.to_path_buf())),
+                None => continue,
+            };
+            let master_sel: Option<(PathBuf, tracks::TrackSelection)> = q
+                .iter()
+                .find(|m| {
+                    m.input_path != my_path
+                        && m.folder_sync
+                        && m.track_selection.is_some()
+                        && my_parent
+                            .as_ref()
+                            .is_some_and(|p| m.input_path.parent() == Some(p.as_path()))
+                })
+                .map(|m| (m.input_path.clone(), m.track_selection.clone().unwrap()));
             let it = match q.get_mut(idx) {
                 Some(it) => it,
                 None => continue,
@@ -4352,7 +4368,27 @@ fn run_queue_worker(
             let item_preset = effective_preset(it, preset_idx);
             let item_audio = audio_codec_args(effective_audio_idx(it, audio_codec_idx));
             let item_stereo = effective_stereo3d(it, stereo_3d);
-            let item_tracks = it.track_selection.clone();
+            let mut item_tracks = it.track_selection.clone();
+            if item_tracks.is_none() {
+                // Inherit the folder master's stream selection when the background
+                // "Apply to folder" sync never reached this item (Start pressed before it
+                // finished, or the item added after the selection was made). The fingerprint
+                // check keeps the indices meaningful on different track layouts.
+                if let Some((mpath, msel)) = &master_sel {
+                    let pi = tracks::probe_item(&it.input_path, &log, None, None);
+                    let mi = tracks::probe_item(mpath, &log, None, None);
+                    if tracks::fingerprint(&pi) == tracks::fingerprint(&mi) {
+                        crate::ffmpeg::log_push(
+                            &log,
+                            format!(
+                                "[QUEUE] inherited folder-master stream selection for {}",
+                                it.input_path.file_name().map(|f| f.to_string_lossy()).unwrap_or_default()
+                            ),
+                        );
+                        item_tracks = Some(msel.clone());
+                    }
+                }
+            }
             let item_bd = it.bd_playlist.or(bd_playlist);
             if it.format_override.is_some() {
                 // Defensive re-derivation: the UI already recomputes output_path when the
