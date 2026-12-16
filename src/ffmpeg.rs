@@ -6,7 +6,22 @@ use std::time::{Duration, Instant};
 
 /// Color-coded log entry for the GUI console.
 #[derive(Debug, Clone)]
-pub struct LogEntry { pub msg: String, pub level: LogLevel, pub id: u64 }
+pub struct LogEntry { pub msg: String, pub level: LogLevel, pub id: u64, pub ts_ms: u64 }
+
+/// Format a unix-millis timestamp as local wall clock "HH:MM:SS.mmm" (DST-aware) for the log
+/// line prefixes. Falls back to a raw "+Nms" marker when the clock is out of range.
+pub fn fmt_log_ts(ts_ms: u64) -> String {
+    let secs = (ts_ms / 1000) as i64;
+    let ms = ts_ms % 1000;
+    match time::OffsetDateTime::from_unix_timestamp(secs) {
+        Ok(dt) => {
+            let off = time::UtcOffset::local_offset_at(dt).unwrap_or(time::UtcOffset::UTC);
+            let local = dt.to_offset(off);
+            format!("{:02}:{:02}:{:02}.{:03}", local.hour(), local.minute(), local.second(), ms)
+        }
+        Err(_) => format!("+{ts_ms}ms"),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Copy)]
 pub enum LogLevel { Info, Warning, Retry, Error, Success }
@@ -45,7 +60,11 @@ impl LogStore {
             }
         }
         self.next_id += 1;
-        self.entries.push_back(LogEntry { msg: msg.to_string(), level, id: self.next_id });
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.entries.push_back(LogEntry { msg: msg.to_string(), level, id: self.next_id, ts_ms });
     }
 }
 

@@ -631,6 +631,8 @@ struct SavedPrefs {
     skip_existing: bool,
     save_log: bool,
     hide_ffmpeg_cmds: bool,
+    /// Prefix every console line with its local wall-clock time (persisted).
+    log_timestamps: bool,
     audio_codec_idx: usize,
     /// 3D stereoscopy mode: Auto / Off / SBS / TAB (persisted as "stereo_3d_mode").
     stereo_3d: stereo3d::Stereo3dSetting,
@@ -703,6 +705,7 @@ fn load_settings() -> Option<SavedPrefs> {
         skip_existing: v.get("skip_existing").and_then(|x| x.as_bool()).unwrap_or(true),
         save_log: v.get("save_log").and_then(|x| x.as_bool()).unwrap_or(false),
         hide_ffmpeg_cmds: v.get("hide_ffmpeg_cmds").and_then(|x| x.as_bool()).unwrap_or(true),
+        log_timestamps: v.get("log_timestamps").and_then(|x| x.as_bool()).unwrap_or(true),
         audio_codec_idx: v.get("audio_codec_idx").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(0).min(AUDIO_CODEC_OPTIONS.len() - 1),
         stereo_3d: v.get("stereo_3d_mode")
             .and_then(|x| x.as_str())
@@ -758,6 +761,7 @@ fn save_settings(p: &SavedPrefs) {
         "skip_existing": p.skip_existing,
         "save_log": p.save_log,
         "hide_ffmpeg_cmds": p.hide_ffmpeg_cmds,
+        "log_timestamps": p.log_timestamps,
         "audio_codec_idx": p.audio_codec_idx,
         "stereo_3d_mode": serde_json::to_value(p.stereo_3d).unwrap_or(serde_json::Value::String("auto".into())),
         "track_filter": serde_json::to_value(&p.track_filter).unwrap_or(serde_json::Value::Null),
@@ -1326,6 +1330,8 @@ pub struct ChunkEncoderApp {
     seek_lookback_s: f64,
     // Hide raw ffmpeg/ffprobe command lines in the console view.
     hide_ffmpeg_cmds: bool,
+    /// Prefix every console line with its local wall-clock time (persisted).
+    log_timestamps: bool,
     // Index into AUDIO_CODEC_OPTIONS for the non-video stream's remux codec.
     audio_codec_idx: usize,
     // Index into stereo3d::STEREO_3D_LABELS for the 3D mode selection (Auto/Off/SBS/TAB).
@@ -1458,17 +1464,17 @@ impl ChunkEncoderApp {
         // Restore persisted UI settings from settings.json next to the executable (if present).
         let saved = load_settings();
         let (encoder_idx, format_idx, target_quality, target_custom, film_grain_mode, film_grain_level, ten_bit, floor_enabled, floor_pct,
-            theme_mode, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, save_log, hide_ffmpeg_cmds, audio_codec_idx, stereo_3d, saved_prefs) =
+            theme_mode, preset_idx, workers, batch_output_dir, add_av1_suffix, skip_existing, save_log, hide_ffmpeg_cmds, log_timestamps, audio_codec_idx, stereo_3d, saved_prefs) =
             match saved {
                 Some(p) => {
                     let batch_output_dir = if p.batch_output_dir.is_empty() { None } else { Some(PathBuf::from(p.batch_output_dir.clone())) };
                     (p.encoder_idx, p.format_idx, p.target_quality, p.target_custom, p.film_grain_mode, p.film_grain_level, p.ten_bit, p.floor_enabled,
                         p.floor_pct, p.theme_mode, p.preset_idx, p.workers,
-                        batch_output_dir, p.add_av1_suffix, p.skip_existing, p.save_log, p.hide_ffmpeg_cmds, p.audio_codec_idx, p.stereo_3d, p,
+                        batch_output_dir, p.add_av1_suffix, p.skip_existing, p.save_log, p.hide_ffmpeg_cmds, p.log_timestamps, p.audio_codec_idx, p.stereo_3d, p,
                     )
                 }
                 None => (
-                    0, 0, 94.0, false, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, 0, stereo3d::Stereo3dSetting::Auto,
+                    0, 0, 94.0, false, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, true, 0, stereo3d::Stereo3dSetting::Auto,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
@@ -1488,6 +1494,7 @@ impl ChunkEncoderApp {
                         skip_existing: true,
                         save_log: false,
                         hide_ffmpeg_cmds: true,
+                        log_timestamps: true,
                         audio_codec_idx: 0,
                         stereo_3d: stereo3d::Stereo3dSetting::Auto,
                         track_filter: tracks::TrackFilter::default(),
@@ -1565,6 +1572,7 @@ impl ChunkEncoderApp {
             save_log,
             seek_lookback_s: chunk_encode::DEFAULT_SEEK_LOOKBACK_S,
             hide_ffmpeg_cmds,
+            log_timestamps,
             audio_codec_idx,
             stereo_3d_idx,
             track_filter: saved_prefs.track_filter.clone(),
@@ -2370,6 +2378,7 @@ impl ChunkEncoderApp {
                 skip_existing: self.skip_existing,
                 save_log: self.save_log,
                 hide_ffmpeg_cmds: self.hide_ffmpeg_cmds,
+            log_timestamps: self.log_timestamps,
                 audio_codec_idx: self.audio_codec_idx,
                 stereo_3d: match self.stereo_3d_idx {
                     1 => stereo3d::Stereo3dSetting::Off,
@@ -4220,7 +4229,13 @@ impl ChunkEncoderApp {
         // "Hide cmds" filters raw command lines (ffmpeg and the VMAF CLI) out of both the view and the copy buffer.
         let copy_text = entries.iter()
             .filter(|e| !self.hide_ffmpeg_cmds || !crate::ffmpeg::is_ffmpeg_command_line(&e.msg))
-            .map(|e| e.msg.as_str())
+            .map(|e| {
+                if self.log_timestamps {
+                    format!("{} {}", crate::ffmpeg::fmt_log_ts(e.ts_ms), e.msg)
+                } else {
+                    e.msg.clone()
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
         s.horizontal(|h| {
@@ -4230,6 +4245,8 @@ impl ChunkEncoderApp {
                 .on_hover_text("Stream the full job log to <output>.log next to the output file.");
             h.checkbox(&mut self.hide_ffmpeg_cmds, "Hide cmds")
                 .on_hover_text("Filter raw ffmpeg/ffprobe and VMAF CLI command lines off the console view.");
+            h.checkbox(&mut self.log_timestamps, "Timestamps")
+                .on_hover_text("Prefix every console line with its local wall-clock time, to measure how long operations take.");
             let mode_label = match self.theme_mode {
                 ThemeMode::Auto => if self.theme_dark { "Auto (Dark)" } else { "Auto (Light)" },
                 ThemeMode::Dark => "Dark",
@@ -4264,7 +4281,12 @@ impl ChunkEncoderApp {
                     .show(c, |inner| {
                         for e in entries.into_iter().filter(|e| !self.hide_ffmpeg_cmds || !crate::ffmpeg::is_ffmpeg_command_line(&e.msg)) {
                             let color = log_line_color(&e.msg, e.level, self.theme_dark);
-                            inner.label(RichText::new(e.msg).monospace().color(color));
+                            let text = if self.log_timestamps {
+                                format!("{} {}", crate::ffmpeg::fmt_log_ts(e.ts_ms), e.msg)
+                            } else {
+                                e.msg.clone()
+                            };
+                            inner.label(RichText::new(text).monospace().color(color));
                         }
                     });
             });
@@ -5106,7 +5128,7 @@ fn run_cli(args: &[String]) -> i32 {
 
     // Print startup log entries (e.g. missing ffmpeg/ffprobe).
     for e in crate::ffmpeg::take_entries(&app.shared_log) {
-        println!("{}", e.msg);
+        println!("{}", if app.log_timestamps { format!("{} {}", crate::ffmpeg::fmt_log_ts(e.ts_ms), e.msg) } else { e.msg.clone() });
     }
 
     // Apply CLI overrides on top of the settings.json defaults.
@@ -5270,7 +5292,7 @@ fn run_cli(args: &[String]) -> i32 {
     let mut last_status = String::new();
     while app.busy.load(Ordering::Relaxed) {
         for e in crate::ffmpeg::take_entries(&app.shared_log) {
-            println!("{}", e.msg);
+            println!("{}", if app.log_timestamps { format!("{} {}", crate::ffmpeg::fmt_log_ts(e.ts_ms), e.msg) } else { e.msg.clone() });
         }
         let p = app.progress.lock().unwrap();
         let pct = if p.total_chunks > 0 { p.completed as f64 * 100.0 / p.total_chunks as f64 } else { 0.0 };
@@ -5298,7 +5320,7 @@ fn run_cli(args: &[String]) -> i32 {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     for e in crate::ffmpeg::take_entries(&app.shared_log) {
-        println!("{}", e.msg);
+        println!("{}", if app.log_timestamps { format!("{} {}", crate::ffmpeg::fmt_log_ts(e.ts_ms), e.msg) } else { e.msg.clone() });
     }
 
     // Final summary + exit code.
@@ -6151,6 +6173,7 @@ mod tests {
             skip_existing: false,
             save_log: true,
             hide_ffmpeg_cmds: true,
+            log_timestamps: true,
             audio_codec_idx: 2,
             stereo_3d: stereo3d::Stereo3dSetting::Sbs,
             track_filter: tracks::TrackFilter { keep_all: false, langs: vec!["ita".to_string()], chapters: false, attachments: true },
