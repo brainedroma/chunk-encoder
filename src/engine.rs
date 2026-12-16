@@ -59,6 +59,10 @@ pub struct EngineResult {
     pub final_denoised: Option<(f64, f64)>,
     /// Explanatory note when the whole-file check reads far below the per-chunk ledger.
     pub final_note: Option<String>,
+    /// Plain (no denoise) score measured on the same windows as the grain-matched check.
+    pub final_win_plain: Option<(f64, f64)>,
+    /// Human-readable description of the windows the grain-matched check measured.
+    pub final_win_desc: Option<String>,
     /// Per-chunk outcomes collected during the encode (aligned by chunk index).
     pub chunks: Vec<crate::chunk_encode::ChunkOutcome>,
     /// Human-readable descriptions of the external .srt subtitles discovered next to the source.
@@ -137,6 +141,8 @@ pub fn run_workflow(
                     final_drops: None,
                     final_denoised: None,
                     final_note: None,
+                    final_win_plain: None,
+                    final_win_desc: None,
                     chunks: vec![],
                     external_subtitles: vec![],
                     external_audio: vec![],
@@ -341,6 +347,8 @@ pub fn run_workflow(
             final_drops: None,
             final_denoised: None,
             final_note: None,
+            final_win_plain: None,
+            final_win_desc: None,
             chunks: vec![],
             external_subtitles: vec![],
             external_audio: vec![],
@@ -546,6 +554,8 @@ pub fn run_workflow(
     let mut final_drops: Option<crate::quality::DropStats> = None;
     let mut final_denoised: Option<(f64, f64)> = None;
     let mut final_note: Option<String> = None;
+    let mut final_win_plain: Option<(f64, f64)> = None;
+    let mut final_win_desc: Option<String> = None;
     if success && matches!(backend, crate::quality::MetricBackend::VmaF) {
         let vt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
         let fps = src.as_ref().map(|s| if s.fps_den > 0 { s.fps_num as f64 / s.fps_den as f64 } else { 0.0 }).unwrap_or(0.0);
@@ -599,12 +609,35 @@ pub fn run_workflow(
             }
             Err(e) => crate::ffmpeg::log_warning(log, format!("[VMAF] final whole-file check failed: {e}")),
         }
-        // Grain-matched diagnostic: when the plain p5 looks bad, a second measurement with a
-        // light denoise on both sides tells grain mismatch apart from real quality loss.
+        // Grain-matched diagnostic: when the plain p5 looks bad, measure ONLY the drop
+        // regions (or a centered slice when none were recorded) with a light denoise on
+        // both sides: seconds instead of a full-episode decode, same signal.
         if let Some((_, p5)) = final_check
             && p5 < 60.0
         {
-            match crate::quality::verify_denoised(
+            let mut windows: Vec<(f64, f64)> = Vec::new();
+            if let Some(d) = &final_drops {
+                let mut runs = d.runs.clone();
+                runs.sort_by(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
+                for r in runs.into_iter() {
+                    let overlap = windows.iter().any(|(a, b)| r.0 < *b && *a < r.1);
+                    if overlap { continue; }
+                    windows.push((r.0 - 1.0, r.1 + 1.0));
+                    if windows.len() >= 3 { break; }
+                }
+            }
+            if windows.is_empty() {
+                if let Some(dur) = src.as_ref().map(|s| s.duration).filter(|d| *d > 120.0) {
+                    windows.push(((dur - 60.0) / 2.0, (dur + 60.0) / 2.0));
+                }
+            }
+            let desc = if windows.is_empty() {
+                "whole file".to_string()
+            } else {
+                windows.iter().map(|(a, b)| format!("{a:.1}-{b:.1}s")).collect::<Vec<_>>().join(", ")
+            };
+            final_win_desc = Some(desc.clone());
+            if let Ok(s) = crate::quality::verify_scored(
                 output,
                 &video_input,
                 ten_bit,
@@ -615,15 +648,38 @@ pub fn run_workflow(
                 vt,
                 vmaf_model,
                 &hdr.vmaf_color_flags(),
+                &windows,
+                false,
+            ) {
+                final_win_plain = Some((s.mean, s.p5));
+            }
+            match crate::quality::verify_scored(
+                output,
+                &video_input,
+                ten_bit,
+                log,
+                cancelled,
+                registry,
+                vmaftmp.as_path(),
+                vt,
+                vmaf_model,
+                &hdr.vmaf_color_flags(),
+                &windows,
+                true,
             ) {
                 Ok(s) => {
                     final_denoised = Some((s.mean, s.p5));
                     crate::ffmpeg::log_push(
                         log,
-                        format!("[VMAF] whole-file check (grain-matched denoise): mean={:.2} p5={:.2}", s.mean, s.p5),
+                        format!(
+                            "[VMAF] grain-matched check on {desc}: mean={:.2} p5={:.2} (plain same windows: {})",
+                            s.mean,
+                            s.p5,
+                            final_win_plain.map(|(m, p)| format!("{m:.2}/{p:.2}")).unwrap_or_else(|| "n/a".into())
+                        ),
                     );
                 }
-                Err(e) => crate::ffmpeg::log_warning(log, format!("[VMAF] grain-matched whole-file check failed: {e}")),
+                Err(e) => crate::ffmpeg::log_warning(log, format!("[VMAF] grain-matched check failed: {e}")),
             }
         }
         let _ = std::fs::remove_dir_all(&vmaftmp);
@@ -717,6 +773,8 @@ pub fn run_workflow(
         final_drops,
         final_denoised,
         final_note,
+        final_win_plain,
+        final_win_desc,
         chunks,
         external_subtitles,
         external_audio,

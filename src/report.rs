@@ -157,9 +157,13 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
             ));
         }
         if let Some((mean, p5)) = result.final_denoised {
+            let desc = result.final_win_desc.clone().unwrap_or_else(|| "whole file".to_string());
+            let plain = result
+                .final_win_plain
+                .map(|(m, p)| format!(" (plain same windows: {m:.2}/{p:.2})"))
+                .unwrap_or_default();
             s.push_str(&format!(
-                "  Whole-file check (grain-matched denoise): mean={:.2} p5={:.2}\n",
-                mean, p5
+                "  Grain-matched check on {desc}: mean={mean:.2} p5={p5:.2}{plain}\n"
             ));
         }
         if let Some(note) = &result.final_note {
@@ -287,6 +291,8 @@ mod tests {
                 runs: vec![(2273.9, 2274.9), (2436.6, 2504.0)],
             }),
             final_denoised: Some((96.5, 93.0)),
+            final_win_plain: Some((95.0, 92.0)),
+            final_win_desc: Some("100.0-101.0s, 200.0-201.0s".into()),
             final_note: Some(
                 "whole-file p5 36.19 reads well below the per-chunk ledger p5 93.76: isolated dark frames where the synthesized film grain mismatches the source dominate the whole-file percentiles; the per-chunk ledger stays the quality gate"
                     .into(),
@@ -347,6 +353,10 @@ mod tests {
         assert!(content.contains("Model used: version=vmaf_v1.0.16_3d0h"), "missing VMAF model line");
         assert!(content.contains("Final whole-file check: mean=97.08 p5=94.96"), "missing final whole-file check line");
         assert!(content.contains("Note: whole-file p5 36.19 reads well below the per-chunk ledger"), "missing whole-file collapse note");
+        assert!(
+            content.contains("Grain-matched check on 100.0-101.0s, 200.0-201.0s: mean=96.50 p5=93.00 (plain same windows: 95.00/92.00)"),
+            "missing grain-matched window line"
+        );
         // Per-chunk CRF / retry / grain statistics.
         assert!(content.contains("CRF range used: 16 - 20"), "missing CRF range");
         assert!(content.contains("Chunks requiring retry: 1 (1 extra attempts)"), "missing retry stats");

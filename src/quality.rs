@@ -302,7 +302,7 @@ pub fn verify_chunk(
 ) -> Result<ChunkScore, String> {
     match backend {
         // VMAF: parse per-frame scores from the JSON log so static frames don't mask action spikes.
-        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, false, 0.0).map(|(s, _)| s),
+        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, None, false, 0.0).map(|(s, _)| s),
         // XPSNR: per-frame dB values from the dedicated filter, combined over Y/U/V.
         MetricBackend::Xpsnr => run_xpsnr_compare(encoded, ref_path, log, cancelled, registry, cwd, vmaf_threads),
         // Aggregate SSIM fallback mapped onto the same 0..100 scale (single value -> both stats).
@@ -331,7 +331,7 @@ pub fn verify_chunk_with_drops(
     fps: f64,
 ) -> Result<(ChunkScore, DropStats), String> {
     match backend {
-        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, false, fps),
+        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, None, false, fps),
         MetricBackend::Xpsnr => run_xpsnr_compare(encoded, ref_path, log, cancelled, registry, cwd, vmaf_threads).map(|s| (s, DropStats::default())),
         MetricBackend::Ssim => {
             let v = measure_pair_metric(ref_path, encoded, "ssim", log, cancelled, registry, cwd, vmaf_threads).unwrap_or_default();
@@ -343,6 +343,7 @@ pub fn verify_chunk_with_drops(
 
 /// Grain-matched diagnostic: the same comparison with a light denoise applied to both sides, so
 /// the whole-file number separates "grain mismatch" from "quality loss". Scores only.
+#[allow(dead_code)]
 pub fn verify_denoised(
     encoded: &str,
     ref_path: &str,
@@ -354,11 +355,48 @@ pub fn verify_denoised(
     vmaf_threads: usize,
     vmaf_model: Option<&str>,
     color_flags: &[String],
+    windows: &[(f64, f64)],
 ) -> Result<ChunkScore, String> {
-    run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, true, 0.0).map(|(s, _)| s)
+    verify_scored(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, windows, true)
 }
 
-fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize, vmaf_model: Option<&str>, color_flags: &[String], denoise: bool, fps: f64) -> Result<(ChunkScore, DropStats), String> {
+/// Same comparison over an explicit list of time windows (start, end in seconds); an empty
+/// list measures the whole file. Used by the grain-matched diagnostic so it costs seconds
+/// instead of the full-episode decode when only the drop regions matter.
+pub fn verify_scored(
+    encoded: &str,
+    ref_path: &str,
+    ten_bit: bool,
+    log: &crate::ffmpeg::CmdLog,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    registry: Option<&crate::ffmpeg::ProcessRegistry>,
+    cwd: &std::path::Path,
+    vmaf_threads: usize,
+    vmaf_model: Option<&str>,
+    color_flags: &[String],
+    windows: &[(f64, f64)],
+    denoise: bool,
+) -> Result<ChunkScore, String> {
+    let mut means: Vec<f64> = Vec::new();
+    let mut p5s: Vec<f64> = Vec::new();
+    let list: Vec<Option<(f64, f64)>> = if windows.is_empty() {
+        vec![None]
+    } else {
+        windows.iter().map(|&w| Some(w)).collect()
+    };
+    for window in list {
+        let (s, _) = run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, window, denoise, 0.0)?;
+        means.push(s.mean);
+        p5s.push(s.p5);
+    }
+    let n = means.len() as f64;
+    Ok(ChunkScore {
+        mean: means.iter().sum::<f64>() / n,
+        p5: p5s.iter().cloned().fold(f64::INFINITY, f64::min),
+    })
+}
+
+fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize, vmaf_model: Option<&str>, color_flags: &[String], window: Option<(f64, f64)>, denoise: bool, fps: f64) -> Result<(ChunkScore, DropStats), String> {
     if !fs::exists(encoded).unwrap_or(false) || !fs::exists(ref_path).unwrap_or(false) {
         return Err(format!("reference/encoded chunk missing ({encoded}/{ref_path})"));
     }
@@ -369,7 +407,7 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
     // while the CLI runs the v1.0.16 and HDR models from JSON. When the CLI is absent or
     // fails, fall through to the ffmpeg libvmaf filter below.
     let content: String = {
-        match cli_measure(seq, ref_path, encoded, ten_bit, vmaf_model, log, cancelled, registry, cwd) {
+        match cli_measure(seq, ref_path, encoded, ten_bit, vmaf_model, log, cancelled, registry, cwd, window) {
         // The denoise diagnostic skips the CLI (it would need extra filtered y4m
         // conversions) and falls through to the libvmaf filter path below, where
         // hqdn3d is applied to both sides.
@@ -405,6 +443,14 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
                 ];
                 for p in [ref_path, encoded] {
                     cmd.extend(color_flags.iter().cloned());
+                    // Time-window seek (input option before -i): the grain-matched
+                    // diagnostic measures only the drop regions, not the whole episode.
+                    if let Some((s, e)) = window {
+                        cmd.push("-ss".into());
+                        cmd.push(format!("{s:.3}"));
+                        cmd.push("-t".into());
+                        cmd.push(format!("{:.3}", (e - s).max(0.001)));
+                    }
                     cmd.push("-i".into());
                     cmd.push((*p).into());
                 }
@@ -464,7 +510,7 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
 /// falls back to the ffmpeg libvmaf filter). The CLI only reads y4m/yuv inputs and parses
 /// its `-m` value as colon-delimited params, so everything is passed relative to the exe
 /// directory (drive-letter colons would break the option string).
-fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_model: Option<&str>, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path) -> Option<Result<String, String>> {
+fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_model: Option<&str>, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, window: Option<(f64, f64)>) -> Option<Result<String, String>> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     // The CLI ships as vmaf.exe on Windows and as a plain ELF (vmaf) on Linux.
     let vexe_name = if cfg!(windows) { "vmaf.exe" } else { "vmaf" };
@@ -518,15 +564,24 @@ fn cli_measure(seq: u64, ref_path: &str, encoded: &str, ten_bit: bool, vmaf_mode
         let dir = work_dirs[attempt].clone();
         let mut conv_err: Option<String> = None;
         for (src, dst) in [(ref_path, ref_y4m.as_str()), (encoded, enc_y4m.as_str())] {
-            let cmd = vec![
+            let mut cmd: Vec<String> = vec![
                 ff.clone(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
+            ];
+            // Time-window seek: convert only the requested slice of both sides.
+            if let Some((s, e)) = window {
+                cmd.push("-ss".into());
+                cmd.push(format!("{s:.3}"));
+                cmd.push("-t".into());
+                cmd.push(format!("{:.3}", (e - s).max(0.001)));
+            }
+            cmd.extend([
                 "-i".into(), src.into(), "-pix_fmt".into(), pix.into(), "-strict".into(), "-1".into(),
                 // passthrough: never resample to a CFR grid. A constant start offset in the encoded
                 // file (a few ms, e.g. introduced by the remux stage) would otherwise make the muxer
                 // duplicate the first frame to fill the empty t=0 slot, shifting every frame by one
                 // against the reference and collapsing the measurement (21.7 instead of ~97).
                 "-fps_mode".into(), "passthrough".into(), dst.into(),
-            ];
+            ]);
             let (ok, _, err) = crate::ffmpeg::run_cmd_cancelled(&cmd, log, cancelled, registry, Some(&dir));
             if !ok {
                 conv_err = Some(format!("y4m conversion failed: {}", err.lines().last().map(|l| l.trim()).unwrap_or("no stderr")));
