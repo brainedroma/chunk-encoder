@@ -272,14 +272,20 @@ pub fn current_job_state(input: &str, encoder: &str, preset_args: &[String], tar
 
 /// Remove orphaned temp files (references, per-attempt chunk files, .tmp.mp4) left by a previous
 /// run that crashed/cancelled — but keep canonical chunks so they can be reused.
-fn clean_orphan_files(wd: &Path) {
+/// Set by the UI when the run is stopped with the non-destructive "Stop": workers then keep
+/// the in-flight chunk's reference clip so a resume does not re-extract it. The destructive
+/// "Cancel" clears it. A plain global by design: the flag lives for the app session and is
+/// reset on every start.
+pub static STOP_PRESERVE_REFS: AtomicBool = AtomicBool::new(false);
+
+fn clean_orphan_files(wd: &Path, keep_refs: bool) {
     if let Ok(entries) = fs::read_dir(wd) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_ref = name.starts_with("ref_") && name.ends_with(".mp4");
             let is_attempt = name.starts_with("chunk_") && name.ends_with(".mp4")
                 && name["chunk_".len()..name.len() - 4].contains('_');
-            if is_ref || is_attempt || name.ends_with(".tmp.mp4") {
+            if (is_ref && !keep_refs) || is_attempt || name.ends_with(".tmp.mp4") {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -708,6 +714,17 @@ fn crf_to_record(used_crf: f64, _base_crf: f64, attempt_zero: bool, mean: f64, t
     } else {
         used_crf
     }
+}
+
+/// Load the workdir state.json for `output` and return it when its fingerprint matches the
+/// current parameters (and source). The UI uses this to label the start button "Resume" and
+/// to report how many chunks a resume would skip.
+pub fn matching_state(output: &str, input: &str, encoder: &str, preset_args: &[String], target_quality: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool) -> Option<JobState> {
+    let wd = crate::embed::job_tmp_dir(std::path::Path::new(output));
+    let text = std::fs::read_to_string(wd.join("state.json")).ok()?;
+    let loaded: JobState = serde_json::from_str(&text).ok()?;
+    let current = current_job_state(input, encoder, preset_args, target_quality, min_bitrate_fraction, film_grain_mode, ten_bit);
+    if loaded.matches_job_params(&current) { Some(loaded) } else { None }
 }
 
 /// Map the measured VMAF deficit below `target_quality` to a discrete CRF reduction step for the
@@ -1500,7 +1517,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
             // Import the verified-chunk ledger from the previous run so this resume can skip both
             // reference extraction and verification for those chunks (zero recompute).
             current_state.completed_chunks.extend(loaded.completed_chunks);
-            clean_orphan_files(&wd);
+            clean_orphan_files(&wd, true);
         }
     } else {
         crate::ffmpeg::log_push(log, "[RESUME] Parameters changed or state missing — clearing stale cache".into());
@@ -1852,11 +1869,16 @@ Ok(sc) => {
                         }
                         }
                     }
-                    // Cancelled mid-attempt: drop the partial attempt file + reference clip and stop this worker.
+                    // Cancelled mid-attempt: drop the partial attempt file and stop this worker.
+                    // The reference clip survives when the run was stopped with the
+                    // non-destructive "Stop" (STOP_PRESERVE_REFS), so a resume reuses it.
                     if cancelled_mid {
                         if let Some(pe) = &last_enc { let _ = fs::remove_file(pe); }
-                        let _ = fs::remove_file(&ref_path);
-                        crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] cancelled mid-attempt — removed partial files"));
+                        let kept = STOP_PRESERVE_REFS.load(Ordering::Relaxed);
+                        if !kept {
+                            let _ = fs::remove_file(&ref_path);
+                        }
+                        crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] stopped mid-attempt — removed partial files{}", if kept { " (reference kept)" } else { "" }));
                         break;
                     }
                     // Atomic promotion: stage the winning attempt as chunk_{idx}.tmp.mp4 then rename to the

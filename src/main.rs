@@ -1881,6 +1881,7 @@ impl ChunkEncoderApp {
         let track_filter = self.track_filter.clone();
         let source_track_selection = self.source_track_selection.clone();
         self.cancelled.store(false, Ordering::Relaxed);
+        crate::chunk_encode::STOP_PRESERVE_REFS.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
             let _ = embed::ffmpeg_path();
@@ -1909,6 +1910,7 @@ impl ChunkEncoderApp {
         self.cached_result = None;
         self.busy.store(false, Ordering::Relaxed);
         self.cancelled.store(false, Ordering::Relaxed);
+        crate::chunk_encode::STOP_PRESERVE_REFS.store(false, Ordering::Relaxed);
         self.encode_started_at = None;
         self.final_elapsed = None;
         self.final_summary = None;
@@ -2204,6 +2206,7 @@ impl ChunkEncoderApp {
         let track_filter = self.track_filter.clone();
         self.stop_after_current.store(false, Ordering::Relaxed);
         self.cancelled.store(false, Ordering::Relaxed);
+        crate::chunk_encode::STOP_PRESERVE_REFS.store(false, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         self.progress.lock().unwrap().queue_summary = None;
         let metric_idx = self.metric_idx;
@@ -3979,9 +3982,6 @@ impl ChunkEncoderApp {
 
     fn draw_bottom_buttons(&mut self, s: &mut Ui) {
         let busy = self.busy.load(Ordering::Relaxed);
-        let resolved_out = self.resolved_output(self.source_path.as_str(), CONTAINERS[self.format_idx], &self.output_path);
-        let out_dir = std::path::PathBuf::from(&resolved_out).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
-        let out_exists = std::fs::metadata(&resolved_out).is_ok();
         let src_label = self.source_info_label();
         // Left group: Start / Cancel / Reset. Right group: Open Output Folder + source info,
         // pushed to the right edge of the bar.
@@ -3998,7 +3998,31 @@ impl ChunkEncoderApp {
                 if !busy {
                     // Amber accent button: an explicit fill overrides egui's hover/press states,
                     // so the slight brighten on hover is drawn as a translucent overlay on top.
-                    let start_label = if queue_pending > 0 { "Start Queue" } else { "Start Encode" };
+                    // The label flips to "Resume Queue" when the first pending item has a
+                    // resumable state: completed chunks and the scene plan are kept.
+                    let resumable_chunks = if queue_pending > 0 {
+                        let first = self.queue.lock().unwrap().iter()
+                            .find(|it| matches!(it.status, QueueStatus::Pending))
+                            .map(|it| (it.input_path.display().to_string(), it.output_path.display().to_string()));
+                        match first {
+                            Some((ip, op)) => {
+                                let enc = String::from(crate::config::encoders()[self.encoder_idx].name);
+                                let pa = crate::config::preset_args(&enc, self.preset_idx);
+                                let frac = if self.floor_enabled { f64::from(self.floor_pct) / 100.0 } else { 0.0 };
+                                crate::chunk_encode::matching_state(&op, &ip, &enc, &pa, f64::from(self.target_quality), frac, self.film_grain_mode, self.ten_bit)
+                                    .map(|s| s.completed_chunks.len())
+                                    .unwrap_or(0)
+                            }
+                            None => 0,
+                        }
+                    } else {
+                        0
+                    };
+                    let start_label = if queue_pending > 0 {
+                        if resumable_chunks > 0 { "Resume Queue" } else { "Start Queue" }
+                    } else {
+                        "Start Encode"
+                    };
                     // Single-file encode needs a source video that exists; the queue path only needs pending items.
                     let start_enabled = queue_pending > 0 || self.source_valid();
                     let response = h.add_enabled(start_enabled, egui::Button::new(RichText::new(start_label).color(Color32::from_rgb(23, 25, 28)).strong())
@@ -4008,10 +4032,12 @@ impl ChunkEncoderApp {
                             Color32::from_rgb(217, 119, 6)
                         })
                         .min_size(Vec2::new(130.0, 32.0)))
-                    .on_hover_text(if queue_pending > 0 {
-                        "Process queued items. Pending items resume their state after a Cancel."
+                    .on_hover_text(if queue_pending > 0 && resumable_chunks > 0 {
+                        format!("Resume queued items: {resumable_chunks} chunks are already encoded and will be skipped (scene plan and reference clips kept).")
+                    } else if queue_pending > 0 {
+                        "Process queued items. Pending items resume their state after a Stop.".to_string()
                     } else {
-                        "Encode the source video to the output path with the selected settings."
+                        "Encode the source video to the output path with the selected settings.".to_string()
                     });
                     if response.hovered() {
                         h.painter().rect_filled(response.rect, 6.0, Color32::from_white_alpha(30));
@@ -4020,16 +4046,19 @@ impl ChunkEncoderApp {
                         h.ctx().request_repaint();
                     }
                 } else {
-                    if h.add(egui::Button::new(RichText::new("Cancel").color(Color32::WHITE).strong())
-                        .fill(Color32::from_rgb(185, 28, 28))
+                    // Non-destructive stop: chunks, state.json and the in-flight reference clip
+                    // survive, so "Resume Queue" continues without re-extracting anything.
+                    if h.add(egui::Button::new(RichText::new("Stop").color(Color32::WHITE).strong())
+                        .fill(Color32::from_rgb(70, 70, 70))
                         .min_size(Vec2::new(130.0, 32.0)))
-                    .on_hover_text("Stop the current encode or queue run; pending queue items are kept for resuming.")
+                    .on_hover_text("Pause the run keeping chunks, state and reference clips; resume with \"Resume Queue\".")
                     .clicked() {
+                        crate::chunk_encode::STOP_PRESERVE_REFS.store(true, Ordering::Relaxed);
                         self.cancelled.store(true, Ordering::Relaxed);
                         if let Some(reg) = &self.cancel_registry { crate::ffmpeg::kill_active(reg); }
                         // Remaining pending items keep their status (the worker marks the in-flight
-                        // item Pending once it notices the cancel), so they resume on the next
-                        // Start Queue. Persist now for consistency with the UI.
+                        // item Pending once it notices the stop), so they resume on the next
+                        // Resume Queue. Persist now for consistency with the UI.
                         save_queue_state(&self.queue.lock().unwrap());
                         h.ctx().request_repaint();
                     }
@@ -4043,12 +4072,20 @@ impl ChunkEncoderApp {
                 }
             });
             g.with_layout(Layout::right_to_left(Align::Center), |h| {
-                if h.add_enabled(out_exists, egui::Button::new("Open Output Folder").min_size(Vec2::new(0.0, 32.0)))
-                    .on_hover_text("Open the output folder of the resolved output in the file explorer.")
-                    .clicked()
-                {
-                    open_folder(&out_dir);
-                    h.ctx().request_repaint();
+                // Destructive stop moved here (the old Open Output Folder slot): drops the
+                // in-flight chunk's reference clip too, on top of the partial attempt.
+                if busy {
+                    if h.add(egui::Button::new(RichText::new("Cancel").color(Color32::WHITE).strong())
+                        .fill(Color32::from_rgb(185, 28, 28))
+                        .min_size(Vec2::new(90.0, 32.0)))
+                    .on_hover_text("Destructive stop: also drops the in-flight chunk's reference clip. Completed chunks stay resumable.")
+                    .clicked() {
+                        crate::chunk_encode::STOP_PRESERVE_REFS.store(false, Ordering::Relaxed);
+                        self.cancelled.store(true, Ordering::Relaxed);
+                        if let Some(reg) = &self.cancel_registry { crate::ffmpeg::kill_active(reg); }
+                        save_queue_state(&self.queue.lock().unwrap());
+                        h.ctx().request_repaint();
+                    }
                 }
                 if !src_label.is_empty() {
                     // Exactly 32px tall like the buttons; text centers within that height.
