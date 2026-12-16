@@ -162,6 +162,9 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
                 mean, p5
             ));
         }
+        if let Some(note) = &result.final_note {
+            s.push_str(&format!("  Note: {note}\n"));
+        }
     }
 
     // Error.
@@ -284,6 +287,10 @@ mod tests {
                 runs: vec![(2273.9, 2274.9), (2436.6, 2504.0)],
             }),
             final_denoised: Some((96.5, 93.0)),
+            final_note: Some(
+                "whole-file p5 36.19 reads well below the per-chunk ledger p5 93.76: isolated dark frames where the synthesized film grain mismatches the source dominate the whole-file percentiles; the per-chunk ledger stays the quality gate"
+                    .into(),
+            ),
             chunks: vec![
                 crate::chunk_encode::ChunkOutcome {
                     file_size: 5_000_000,
@@ -339,6 +346,7 @@ mod tests {
         assert!(content.contains("Elapsed time: 1m 15s"), "missing elapsed time");
         assert!(content.contains("Model used: version=vmaf_v1.0.16_3d0h"), "missing VMAF model line");
         assert!(content.contains("Final whole-file check: mean=97.08 p5=94.96"), "missing final whole-file check line");
+        assert!(content.contains("Note: whole-file p5 36.19 reads well below the per-chunk ledger"), "missing whole-file collapse note");
         // Per-chunk CRF / retry / grain statistics.
         assert!(content.contains("CRF range used: 16 - 20"), "missing CRF range");
         assert!(content.contains("Chunks requiring retry: 1 (1 extra attempts)"), "missing retry stats");

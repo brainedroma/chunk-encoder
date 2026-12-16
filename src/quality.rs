@@ -414,7 +414,21 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
             };
             if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
             let (mut ok, _, mut err) = crate::ffmpeg::run_cmd_cancelled(&build(vmaf_model), log, cancelled, registry, Some(cwd));
-            if !ok && fs::read_to_string(&json_abs).is_err() && vmaf_model.is_some() && err.contains("zimg") {
+            // The bundled libvmaf only loads built-in or parseable model configs: external CLI
+            // model names fail with "could not parse model config" and zimg-dependent HDR models
+            // fail with a zimg error. Fall back to the default model; the denoise diagnostic
+            // always runs on the bundled libvmaf, so for it a failed named model must not kill
+            // the measurement at all.
+            let model_unusable = err.contains("zimg")
+                || err.contains("could not parse model")
+                || err.contains("model config");
+            if !ok && fs::read_to_string(&json_abs).is_err() && vmaf_model.is_some() && (model_unusable || denoise) {
+                if denoise {
+                    crate::ffmpeg::log_push(
+                        log,
+                        "[VMAF] grain-matched check: bundled libvmaf cannot load the named model, measuring with the default model".into(),
+                    );
+                }
                 // The bundled libvmaf lacks zimg, so the v1.1.8 HDR models cannot run on it: fall
                 // back to the default SDR model (scores stay on the SDR scale) instead of failing
                 // every chunk verification on HDR sources.

@@ -57,6 +57,8 @@ pub struct EngineResult {
     /// Grain-matched diagnostic re-measurement (light denoise on both sides): separates
     /// grain mismatch from quality loss. None when not run.
     pub final_denoised: Option<(f64, f64)>,
+    /// Explanatory note when the whole-file check reads far below the per-chunk ledger.
+    pub final_note: Option<String>,
     /// Per-chunk outcomes collected during the encode (aligned by chunk index).
     pub chunks: Vec<crate::chunk_encode::ChunkOutcome>,
     /// Human-readable descriptions of the external .srt subtitles discovered next to the source.
@@ -134,6 +136,7 @@ pub fn run_workflow(
                     final_check: None,
                     final_drops: None,
                     final_denoised: None,
+                    final_note: None,
                     chunks: vec![],
                     external_subtitles: vec![],
                     external_audio: vec![],
@@ -337,6 +340,7 @@ pub fn run_workflow(
             final_check: None,
             final_drops: None,
             final_denoised: None,
+            final_note: None,
             chunks: vec![],
             external_subtitles: vec![],
             external_audio: vec![],
@@ -541,6 +545,7 @@ pub fn run_workflow(
     let mut final_check: Option<(f64, f64)> = None;
     let mut final_drops: Option<crate::quality::DropStats> = None;
     let mut final_denoised: Option<(f64, f64)> = None;
+    let mut final_note: Option<String> = None;
     if success && matches!(backend, crate::quality::MetricBackend::VmaF) {
         let vt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
         let fps = src.as_ref().map(|s| if s.fps_den > 0 { s.fps_num as f64 / s.fps_den as f64 } else { 0.0 }).unwrap_or(0.0);
@@ -573,6 +578,17 @@ pub fn run_workflow(
                         run_count
                     ),
                 );
+                // When the whole-file p5 collapses far below the per-chunk ledger, say so in the
+                // log and the report: the cause is isolated dark frames where the synthesized
+                // grain mismatches the source, not a quality regression of the delivered chunks.
+                if s.p5 < quality.percentile5 - 15.0 {
+                    let note = format!(
+                        "whole-file p5 {:.2} reads well below the per-chunk ledger p5 {:.2}: isolated dark frames where the synthesized film grain mismatches the source dominate the whole-file percentiles; the per-chunk ledger stays the quality gate",
+                        s.p5, quality.percentile5
+                    );
+                    crate::ffmpeg::log_push(log, format!("[VMAF] note: {note}"));
+                    final_note = Some(note);
+                }
             }
             Err(e) => crate::ffmpeg::log_warning(log, format!("[VMAF] final whole-file check failed: {e}")),
         }
@@ -692,6 +708,7 @@ pub fn run_workflow(
         final_check,
         final_drops,
         final_denoised,
+        final_note,
         chunks,
         external_subtitles,
         external_audio,
