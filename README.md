@@ -155,7 +155,7 @@ See `vendor/README.md` for decoder resolution order and licenses.
 
 ## Documentation
 
-- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v0.99.6_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v0.99.6_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
+- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v0.99.7_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v0.99.7_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
 - 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v0.99.6
 - ⚖️ **[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)** — bundled FFmpeg (GPL v3, separate program), JM MVC decoder, Netflix VMAF (BSD-2-Clause-Patent), Rust crates
 

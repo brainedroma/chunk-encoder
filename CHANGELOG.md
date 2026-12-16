@@ -1,6 +1,20 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.6`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.7`).
+
+## v0.99.7 (2026-12-16)
+
+### Measurement & disk footprint
+- The final whole-file check reads the joined output through the libvmaf built into the bundled ffmpeg instead of the external CLI: same named model (including the 4K `_2160` and HDR variants, all verified embedded in the bundled libvmaf), and no intermediate y4m copies — the ~135 GB/side (720p) to ~4.3 TB/side (2160p) y4m scratch is gone from both the SSD and the job disk.
+- The grain-matched diagnostic measures only the drop regions reported by the whole-file check (up to three non-overlapping windows, ~60 s total) or a centered 60 s slice, and reports the plain score on the same windows ("Grain-matched check on <windows>: … (plain same windows: …)"), so the denoise-vs-normal comparison is apples-to-apples in seconds instead of 10-20 minutes at 99%.
+- y4m temporaries for the remaining (per-chunk/windowed) CLI measurements go to /dev/shm when available, then to a hidden `.av1_vmaftmp_<pid>` directory next to the output (the job disk), never to the system SSD; the directory is removed with the check.
+
+### Queue & remembered selection
+- The remembered track selection is now persisted in settings.json together with its layout fingerprint and the languages of the kept tracks; items added after a restart — or restored from queue_state.json at startup — receive it automatically, re-derived by language when the track layout differs, logged as "[QUEUE] remembered track selection (by language) applied to …".
+- Changing the selection in Options re-arms the still-unselected pending items immediately, without waiting for the next startup.
+
+### Observability
+- Every spawned child process logs "[PROC] pid=N start" and "[PROC] pid=N done rc=… Ns" (or killed/error with elapsed time) right after its command line, so the process churn visible in htop/btop can be read from the console and the saved log.
 
 ## v0.99.6 (2026-12-16)
 
