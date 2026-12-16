@@ -1352,28 +1352,56 @@ pub fn estimate_svtav1_grain(noise_metric: f64) -> u32 {
 /// frame of its reference clip against a Gaussian-blurred copy via SSIM. Returns `(1 - SSIM_All) * 100`
 /// at the 25th percentile (higher = noisier); 0.0 when nothing could be parsed. Extracts the
 /// reference clip first so the probe decodes a short segment instead of the whole input file.
-fn estimate_ref_noise(input: &str, start_s: f64, frames: usize, ref_path: &Path, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize, lookback_s: f64) -> f64 {
+fn probe_ref_noise_luma_motion(input: &str, start_s: f64, frames: usize, ref_path: &Path, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize, lookback_s: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     if fs::metadata(ref_path).map(|m| m.len()).unwrap_or(0) <= 1024 {
         extract_reference(input, start_s, frames, ref_path.to_path_buf(), log, cancelled, registry, threads_per_worker, lookback_s);
     }
-    percentile_25(&probe_clip_noise(ref_path, log))
+    probe_clip_noise_luma_motion(ref_path, log)
 }
 
-/// Probe an existing reference clip for per-frame noise via SSIM against a Gaussian-blurred copy.
-/// Runs ffmpeg and parses every `All:` line, returning `(1 - SSIM_All) * 100` for each sampled frame.
-fn probe_clip_noise(ref_path: &Path, log: &crate::ffmpeg::CmdLog) -> Vec<f64> {
+/// Probe an existing reference clip in a single decode for three per-frame series: noise (SSIM
+/// against a Gaussian-blurred copy), luma (`signalstats` YAVG) and inter-frame motion (YAVG of the
+/// frame difference). The sub-sampled stream fans out into three branches, each writing its series
+/// to a temporary file next to the clip (relative names avoid the colon/backslash trap in
+/// filtergraph values). Returns (luma samples, motion samples, noise samples); each series is
+/// empty when its branch failed to produce parsable output.
+fn probe_clip_noise_luma_motion(ref_path: &Path, log: &crate::ffmpeg::CmdLog) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let ff = embed::ffmpeg_path();
+    let cwd = ref_path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let base = ref_path.file_name().map(|b| b.to_string_lossy().to_string()).unwrap_or_default();
+    if base.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let noise_file = format!("{base}.noise.tmp");
+    let luma_file = format!("{base}.luma.tmp");
+    let motion_file = format!("{base}.motion.tmp");
+    let _ = fs::remove_file(cwd.join(&noise_file));
+    let _ = fs::remove_file(cwd.join(&luma_file));
+    let _ = fs::remove_file(cwd.join(&motion_file));
+    let fc = format!("[0:v]select='not(mod(n,3))',setpts=PTS-STARTPTS,split=3[n0][l0][m0];[n0]split=2[na][nb];[nb]gblur=sigma=1.2[nbl];[na][nbl]ssim=stats_file={noise_file},nullsink;[l0]signalstats,metadata=print:key=lavfi.signalstats.YAVG:file={luma_file};[m0]tblend=all_mode=difference,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file={motion_file},nullsink");
     let args: Vec<String> = vec![
         ff.to_string_lossy().to_string(),
         "-hide_banner".into(),
         "-loglevel".into(), "error".into(),
-        "-i".into(), ref_path.to_string_lossy().into(),
-        "-vf".into(), "select='not(mod(n,3))',setpts=PTS-STARTPTS,split[a][b];[a]gblur=sigma=1.2[bl];[b][bl]ssim=stats_file=-".into(),
-        "-an".into(), "-f".into(), "null".into(), "-".into(),
+        "-i".into(), base,
+        "-filter_complex".into(), fc,
+        "-f".into(), "null".into(), "-".into(),
     ];
-    let (ok, stdout, stderr) = crate::ffmpeg::run_cmd(&args, log);
-    if !ok { return Vec::new(); }
-    parse_ssim_noise_metrics(&format!("{}\n{}", stdout, stderr))
+    let (ok, _, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, None, None, Some(&cwd));
+    let read_series = |name: &str, f: fn(&str) -> Vec<f64>| -> Vec<f64> {
+        let path = cwd.join(name);
+        match fs::read_to_string(&path) {
+            Ok(text) => { let _ = fs::remove_file(&path); f(&text) }
+            Err(_) => Vec::new(),
+        }
+    };
+    let noise = read_series(&noise_file, parse_ssim_noise_metrics);
+    let luma = read_series(&luma_file, parse_signalstats_yavg);
+    let motion = read_series(&motion_file, parse_signalstats_yavg);
+    if !ok {
+        crate::ffmpeg::log_push(log, format!("[PROBE] noise/luma/motion probe on {} exited abnormally", ref_path.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    (luma, motion, noise)
 }
 
 /// Parse ffmpeg's per-frame SSIM stats output. For every line containing `All:<score>`, returns the
@@ -1390,46 +1418,6 @@ fn parse_ssim_noise_metrics(text: &str) -> Vec<f64> {
     out
 }
 
-/// Probe an existing reference clip for per-frame luma (`signalstats` YAVG) and inter-frame motion
-/// energy (YAVG of the frame difference). A single decode measures both: the sub-sampled stream is
-/// split into a luma branch and a frame-difference branch, each writing its YAVG series to a
-/// temporary file next to the clip (relative names avoid the colon/backslash trap in filtergraph
-/// values); returns (luma samples, motion samples), each empty when the probe fails.
-fn probe_clip_luma_motion(ref_path: &Path, log: &crate::ffmpeg::CmdLog) -> (Vec<f64>, Vec<f64>) {
-    let ff = embed::ffmpeg_path();
-    let cwd = ref_path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-    let base = ref_path.file_name().map(|b| b.to_string_lossy().to_string()).unwrap_or_default();
-    if base.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let luma_file = format!("{base}.luma.tmp");
-    let motion_file = format!("{base}.motion.tmp");
-    let _ = fs::remove_file(cwd.join(&luma_file));
-    let _ = fs::remove_file(cwd.join(&motion_file));
-    let fc = format!("[0:v]select='not(mod(n,3))',setpts=PTS-STARTPTS,split[l][m];[l]signalstats,metadata=print:key=lavfi.signalstats.YAVG:file={luma_file};[m]tblend=all_mode=difference,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file={motion_file},nullsink");
-    let args: Vec<String> = vec![
-        ff.to_string_lossy().to_string(),
-        "-hide_banner".into(),
-        "-loglevel".into(), "error".into(),
-        "-i".into(), base,
-        "-filter_complex".into(), fc,
-        "-f".into(), "null".into(), "-".into(),
-    ];
-    let (ok, _, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, None, None, Some(&cwd));
-    let read_samples = |name: &str| -> Vec<f64> {
-        let path = cwd.join(name);
-        match fs::read_to_string(&path) {
-            Ok(text) => { let _ = fs::remove_file(&path); parse_signalstats_yavg(&text) }
-            Err(_) => Vec::new(),
-        }
-    };
-    let luma = read_samples(&luma_file);
-    let motion = read_samples(&motion_file);
-    if !ok {
-        crate::ffmpeg::log_push(log, format!("[PROBE] luma/motion probe on {} exited abnormally", ref_path.file_name().unwrap_or_default().to_string_lossy()));
-    }
-    (luma, motion)
-}
 
 /// Parse `lavfi.signalstats.YAVG=<v>` lines produced by `metadata=print`.
 fn parse_signalstats_yavg(text: &str) -> Vec<f64> {
@@ -1669,6 +1657,10 @@ fn percentile_25(vals: &[f64]) -> f64 {
                             crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] state.json entry present but canonical missing — re-encoding"));
                         }
                     }
+                    // Probe results shared between the grain decision below and the warm-start
+                    // offset further down: the auto-grain path measures noise + luma + motion in
+                    // one decode, and the warm-start reuses that decode instead of re-measuring.
+                    let mut probe_cache: Option<(Vec<f64>, Vec<f64>)> = None;
                     // Determine this chunk's film-grain level. Auto mode measures high-frequency noise on
                     // the reference clip and calibrates a level; Fixed uses the user's value; Off stays 0.
                     let grain: u32 = match &film_grain_mode {
@@ -1684,7 +1676,9 @@ fn percentile_25(vals: &[f64]) -> f64 {
                             match reuse {
                                 Some(level) => level,
                                 None => {
-                                    let noise = estimate_ref_noise(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), &ref_path, log, cancelled, registry, threads_per_worker, lookback_s);
+                                    let (luma, motion, noise_series) = probe_ref_noise_luma_motion(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), &ref_path, log, cancelled, registry, threads_per_worker, lookback_s);
+                                    probe_cache = Some((luma, motion));
+                                    let noise = percentile_25(&noise_series);
                                     let level = estimate_svtav1_grain(noise);
                                     crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] scene noise={:.3} -> film-grain={level}", noise));
                                     level
@@ -1753,9 +1747,16 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         // Darkness / motion probe on the reference clip (already extracted):
                         // shadows and heavy inter-frame motion are the content classes the base
                         // CRF under-provisions, so measure them here and start the closed loop
-                        // closer to lossless when the chunk is dark. One decode measures both
-                        // (split filtergraph); skipped for chunks reused from cache.
-                        let (yavg_samples, motion_samples) = probe_clip_luma_motion(&ref_path, log);
+                        // closer to lossless when the chunk is dark. Reuse the single decode the
+                        // auto-grain path already ran when possible, otherwise measure luma + motion
+                        // in one decode; skipped for chunks reused from cache.
+                        let (yavg_samples, motion_samples) = match probe_cache.take() {
+                            Some(v) => v,
+                            None => {
+                                let (l, m, _) = probe_clip_noise_luma_motion(&ref_path, log);
+                                (l, m)
+                            }
+                        };
                         let (luma_avg, dark_frac, motion_avg) = aggregate_luma_stats(&yavg_samples, &motion_samples);
                         let dark_off = darkness_offset(luma_avg, dark_frac);
                         if dark_off != 0.0 {
