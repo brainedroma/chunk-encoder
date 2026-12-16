@@ -1391,25 +1391,43 @@ fn parse_ssim_noise_metrics(text: &str) -> Vec<f64> {
 }
 
 /// Probe an existing reference clip for per-frame luma (`signalstats` YAVG) and inter-frame motion
-/// energy (YAVG of the frame difference). Two short filter passes over the already-extracted clip;
-/// returns (luma samples, motion samples), each empty when the probe fails.
+/// energy (YAVG of the frame difference). A single decode measures both: the sub-sampled stream is
+/// split into a luma branch and a frame-difference branch, each writing its YAVG series to a
+/// temporary file next to the clip (relative names avoid the colon/backslash trap in filtergraph
+/// values); returns (luma samples, motion samples), each empty when the probe fails.
 fn probe_clip_luma_motion(ref_path: &Path, log: &crate::ffmpeg::CmdLog) -> (Vec<f64>, Vec<f64>) {
     let ff = embed::ffmpeg_path();
-    let run = |vf: &str| -> Vec<f64> {
-        let args: Vec<String> = vec![
-            ff.to_string_lossy().to_string(),
-            "-hide_banner".into(),
-            "-loglevel".into(), "error".into(),
-            "-i".into(), ref_path.to_string_lossy().into(),
-            "-vf".into(), vf.into(),
-            "-an".into(), "-f".into(), "null".into(), "-".into(),
-        ];
-        let (ok, stdout, stderr) = crate::ffmpeg::run_cmd(&args, log);
-        if !ok { return Vec::new(); }
-        parse_signalstats_yavg(&format!("{}\n{}", stdout, stderr))
+    let cwd = ref_path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let base = ref_path.file_name().map(|b| b.to_string_lossy().to_string()).unwrap_or_default();
+    if base.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let luma_file = format!("{base}.luma.tmp");
+    let motion_file = format!("{base}.motion.tmp");
+    let _ = fs::remove_file(cwd.join(&luma_file));
+    let _ = fs::remove_file(cwd.join(&motion_file));
+    let fc = format!("[0:v]select='not(mod(n,3))',setpts=PTS-STARTPTS,split[l][m];[l]signalstats,metadata=print:key=lavfi.signalstats.YAVG:file={luma_file};[m]tblend=all_mode=difference,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file={motion_file},nullsink");
+    let args: Vec<String> = vec![
+        ff.to_string_lossy().to_string(),
+        "-hide_banner".into(),
+        "-loglevel".into(), "error".into(),
+        "-i".into(), base,
+        "-filter_complex".into(), fc,
+        "-f".into(), "null".into(), "-".into(),
+    ];
+    let (ok, _, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, None, None, Some(&cwd));
+    let read_samples = |name: &str| -> Vec<f64> {
+        let path = cwd.join(name);
+        match fs::read_to_string(&path) {
+            Ok(text) => { let _ = fs::remove_file(&path); parse_signalstats_yavg(&text) }
+            Err(_) => Vec::new(),
+        }
     };
-    let luma = run("select='not(mod(n,3))',setpts=PTS-STARTPTS,signalstats,metadata=print:file=-");
-    let motion = run("select='not(mod(n,3))',setpts=PTS-STARTPTS,tblend=all_mode=difference,signalstats,metadata=print:file=-");
+    let luma = read_samples(&luma_file);
+    let motion = read_samples(&motion_file);
+    if !ok {
+        crate::ffmpeg::log_push(log, format!("[PROBE] luma/motion probe on {} exited abnormally", ref_path.file_name().unwrap_or_default().to_string_lossy()));
+    }
     (luma, motion)
 }
 
@@ -1735,8 +1753,8 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         // Darkness / motion probe on the reference clip (already extracted):
                         // shadows and heavy inter-frame motion are the content classes the base
                         // CRF under-provisions, so measure them here and start the closed loop
-                        // closer to lossless when the chunk is dark. Two short filter passes on
-                        // a clip that already exists; skipped for chunks reused from cache.
+                        // closer to lossless when the chunk is dark. One decode measures both
+                        // (split filtergraph); skipped for chunks reused from cache.
                         let (yavg_samples, motion_samples) = probe_clip_luma_motion(&ref_path, log);
                         let (luma_avg, dark_frac, motion_avg) = aggregate_luma_stats(&yavg_samples, &motion_samples);
                         let dark_off = darkness_offset(luma_avg, dark_frac);
