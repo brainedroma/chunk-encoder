@@ -402,18 +402,24 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
         return Err(format!("reference/encoded chunk missing ({encoded}/{ref_path})"));
     }
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // Preferred measurement engine: the bundled Netflix VMAF CLI (bin/vmaf.exe) with the
-    // external model files in bin/models. The libvmaf compiled into the vendored ffmpeg
-    // cannot load external model paths and lacks zimg (so its v1.1.8 HDR models fail),
-    // while the CLI runs the v1.0.16 and HDR models from JSON. When the CLI is absent or
-    // fails, fall through to the ffmpeg libvmaf filter below.
+    // Measurement engine policy: the libvmaf compiled into the vendored ffmpeg embeds the
+    // SDR models (v1.0.16 family, 4K and hfr variants), so SDR measurements go through its
+    // filter path with no y4m intermediates. The external Netflix CLI (bin/vmaf.exe with the
+    // JSON models in bin/models) is kept only for the HDR v1.1.8 models, where the bundled
+    // libvmaf historically needed zimg; if the CLI is absent or fails, the filter path takes
+    // over as well.
     let content: String = {
-        let cli = if force_filter { None } else { cli_measure(seq, ref_path, encoded, ten_bit, vmaf_model, log, cancelled, registry, cwd, window) };
+        // External CLI only for HDR models (the bundled libvmaf historically needed zimg
+        // for v1.1.8); every SDR model is embedded in the bundled libvmaf and measured
+        // through the filter path, which avoids the y4m conversions entirely.
+        let is_hdr = vmaf_model.map(|m| m.contains("hdr_vmaf")).unwrap_or(false);
+        let cli = if force_filter || denoise || !is_hdr {
+            None
+        } else {
+            cli_measure(seq, ref_path, encoded, ten_bit, vmaf_model, log, cancelled, registry, cwd, window)
+        };
         match cli {
-        // The denoise diagnostic skips the CLI (it would need extra filtered y4m
-        // conversions) and falls through to the libvmaf filter path below, where
-        // hqdn3d is applied to both sides.
-        Some(Ok(c)) if !denoise => c,
+        Some(Ok(c)) => c,
         _ => {
             // Use a RELATIVE log_path (colon-free): this ffmpeg build rejects absolute
             // paths because the drive-letter colon breaks filter-graph option parsing.
