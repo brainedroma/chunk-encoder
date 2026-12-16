@@ -3932,6 +3932,10 @@ impl ChunkEncoderApp {
                 self.last_track_selection = Some(ns.clone());
                 self.last_track_fingerprint = tracks::fingerprint(&pi);
                 self.last_track_langs = tracks::selected_langs(&pi, &ns);
+                // The memory just changed: arm the pending items that have none right away
+                // instead of waiting for the next startup.
+                drop(q);
+                self.apply_remembered_selection();
             }
             reset_all = reset;
         } else {
