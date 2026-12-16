@@ -1958,6 +1958,18 @@ impl ChunkEncoderApp {
                 bd_playlist: None,
             });
         }
+        // Queue added with no single source loaded: the target slider stays greyed out and
+        // the metric/model probe never runs ("riconoscimento" missing), so the per-item
+        // Options window would show a stale global target. Adopt the first queued video as
+        // the representative source; the probe-on-change block then sets source_info and
+        // applies the v1 default target (e.g. 92 for 720p/1080p) exactly like the
+        // single-file flow.
+        if self.source_info.is_none() {
+            let first = self.queue.lock().unwrap().first().map(|it| it.input_path.clone());
+            if let Some(p) = first {
+                self.set_source_from_path(&p.display().to_string());
+            }
+        }
         self.persist_queue();
     }
 
@@ -5403,6 +5415,27 @@ mod tests {
         assert_eq!(super::effective_target(&item, 94.0), 95.0);
         item.target_override = None;
         assert_eq!(super::effective_target(&item, 94.0), 94.0);
+    }
+
+    #[test]
+    fn append_to_queue_adopts_first_item_as_representative_source() {
+        let _qs_guard = QUEUE_STATE_LOCK.lock().unwrap();
+        let mut app = test_app();
+        let base = std::env::temp_dir().join(format!("chunk_enc_queue_adopt_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let a = base.join("a.mp4");
+        let b = base.join("b.mp4");
+        std::fs::write(&a, vec![0u8; 64]).unwrap();
+        std::fs::write(&b, vec![0u8; 64]).unwrap();
+        assert!(app.source_info.is_none());
+        app.append_to_queue(&[(a.clone(), None), (b.clone(), None)]);
+        assert_eq!(
+            app.source_path,
+            a.canonicalize().unwrap().display().to_string(),
+            "the first queued video must become the representative source so the metric probe runs"
+        );
+        assert_eq!(app.queue.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
