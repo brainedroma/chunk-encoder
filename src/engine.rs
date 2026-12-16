@@ -399,15 +399,36 @@ pub fn run_workflow(
     };
 
     let preset_args = crate::config::preset_args(&encoder, preset_idx);
-    crate::ffmpeg::log_push(log, "[PHASE] Analyzing video & detecting scenes".to_string());
-    { let mut p = progress.lock().unwrap(); p.current_phase = "Analyzing video & detecting scenes".into(); }
+    // Resume: when a previous run left a matching state.json carrying a scene plan, skip the
+    // frame probe and scene detection and rebuild the analysis from the persisted plan.
+    let resumed_analysis = {
+        let wd = crate::embed::job_tmp_dir(std::path::Path::new(output));
+        let loaded: Option<crate::chunk_encode::JobState> = std::fs::read_to_string(wd.join("state.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let current = crate::chunk_encode::current_job_state(input, &encoder, &preset_args, target_quality, min_bitrate_fraction, film_grain_mode, ten_bit);
+        match loaded {
+            Some(l) if l.matches_job_params(&current) && !l.scenes.is_empty() => {
+                crate::ffmpeg::log_push(log, format!("[RESUME] scene plan recovered from state.json ({} chunks, {} frames) — skipping frame probe & scene detection", l.scenes.len(), l.n_frames));
+                Some(chunk_encode::ChunkAnalysis { n_frames: l.n_frames, duration: l.duration_s, scenes: l.scenes })
+            }
+            _ => None,
+        }
+    };
     // 3. Scene pre-analysis.
-    let analysis = match chunk_encode::analyze(input, log, cancelled, registry) {
-        Ok(a) => a,
-        Err(e) => {
-            crate::ffmpeg::log_push(log, format!("[ANALYZE] error: {}", e));
-            ChunkAnalysis { n_frames: 0, duration: src.as_ref().map(|s| s.duration).unwrap_or(0.0), scenes: vec![] }
-        },
+    let analysis = match resumed_analysis {
+        Some(a) => a,
+        None => {
+            crate::ffmpeg::log_push(log, "[PHASE] Analyzing video & detecting scenes".to_string());
+            { let mut p = progress.lock().unwrap(); p.current_phase = "Analyzing video & detecting scenes".into(); }
+            match chunk_encode::analyze(input, log, cancelled, registry) {
+                Ok(a) => a,
+                Err(e) => {
+                    crate::ffmpeg::log_push(log, format!("[ANALYZE] error: {}", e));
+                    ChunkAnalysis { n_frames: 0, duration: src.as_ref().map(|s| s.duration).unwrap_or(0.0), scenes: vec![] }
+                },
+            }
+        }
     };
 
     // Derive distribution from scene plan (seconds + size/bitrate already computed in analyze()).
@@ -477,7 +498,7 @@ pub fn run_workflow(
          crate::ffmpeg::log_push(log, "[PHASE] Encoding & checking scenes".to_string());
          { let mut p = progress.lock().unwrap(); p.current_phase = "Encoding & checking scenes".into(); }
             let res = chunk_encode::run_chunked(
-                &video_input, output, &encoder, &ranges, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, vmaf_model, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s, audio_codec, audio_bitrate, &stereo, input, bd_root.as_deref(), resolved_tracks.as_ref(),
+                &video_input, output, &encoder, &ranges, &analysis, target_quality, src_avg_bps / 1000.0, min_bitrate_fraction, film_grain_mode, ten_bit, &hdr, backend, vmaf_model, log, std::sync::Arc::clone(&progress), workers, preset_idx, cancelled, registry, &preset_args, seek_lookback_s, audio_codec, audio_bitrate, &stereo, input, bd_root.as_deref(), resolved_tracks.as_ref(),
             );
         if res.ok {
             ok_passes += 1;

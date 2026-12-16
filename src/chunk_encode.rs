@@ -27,6 +27,7 @@ pub struct FrameData {
 }
 
 /// Per-scene plan entry: half-open [start_idx .. end_idx) over the input's frame index space.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ChunkScene {
     pub start_idx: usize,
     pub end_idx: usize,
@@ -43,6 +44,7 @@ pub struct ChunkScene {
 }
 
 /// Result of a single pre-analysis pass (frame probe + scene detection).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ChunkAnalysis {
     pub n_frames: usize,
     #[allow(dead_code)]
@@ -160,6 +162,15 @@ pub struct JobState {
     /// size would otherwise slip past the size check and resume stale chunks.
     #[serde(default)]
     pub input_mtime: u64,
+    /// Persisted scene plan (analyze() output): a resumed run skips the frame probe and
+    /// scene detection and rebuilds the chunk ranges from these entries. Excluded from
+    /// the fingerprint like completed_chunks.
+    #[serde(default)]
+    pub n_frames: usize,
+    #[serde(default)]
+    pub duration_s: f64,
+    #[serde(default)]
+    pub scenes: Vec<ChunkScene>,
     pub encoder: String,
     pub preset_args: Vec<String>,
     pub target_quality: f64,
@@ -205,6 +216,18 @@ impl JobState {
     /// True when `other` has the identical fingerprint (the 9 job-identity fields). `completed_chunks`
     /// is intentionally excluded so a richer persisted ledger never invalidates an otherwise matching job.
     pub fn matches_job_params(&self, other: &JobState) -> bool {
+        // A persisted state written before the mtime existed carries input_mtime == 0:
+        // compare without the mtime key so an upgrade does not force a full recompute
+        // on the first resume. New states keep the strict comparison.
+        if self.input_mtime == 0 {
+            let mut a = self.to_json();
+            let mut b = other.to_json();
+            if let (Some(oa), Some(ob)) = (a.as_object_mut(), b.as_object_mut()) {
+                oa.remove("input_mtime");
+                ob.remove("input_mtime");
+            }
+            return a == b;
+        }
         self.to_json() == other.to_json()
     }
 
@@ -222,7 +245,7 @@ impl JobState {
 }
 
 /// Build the JobState for the current run from the given parameters + on-disk input size.
-fn current_job_state(input: &str, encoder: &str, preset_args: &[String], target_quality: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool) -> JobState {
+pub fn current_job_state(input: &str, encoder: &str, preset_args: &[String], target_quality: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool) -> JobState {
     let meta = fs::metadata(input).ok();
     let input_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let input_mtime = meta
@@ -241,6 +264,9 @@ fn current_job_state(input: &str, encoder: &str, preset_args: &[String], target_
         film_grain_mode,
         ten_bit,
         completed_chunks: std::collections::BTreeMap::new(),
+        n_frames: 0,
+        duration_s: 0.0,
+        scenes: Vec::new(),
     }
 }
 
@@ -1425,7 +1451,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
 
 /// Encode an explicit list of ChunkRanges in parallel with per-chunk verification and closed-loop
 /// retry, then join via concat demuxer and remux with the source's non-video streams into `output`.
-    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, vmaf_model: Option<&str>, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String], lookback_s: f64, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection, audio_src: &str, bd_root: Option<&std::path::Path>, tracks: Option<&crate::tracks::ResolvedTracks>) -> ChunkRunResult {
+    pub fn run_chunked(input: &str, output: &str, encoder: &str, ranges: &[ChunkRange], analysis: &ChunkAnalysis, target_quality: f64, source_avg_kbps: f64, min_bitrate_fraction: f64, film_grain_mode: FilmGrainMode, ten_bit: bool, hdr: &crate::ffmpeg::HdrMetadata, backend: MetricBackend, vmaf_model: Option<&str>, log: &crate::ffmpeg::CmdLog, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>, workers: usize, _preset_idx: usize, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, preset_args: &[String], lookback_s: f64, audio_codec: &str, audio_bitrate: u32, stereo: &crate::stereo3d::Detection, audio_src: &str, bd_root: Option<&std::path::Path>, tracks: Option<&crate::tracks::ResolvedTracks>) -> ChunkRunResult {
     let wd_owner = new_workdir(output, log);
     let wd = wd_owner.path.clone();
     let n = ranges.len();
@@ -1456,6 +1482,11 @@ fn percentile_25(vals: &[f64]) -> f64 {
     let thr = crate::quality::metric_threshold(backend, target_quality);
     let unit = if matches!(backend, MetricBackend::Xpsnr) { "dB" } else { "pts" };
     let mut current_state = current_job_state(input, encoder, preset_args, target_quality, min_bitrate_fraction, film_grain_mode, ten_bit);
+    // Persist the scene plan with the job state so a resumed run can skip the frame
+    // probe and scene detection (see the resume check in the engine).
+    current_state.n_frames = analysis.n_frames;
+    current_state.duration_s = analysis.duration;
+    current_state.scenes = analysis.scenes.clone();
     let state_path = wd.join("state.json");
     // Resume only when the input/encoder/quality fingerprint matches. Parse the persisted ledger so
     // we can trust its completed_chunks (a richer ledger never invalidates an otherwise-matching job).
@@ -2854,7 +2885,7 @@ use std::sync::{Arc, Mutex};
             .unwrap_or(0.0);
 
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, None, &log, progress.clone(), 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
+            &input, &output, "libsvtav1", &ranges, &crate::chunk_encode::ChunkAnalysis { n_frames: 0, duration: 0.0, scenes: vec![] }, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, None, &log, progress.clone(), 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2925,7 +2956,7 @@ use std::sync::{Arc, Mutex};
         // Second run over the same ranges must resume from the cached chunks and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, None, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
+            &input, &output, "libsvtav1", &ranges, &crate::chunk_encode::ChunkAnalysis { n_frames: 0, duration: 0.0, scenes: vec![] }, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, None, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -2990,6 +3021,35 @@ use std::sync::{Arc, Mutex};
     }
 
     #[test]
+    fn legacy_state_without_mtime_still_matches_and_scenes_round_trip() {
+        let dir = std::env::temp_dir().join(format!("chunk_enc_legacy_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("src.mp4");
+        std::fs::write(&input, vec![7u8; 256]).unwrap();
+        let cur = super::current_job_state(input.to_str().unwrap(), "libsvtav1", &[], 90.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false);
+        // A state.json written before the mtime field existed deserializes with 0 and must
+        // keep resuming instead of forcing a full recompute after an upgrade.
+        let mut legacy = cur.clone();
+        legacy.input_mtime = 0;
+        assert!(legacy.matches_job_params(&cur), "legacy state (no mtime) must still resume");
+        // The scene plan is payload, not fingerprint: it persists and never invalidates.
+        let mut with_scenes = cur.clone();
+        with_scenes.scenes = vec![super::ChunkScene {
+            start_idx: 0, end_idx: 10, complexity: 0.5, crf: 28,
+            start_s: 0.0, end_s: 1.0, duration_s: 1.0, size_bytes: 100, bitrate_bps: 800.0,
+        }];
+        with_scenes.n_frames = 30;
+        with_scenes.duration_s = 3.0;
+        let json = serde_json::to_string(&with_scenes).unwrap();
+        let back: super::JobState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.scenes.len(), 1);
+        assert_eq!(back.n_frames, 30);
+        assert!((back.duration_s - 3.0).abs() < 1e-9);
+        assert!(back.matches_job_params(&cur), "scene plan is payload, not fingerprint");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn run_chunked_instant_resume_from_state_json() {
         let log: Arc<Mutex<crate::ffmpeg::LogStore>> =
             Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
@@ -3042,7 +3102,7 @@ use std::sync::{Arc, Mutex};
         // VMAF verification) and produce valid output.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, None, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
+            &input, &output, "libsvtav1", &ranges, &crate::chunk_encode::ChunkAnalysis { n_frames: 0, duration: 0.0, scenes: vec![] }, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, false, &crate::ffmpeg::HdrMetadata::default(), backend, None, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -3089,7 +3149,7 @@ use std::sync::{Arc, Mutex};
 
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, None, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
+            &input, &output, "libsvtav1", &ranges, &crate::chunk_encode::ChunkAnalysis { n_frames: 0, duration: 0.0, scenes: vec![] }, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, None, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
@@ -3165,7 +3225,7 @@ use std::sync::{Arc, Mutex};
         // re-persisted with a real score.
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(ranges.len())));
         let res = crate::chunk_encode::run_chunked(
-            &input, &output, "libsvtav1", &ranges, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, None, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
+            &input, &output, "libsvtav1", &ranges, &crate::chunk_encode::ChunkAnalysis { n_frames: 0, duration: 0.0, scenes: vec![] }, 90.0, src_bps / 1000.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Fixed(4), false, &crate::ffmpeg::HdrMetadata::default(), backend, None, &log, progress, 2, 1, None, None, &[], crate::chunk_encode::DEFAULT_SEEK_LOOKBACK_S, "copy", 0, &crate::stereo3d::Detection::off(), &input, None, None,
         );
         let dump = log.lock().unwrap()
             .entries.iter().map(|e| format!("{} {}", e.level.label(), e.msg))
