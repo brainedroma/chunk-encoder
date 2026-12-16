@@ -579,6 +579,9 @@ pub fn run_workflow(
             vmaf_model,
             &hdr.vmaf_color_flags(),
             fps,
+            // Whole-file safety net: read the MKVs straight through the bundled libvmaf
+            // filter instead of the CLI's y4m copies (135 GB per side at 720p/10-bit).
+            true,
         ) {
             Ok((s, drops)) => {
                 let (low_frac, run_count) = (drops.low_frac, drops.runs.len());

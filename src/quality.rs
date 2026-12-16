@@ -302,7 +302,7 @@ pub fn verify_chunk(
 ) -> Result<ChunkScore, String> {
     match backend {
         // VMAF: parse per-frame scores from the JSON log so static frames don't mask action spikes.
-        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, None, false, 0.0).map(|(s, _)| s),
+        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, None, false, false, 0.0).map(|(s, _)| s),
         // XPSNR: per-frame dB values from the dedicated filter, combined over Y/U/V.
         MetricBackend::Xpsnr => run_xpsnr_compare(encoded, ref_path, log, cancelled, registry, cwd, vmaf_threads),
         // Aggregate SSIM fallback mapped onto the same 0..100 scale (single value -> both stats).
@@ -329,9 +329,10 @@ pub fn verify_chunk_with_drops(
     vmaf_model: Option<&str>,
     color_flags: &[String],
     fps: f64,
+    force_filter: bool,
 ) -> Result<(ChunkScore, DropStats), String> {
     match backend {
-        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, None, false, fps),
+        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, None, false, force_filter, fps),
         MetricBackend::Xpsnr => run_xpsnr_compare(encoded, ref_path, log, cancelled, registry, cwd, vmaf_threads).map(|s| (s, DropStats::default())),
         MetricBackend::Ssim => {
             let v = measure_pair_metric(ref_path, encoded, "ssim", log, cancelled, registry, cwd, vmaf_threads).unwrap_or_default();
@@ -385,7 +386,7 @@ pub fn verify_scored(
         windows.iter().map(|&w| Some(w)).collect()
     };
     for window in list {
-        let (s, _) = run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, window, denoise, 0.0)?;
+        let (s, _) = run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, window, denoise, false, 0.0)?;
         means.push(s.mean);
         p5s.push(s.p5);
     }
@@ -396,7 +397,7 @@ pub fn verify_scored(
     })
 }
 
-fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize, vmaf_model: Option<&str>, color_flags: &[String], window: Option<(f64, f64)>, denoise: bool, fps: f64) -> Result<(ChunkScore, DropStats), String> {
+fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize, vmaf_model: Option<&str>, color_flags: &[String], window: Option<(f64, f64)>, denoise: bool, force_filter: bool, fps: f64) -> Result<(ChunkScore, DropStats), String> {
     if !fs::exists(encoded).unwrap_or(false) || !fs::exists(ref_path).unwrap_or(false) {
         return Err(format!("reference/encoded chunk missing ({encoded}/{ref_path})"));
     }
@@ -407,7 +408,8 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
     // while the CLI runs the v1.0.16 and HDR models from JSON. When the CLI is absent or
     // fails, fall through to the ffmpeg libvmaf filter below.
     let content: String = {
-        match cli_measure(seq, ref_path, encoded, ten_bit, vmaf_model, log, cancelled, registry, cwd, window) {
+        let cli = if force_filter { None } else { cli_measure(seq, ref_path, encoded, ten_bit, vmaf_model, log, cancelled, registry, cwd, window) };
+        match cli {
         // The denoise diagnostic skips the CLI (it would need extra filtered y4m
         // conversions) and falls through to the libvmaf filter path below, where
         // hqdn3d is applied to both sides.
