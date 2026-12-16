@@ -144,6 +144,24 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
                 mean, p5
             ));
         }
+        if let Some(d) = &result.final_drops
+            && !d.runs.is_empty()
+        {
+            let worst = d.runs.iter().fold(d.runs[0], |acc, r| if r.1 - r.0 > acc.1 - acc.0 { *r } else { acc });
+            s.push_str(&format!(
+                "  Low-score frames (<50): {:.1}% over {} runs; worst run {:.1}-{:.1}s\n",
+                d.low_frac * 100.0,
+                d.runs.len(),
+                worst.0,
+                worst.1
+            ));
+        }
+        if let Some((mean, p5)) = result.final_denoised {
+            s.push_str(&format!(
+                "  Whole-file check (grain-matched denoise): mean={:.2} p5={:.2}\n",
+                mean, p5
+            ));
+        }
     }
 
     // Error.
@@ -261,6 +279,11 @@ mod tests {
             elapsed_seconds: 75.0,
             vmaf_model: Some("version=vmaf_v1.0.16_3d0h".into()),
             final_check: Some((97.08, 94.96)),
+            final_drops: Some(crate::quality::DropStats {
+                low_frac: 0.098,
+                runs: vec![(2273.9, 2274.9), (2436.6, 2504.0)],
+            }),
+            final_denoised: Some((96.5, 93.0)),
             chunks: vec![
                 crate::chunk_encode::ChunkOutcome {
                     file_size: 5_000_000,

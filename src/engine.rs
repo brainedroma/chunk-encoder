@@ -51,6 +51,12 @@ pub struct EngineResult {
     pub vmaf_model: Option<String>,
     /// Final whole-file re-measurement of the delivered output (mean, p5); None when not run.
     pub final_check: Option<(f64, f64)>,
+    /// Drop distribution of the final whole-file check: share of frames below 50 and the
+    /// contiguous low-score runs in seconds. None when the check did not run.
+    pub final_drops: Option<crate::quality::DropStats>,
+    /// Grain-matched diagnostic re-measurement (light denoise on both sides): separates
+    /// grain mismatch from quality loss. None when not run.
+    pub final_denoised: Option<(f64, f64)>,
     /// Per-chunk outcomes collected during the encode (aligned by chunk index).
     pub chunks: Vec<crate::chunk_encode::ChunkOutcome>,
     /// Human-readable descriptions of the external .srt subtitles discovered next to the source.
@@ -126,6 +132,8 @@ pub fn run_workflow(
                     elapsed_seconds: start.elapsed().as_secs_f64(),
                     vmaf_model: None,
                     final_check: None,
+                    final_drops: None,
+                    final_denoised: None,
                     chunks: vec![],
                     external_subtitles: vec![],
                     external_audio: vec![],
@@ -327,6 +335,8 @@ pub fn run_workflow(
             elapsed_seconds: start.elapsed().as_secs_f64(),
             vmaf_model: vmaf_model.map(|s| s.to_string()),
             final_check: None,
+            final_drops: None,
+            final_denoised: None,
             chunks: vec![],
             external_subtitles: vec![],
             external_audio: vec![],
@@ -529,9 +539,12 @@ pub fn run_workflow(
     // never slip past the per-chunk closed loop unnoticed. Logged (green) and stored in the
     // report next to the per-chunk aggregate.
     let mut final_check: Option<(f64, f64)> = None;
+    let mut final_drops: Option<crate::quality::DropStats> = None;
+    let mut final_denoised: Option<(f64, f64)> = None;
     if success && matches!(backend, crate::quality::MetricBackend::VmaF) {
         let vt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
-        match crate::quality::verify_chunk(
+        let fps = src.as_ref().map(|s| if s.fps_den > 0 { s.fps_num as f64 / s.fps_den as f64 } else { 0.0 }).unwrap_or(0.0);
+        match crate::quality::verify_chunk_with_drops(
             output,
             &video_input,
             backend,
@@ -543,20 +556,52 @@ pub fn run_workflow(
             vt,
             vmaf_model,
             &hdr.vmaf_color_flags(),
+            fps,
         ) {
-            Ok(s) => {
+            Ok((s, drops)) => {
+                let (low_frac, run_count) = (drops.low_frac, drops.runs.len());
                 final_check = Some((s.mean, s.p5));
+                final_drops = Some(drops);
                 crate::ffmpeg::log_push(
                     log,
                     format!(
-                        "[VMAF] final whole-file check vs source: mean={:.2} p5={:.2} (model {})",
+                        "[VMAF] final whole-file check vs source: mean={:.2} p5={:.2} (model {}, {:.1}% of frames below 50 over {} runs)",
                         s.mean,
                         s.p5,
-                        vmaf_model.unwrap_or("libvmaf default")
+                        vmaf_model.unwrap_or("libvmaf default"),
+                        low_frac * 100.0,
+                        run_count
                     ),
                 );
             }
             Err(e) => crate::ffmpeg::log_warning(log, format!("[VMAF] final whole-file check failed: {e}")),
+        }
+        // Grain-matched diagnostic: when the plain p5 looks bad, a second measurement with a
+        // light denoise on both sides tells grain mismatch apart from real quality loss.
+        if let Some((_, p5)) = final_check
+            && p5 < 60.0
+        {
+            match crate::quality::verify_denoised(
+                output,
+                &video_input,
+                ten_bit,
+                log,
+                cancelled,
+                registry,
+                std::env::temp_dir().as_path(),
+                vt,
+                vmaf_model,
+                &hdr.vmaf_color_flags(),
+            ) {
+                Ok(s) => {
+                    final_denoised = Some((s.mean, s.p5));
+                    crate::ffmpeg::log_push(
+                        log,
+                        format!("[VMAF] whole-file check (grain-matched denoise): mean={:.2} p5={:.2}", s.mean, s.p5),
+                    );
+                }
+                Err(e) => crate::ffmpeg::log_warning(log, format!("[VMAF] grain-matched whole-file check failed: {e}")),
+            }
         }
     }
     // The MVC stacking workdir is a build artifact: drop it once the output is complete.
@@ -645,6 +690,8 @@ pub fn run_workflow(
         elapsed_seconds,
         vmaf_model: vmaf_model.map(|s| s.to_string()),
         final_check,
+        final_drops,
+        final_denoised,
         chunks,
         external_subtitles,
         external_audio,

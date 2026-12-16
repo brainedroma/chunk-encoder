@@ -121,6 +121,72 @@ pub struct ChunkScore {
     pub p5: f64,
 }
 
+/// Frame-distribution extras for the whole-file check: the share of frames scoring below 50
+/// and the contiguous drop runs in seconds, so the report can say WHERE the bad frames are
+/// (dark-scene grain mismatches) instead of only how low the p5 is.
+#[derive(Clone, Default)]
+pub struct DropStats {
+    pub low_frac: f64,
+    pub runs: Vec<(f64, f64)>,
+}
+
+/// Contiguous runs of per-frame scores below `threshold`, expressed in seconds when `fps` is
+/// positive (otherwise in frame indices). Capped at 500 runs to keep the report sane.
+fn drop_stats(ordered: &[f64], threshold: f64, fps: f64) -> DropStats {
+    if ordered.is_empty() {
+        return DropStats::default();
+    }
+    let low = ordered.iter().filter(|v| **v < threshold).count();
+    let mut runs: Vec<(f64, f64)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, v) in ordered.iter().enumerate() {
+        if *v < threshold {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(s) = start.take() {
+            if runs.len() < 500 {
+                runs.push((s as f64 / fps.max(1e-9), i as f64 / fps.max(1e-9)));
+            }
+        }
+    }
+    if let Some(s) = start && runs.len() < 500 {
+        runs.push((s as f64 / fps.max(1e-9), ordered.len() as f64 / fps.max(1e-9)));
+    }
+    DropStats { low_frac: low as f64 / ordered.len() as f64, runs }
+}
+
+/// Parse a libvmaf/VMAF-CLI JSON log into ordered per-frame scores, mean and p5.
+fn parse_vmaf_json(content: &str) -> Result<(Vec<f64>, ChunkScore), String> {
+    let val = serde_json::from_str::<serde_json::Value>(content)
+        .map_err(|e| format!("bad vmaf json: {}", e))?;
+    // libvmaf emits { version, fps, frames: [ { frameNum, metrics: {...} } ] }.
+    // The per-frame VMAF score lives under frames[].metrics.vmaf (already 0..100).
+    let frames_val = match val.get("frames") {
+        Some(a) if a.is_array() => a,
+        _ => return Err("no 'frames' array in vmaf output".into()),
+    };
+    let mut ordered: Vec<f64> = Vec::new();
+    for frame in frames_val.as_array().unwrap() {
+        let s = frame
+            .get("metrics")
+            .and_then(|m| m.get("vmaf"))
+            .and_then(|s| s.as_f64());
+        if let Some(v) = s {
+            ordered.push(v);
+        }
+    }
+    if ordered.len() < 2 {
+        let mean = ordered.first().copied().unwrap_or(0.0);
+        return Ok((ordered, ChunkScore { mean, p5: mean }));
+    }
+    let mut sorted = ordered.clone();
+    sorted.sort_by(f64::total_cmp);
+    let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
+    let p5 = percentile_p(&sorted, 0.05);
+    Ok((ordered, ChunkScore { mean, p5 }))
+}
+
 /// Probe `ffmpeg -filters` once and return the best available perceptual-metric backend.
 /// Cached at the call-site (app state) so this only runs at startup.
 pub fn detect_metric_backend(log: &crate::ffmpeg::CmdLog) -> MetricBackend {
@@ -236,7 +302,7 @@ pub fn verify_chunk(
 ) -> Result<ChunkScore, String> {
     match backend {
         // VMAF: parse per-frame scores from the JSON log so static frames don't mask action spikes.
-        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags),
+        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, false, 0.0).map(|(s, _)| s),
         // XPSNR: per-frame dB values from the dedicated filter, combined over Y/U/V.
         MetricBackend::Xpsnr => run_xpsnr_compare(encoded, ref_path, log, cancelled, registry, cwd, vmaf_threads),
         // Aggregate SSIM fallback mapped onto the same 0..100 scale (single value -> both stats).
@@ -248,7 +314,51 @@ pub fn verify_chunk(
     }
 }
 
-fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize, vmaf_model: Option<&str>, color_flags: &[String]) -> Result<ChunkScore, String> {
+/// Same as [verify_chunk] but also returns the drop distribution (share of frames below 50 and
+/// the contiguous runs, in seconds at the given frame rate) of the whole-file measurement.
+pub fn verify_chunk_with_drops(
+    encoded: &str,
+    ref_path: &str,
+    backend: MetricBackend,
+    ten_bit: bool,
+    log: &crate::ffmpeg::CmdLog,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    registry: Option<&crate::ffmpeg::ProcessRegistry>,
+    cwd: &std::path::Path,
+    vmaf_threads: usize,
+    vmaf_model: Option<&str>,
+    color_flags: &[String],
+    fps: f64,
+) -> Result<(ChunkScore, DropStats), String> {
+    match backend {
+        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, false, fps),
+        MetricBackend::Xpsnr => run_xpsnr_compare(encoded, ref_path, log, cancelled, registry, cwd, vmaf_threads).map(|s| (s, DropStats::default())),
+        MetricBackend::Ssim => {
+            let v = measure_pair_metric(ref_path, encoded, "ssim", log, cancelled, registry, cwd, vmaf_threads).unwrap_or_default();
+            let hundred = (v * 100.0).clamp(0.0, 100.0);
+            Ok((ChunkScore { mean: hundred, p5: hundred }, DropStats::default()))
+        }
+    }
+}
+
+/// Grain-matched diagnostic: the same comparison with a light denoise applied to both sides, so
+/// the whole-file number separates "grain mismatch" from "quality loss". Scores only.
+pub fn verify_denoised(
+    encoded: &str,
+    ref_path: &str,
+    ten_bit: bool,
+    log: &crate::ffmpeg::CmdLog,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    registry: Option<&crate::ffmpeg::ProcessRegistry>,
+    cwd: &std::path::Path,
+    vmaf_threads: usize,
+    vmaf_model: Option<&str>,
+    color_flags: &[String],
+) -> Result<ChunkScore, String> {
+    run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, true, 0.0).map(|(s, _)| s)
+}
+
+fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize, vmaf_model: Option<&str>, color_flags: &[String], denoise: bool, fps: f64) -> Result<(ChunkScore, DropStats), String> {
     if !fs::exists(encoded).unwrap_or(false) || !fs::exists(ref_path).unwrap_or(false) {
         return Err(format!("reference/encoded chunk missing ({encoded}/{ref_path})"));
     }
@@ -258,7 +368,12 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
     // cannot load external model paths and lacks zimg (so its v1.1.8 HDR models fail),
     // while the CLI runs the v1.0.16 and HDR models from JSON. When the CLI is absent or
     // fails, fall through to the ffmpeg libvmaf filter below.
-    let content: String = match cli_measure(seq, ref_path, encoded, ten_bit, vmaf_model, log, cancelled, registry) {
+    let content: String = if denoise {
+        // The denoised diagnostic runs the libvmaf filter directly: the CLI would need extra
+        // filtered y4m conversions of both sides for no benefit.
+        String::new()
+    } else {
+        match cli_measure(seq, ref_path, encoded, ten_bit, vmaf_model, log, cancelled, registry) {
         Some(Ok(c)) => c,
         _ => {
             // Use a RELATIVE log_path (colon-free): this ffmpeg build rejects absolute
@@ -278,9 +393,12 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
             // (this build leaves libvmaf's default output unconnected when a label is used).
             let build = |model: Option<&str>| -> Vec<String> {
                 let model_seg = match model { Some(m) => format!(":model={m}"), None => String::new() };
+                // Light denoise on both sides for the grain-matched diagnostic: separates
+                // "grain mismatch" from "quality loss" in the whole-file number.
+                let dn = if denoise { ",hqdn3d=2:1:3:2" } else { "" };
                 let fc = format!(
-                    "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}[vref];[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={json_rel}:n_threads={vmaf_t}",
-                    pix = pix, seg = model_seg, json_rel = json_rel, vmaf_t = vmaf_t
+                    "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}{dn}[vref];[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}{dn}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={json_rel}:n_threads={vmaf_t}",
+                    pix = pix, dn = dn, seg = model_seg, json_rel = json_rel, vmaf_t = vmaf_t
                 );
                 let mut cmd: Vec<String> = vec![
                     ff.clone(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
@@ -320,35 +438,11 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
                 }
             }
         }
+        }
     };
     let _ = fs::remove_file(cwd.join(format!("vmaf_{}.json", seq))); // Fallback-path cleanup if present.
-    let val = serde_json::from_str::<serde_json::Value>(&content)
-        .map_err(|e| format!("bad vmaf json: {}", e))?;
-    // libvmaf emits { version, fps, frames: [ { frameNum, metrics: {...} } ] }.
-    // The per-frame VMAF score lives under frames[].metrics.vmaf (already 0..100).
-    let frames_val = match val.get("frames") {
-        Some(a) if a.is_array() => a,
-        _ => return Err("no 'frames' array in vmaf output".into()),
-    };
-    let mut scores: Vec<f64> = Vec::new();
-    for frame in frames_val.as_array().unwrap() {
-        let s = frame
-            .get("metrics")
-            .and_then(|m| m.get("vmaf"))
-            .and_then(|s| s.as_f64());
-        if let Some(v) = s {
-            scores.push(v);
-        }
-    }
-    if scores.len() < 2 {
-        // Single frame or no per-frame data: treat as both stats.
-        let mean = scores.first().copied().unwrap_or(0.0);
-        return Ok(ChunkScore { mean, p5: mean });
-    }
-    scores.sort_by(f64::total_cmp);
-    let mean = scores.iter().sum::<f64>() / scores.len() as f64;
-    let p5 = percentile_p(&scores, 0.05);
-    Ok(ChunkScore { mean, p5 })
+    let (ordered, score) = parse_vmaf_json(&content)?;
+    Ok((score, drop_stats(&ordered, 50.0, fps)))
 }
 
 /// Run the bundled Netflix VMAF CLI (bin/vmaf.exe) on y4m copies of the pair, using the
