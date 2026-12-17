@@ -6004,6 +6004,14 @@ mod tests {
         assert_eq!(super::fmt_duration(47.0 * 86400.0 + 23.0 * 3600.0 + 43.0 * 60.0 + 39.0), "47d 23:43:39");
     }
 
+    /// Run one headless egui frame and drain the returned `FullOutput`'s texture delta:
+    /// epaint (debug builds) panics when a `TexturesDelta` with unapplied deltas is dropped,
+    /// and a test context has no renderer integration to apply them.
+    fn run_ui_frame(ctx: &egui::Context, input: egui::RawInput, ui: impl FnMut(&mut egui::Ui)) {
+        let mut out = ctx.run_ui(input, ui);
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn quality_grid_sliders_aligned_and_10bit_right_of_target() {
         // FILE DEFAULTS 4-column grid, one cell per column (mirrors draw_controls): the Target
@@ -6031,7 +6039,7 @@ mod tests {
         // second one's settled layout.
         let ctx = egui::Context::default();
         for _ in 0..2 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            run_ui_frame(&ctx, egui::RawInput::default(), |ui| {
                 let card_inner = 824.0f32; // FILE DEFAULTS card inner width at the minimum window
                 let mut child = ui.new_child(
                     egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(card_inner, 120.0))),
@@ -6137,7 +6145,7 @@ mod tests {
         let mut workers_right = f32::NAN;
         // The first grid frame is a hidden sizing pass; assert on the settled second frame.
         for _ in 0..2 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            run_ui_frame(&ctx, egui::RawInput::default(), |ui| {
                 let card_inner = 347.0f32; // GLOBAL ENGINE card inner width at the minimum window
                 let mut child = ui.new_child(
                     egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(card_inner, 80.0))),
@@ -6527,16 +6535,16 @@ mod tests {
         });
         let ctx = egui::Context::default();
         // Frame 1 paints the rows and fills row_rects.
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.draw_queue_panel(ui));
+        run_ui_frame(&ctx, egui::RawInput::default(), |ui| app.draw_queue_panel(ui));
         let r0 = *app.row_rects.get(&p0).expect("row0 painted");
         let r1 = *app.row_rects.get(&p1).expect("row1 painted");
         let mk = |events: Vec<egui::Event>| egui::RawInput { events, ..Default::default() };
-        let _ = ctx.run_ui(mk(vec![
+        run_ui_frame(&ctx, mk(vec![
             egui::Event::PointerMoved(r0.center()),
             egui::Event::PointerButton { pos: r0.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::default() },
         ]), |ui| app.draw_queue_panel(ui));
-        let _ = ctx.run_ui(mk(vec![egui::Event::PointerMoved(r1.center())]), |ui| app.draw_queue_panel(ui));
-        let _ = ctx.run_ui(mk(vec![
+        run_ui_frame(&ctx, mk(vec![egui::Event::PointerMoved(r1.center())]), |ui| app.draw_queue_panel(ui));
+        run_ui_frame(&ctx, mk(vec![
             egui::Event::PointerButton { pos: r1.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::default() },
         ]), |ui| app.draw_queue_panel(ui));
         let order: Vec<PathBuf> = app.queue.lock().unwrap().iter().map(|it| it.input_path.clone()).collect();
