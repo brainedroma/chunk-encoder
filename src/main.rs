@@ -4055,7 +4055,9 @@ impl ChunkEncoderApp {
                     None => format!("100% — {}/{} chunks completed · Total: {}", total, total, fmt_duration(total_secs)),
                 }
             }
-        } else if busy && total > 0 {
+        } else if busy && total > 0 && !phase.starts_with("Queue") && !phase.starts_with("Analyzing") {
+            // While the run is still in the queue/analysis phase the "total" is the file count,
+            // not a chunk count: show the phase text instead of a misleading "0/N chunks".
             if total_files > 1 {
                 format!("{}[File {}/{}] {:.0}% — {}/{} chunks | Elapsed: {} | File ETA: {} | Queue ETA: {}", phase_prefix, current_file, total_files, frac * 100.0, completed, total, fmt_duration(elapsed_secs), fmt_duration(p.eta_secs), fmt_duration(queue_eta))
             } else {
@@ -4810,6 +4812,7 @@ struct CliOpts {
     langs: Option<String>,
     no_chapters: bool,
     no_attachments: bool,
+    audio: Option<String>,
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
@@ -4836,6 +4839,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
         langs: None,
         no_chapters: false,
         no_attachments: false,
+        audio: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -4936,6 +4940,11 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
             }
             "--no-chapters" => { opts.no_chapters = true; }
             "--no-attachments" => { opts.no_attachments = true; }
+            "--audio" => {
+                i += 1;
+                if i >= args.len() { return Err("missing value for --audio".into()); }
+                opts.audio = Some(args[i].clone());
+            }
             "--8bit" => { opts.ten_bit = Some(false); }
             "--10bit" => { opts.ten_bit = Some(true); }
             "--no-av1-suffix" => { opts.no_av1_suffix = true; }
@@ -4994,6 +5003,8 @@ Options:
                             richest playlist (main movie), the default
     --langs <CODES>         Comma-separated language codes to keep (e.g. ita,eng,und);
                             overrides the session Tracks filter for this CLI run
+    --audio <copy|opus128|opus96|0..2>  Audio codec: keep the source track or re-encode
+                           to Opus at 128k/96k (default: from settings.json)
     --no-chapters           Do not copy chapters into the output
     --no-attachments        Do not copy embedded attachments (fonts, cover art) into the output
    --no-av1-suffix          Do not append the .av1 suffix to auto-generated output names
@@ -5322,6 +5333,18 @@ fn run_cli(args: &[String]) -> i32 {
     if let Some(f) = opts.floor {
         app.floor_enabled = true;
         app.floor_pct = (f as f32).clamp(10.0, 100.0);
+    }
+    if let Some(a) = &opts.audio {
+        let idx = match a.to_ascii_lowercase().as_str() {
+            "copy" | "0" => 0,
+            "opus128" | "opus-128" | "opus128k" | "1" => 1,
+            "opus96" | "opus-96" | "opus96k" | "2" => 2,
+            other => match other.parse::<usize>() {
+                Ok(n) if n < AUDIO_CODEC_OPTIONS.len() => n,
+                _ => { eprintln!("[ERROR] invalid --audio '{}': expected copy/opus128/opus96 or 0-2", other); return 1; }
+            },
+        };
+        app.audio_codec_idx = idx;
     }
     if let Some(v) = opts.seek_lookback {
         app.seek_lookback_s = v.max(1.0).min(60.0);

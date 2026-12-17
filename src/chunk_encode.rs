@@ -1794,6 +1794,11 @@ fn percentile_25(vals: &[f64]) -> f64 {
                             }
                         }
                     };
+                    // Synthesized grain that never pixel-matches the master can keep failing the
+                    // perceptual floor even at the CRF floor; `grain_eff` halves then drops the
+                    // grain on deep retries so the chunk converges instead of burning the whole
+                    // budget. The effective level is what gets recorded and reported.
+                    let mut grain_eff = grain;
                     if best_enc.is_none() {
                         // Frame-count integrity: only reuse the cached chunk when its decoded
                         // frame/packet count exactly matches the expected scene length.
@@ -1906,7 +1911,18 @@ fn percentile_25(vals: &[f64]) -> f64 {
                             last_enc = Some(enc_path.clone());
                           // Encode from the pre-extracted lossless reference: no re-trim and no full-source decode.
                           attempts += 1;
-                           let ok = encode_one(&ref_path.to_string_lossy(), encoder, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, hdr, preset_args, threads_per_worker, grain, film_grain_mode.is_on());
+                          // Grain fallback on deep retries: after four failed attempts halve a high
+                          // grain level, after eight drop it entirely, so a chunk whose synthesized
+                          // grain never matches the master can still converge.
+                          if grain >= 12 && a == 4 && grain_eff > 6 {
+                              grain_eff = grain / 2;
+                              crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] persistent failures at grain={grain} -> grain={grain_eff} for the remaining attempts"));
+                          }
+                          if grain >= 12 && a == 8 && grain_eff > 0 {
+                              grain_eff = 0;
+                              crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] still failing -> grain disabled for the remaining attempts"));
+                          }
+                           let ok = encode_one(&ref_path.to_string_lossy(), encoder, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, hdr, preset_args, threads_per_worker, grain_eff, film_grain_mode.is_on());
                                 // (attempt progress is recorded via log_push/log_retry below)
                             // Cancel check right after encoding.
                             if let Some(c) = cancelled && c.load(Ordering::Relaxed) { cancelled_mid = true; break; }
@@ -2033,7 +2049,7 @@ Ok(sc) => {
                             && let Ok(mm) = fs::metadata(&canonical) {
                                 let mean = best_score.as_ref().map(|s| s.mean).unwrap_or(0.0);
                                 let p5 = best_score.as_ref().map(|s| s.p5).unwrap_or(0.0);
-                                record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, best_crf, grain, log);
+                                record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, best_crf, grain_eff, log);
                             }
                     }
                     // Warn when we had to settle for best-effort without fully meeting quality + bitrate floor.
@@ -2060,7 +2076,7 @@ Ok(sc) => {
                         file_size,
                         duration_s: r.duration_s,
                         crf: best_crf as u32,
-                        grain_level: grain,
+                        grain_level: grain_eff,
                         attempts,
                         first_attempt_accepted: did_accept && attempts <= 1,
                         retry_reasons,
