@@ -709,6 +709,10 @@ fn normalize(vals: &[f64]) -> Vec<f64> {
 #[derive(Default)]
 pub struct CrfHistory {
     inner: Mutex<VecDeque<f64>>,
+    /// Total records since creation: `len()` is capped at WINDOW, so the warm-up
+    /// gate needs the cumulative count to tell "first chunks of the job" from
+    /// "converged run".
+    total: Mutex<u64>,
 }
 
 impl CrfHistory {
@@ -716,7 +720,7 @@ impl CrfHistory {
     pub const WINDOW: usize = 6;
 
     pub fn new() -> Self {
-        Self { inner: Mutex::new(VecDeque::new()) }
+        Self { inner: Mutex::new(VecDeque::new()), total: Mutex::new(0) }
     }
 
     /// Record a winning CRF, evicting the oldest entry beyond the window size.
@@ -726,11 +730,18 @@ impl CrfHistory {
         while inner.len() > Self::WINDOW {
             inner.pop_front();
         }
+        *self.total.lock().unwrap() += 1;
     }
 
     /// Number of recorded winning CRFs.
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap().len()
+    }
+
+    /// Total records since creation (never capped): distinguishes the job's warm-up
+    /// phase from a converged run even though the rolling window stays at WINDOW.
+    pub fn total(&self) -> u64 {
+        *self.total.lock().unwrap()
     }
 
     /// Mean of the last WINDOW winning CRFs (all stored entries when fewer are present).
@@ -1958,7 +1969,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         // chunks' winning CRFs, so re-subtracting the offsets double-counts and
                         // collapses the start (Chuck 1x10: CRF 20-22 where 26-27 was enough).
                         // Apply the offsets during warm-up only.
-                        let warm = crf_history.len() < 10;
+                        let warm = crf_history.total() < 10;
                         let grain_off = if warm { grain_warm_start_offset(grain, target_quality, model_default) } else { 0.0 };
                         let dark_off_eff = if warm { dark_off } else { 0.0 };
                         // Both offsets go through one clamp to the source's deep-sweep floor.
@@ -2031,7 +2042,9 @@ Ok(sc) => {
         // verdict: one green line per chunk, always the one that closes it. The probe is
         // kept only if it still clears the gate; otherwise attempt 0 (already on disk)
         // stands and gets the green line.
-        let probe_plan = if a == 0 { compute_upward_probe_crf(cur_crf, m, p, thr) } else { None };
+        // Sub-3s chunks (dissolves, cuts) spend more on the probe encode+measure
+        // than they save in bytes: no upward probe for them.
+        let probe_plan = if a == 0 && r.duration_s >= 3.0 { compute_upward_probe_crf(cur_crf, m, p, thr) } else { None };
         if let Some((probe_crf, probe_step)) = probe_plan {
             crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k -> overshoot (+{:.2}), probing upward crf={probe_crf:.0} (+{probe_step})", m - thr));
             let probe_path = wd.join(format!("chunk_{idx}_up.mp4"));
@@ -2895,6 +2908,19 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::apply_warm_start_crf(16.0, 3.0, -2.0, 12.0), 12.0);
         // No offsets: unchanged.
         assert_eq!(super::apply_warm_start_crf(25.0, 0.0, 0.0, 8.0), 25.0);
+    }
+
+    #[test]
+    fn crf_history_total_counts_past_the_window_cap() {
+        let h = super::CrfHistory::new();
+        for i in 0..12 {
+            h.record(20.0 + i as f64);
+        }
+        // The rolling window caps at WINDOW, the cumulative count does not: the
+        // warm-up gate keys on total(), not len() (len() < 10 was always true).
+        assert_eq!(h.len(), super::CrfHistory::WINDOW);
+        assert_eq!(h.total(), 12);
+        assert_eq!(h.rolling_mean().unwrap_or(0.0) > 0.0, true);
     }
 
     #[test]
