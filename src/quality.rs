@@ -442,8 +442,13 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
                 // Light denoise on both sides for the grain-matched diagnostic: separates
                 // "grain mismatch" from "quality loss" in the whole-file number.
                 let dn = if denoise { ",hqdn3d=2:1:3:2" } else { "" };
+                // setpts=N/TB on both sides: pair frames by index, not by pts. The pts grid
+                // of a decoded/joined MKV can be shifted or quantized (concat millisecond
+                // grid, 24000/1001 sources), and pts-based framesync then pairs wrong
+                // neighbours — measured on Chuck 1x05: mean 61.2 by pts vs 97.7 by index,
+                // the index number matching the per-chunk ledger.
                 let fc = format!(
-                    "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}{dn}[vref];[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}{dn}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={json_rel}:n_threads={vmaf_t}",
+                    "[0:v]setpts=N/TB,scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}{dn}[vref];[1:v]setpts=N/TB,scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}{dn}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={json_rel}:n_threads={vmaf_t}",
                     pix = pix, dn = dn, seg = model_seg, json_rel = json_rel, vmaf_t = vmaf_t
                 );
                 let mut cmd: Vec<String> = vec![
