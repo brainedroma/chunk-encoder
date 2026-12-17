@@ -336,6 +336,11 @@ pub fn current_job_state(input: &str, encoder: &str, preset_args: &[String], tar
 /// reset on every start.
 pub static STOP_PRESERVE_REFS: AtomicBool = AtomicBool::new(false);
 
+/// When true, run_chunked flushes the job log to `<output>.log` after every completed
+/// chunk so the per-episode log grows while the batch runs instead of appearing only
+/// at job end. save_job_log dedupes by entry id, so the end-of-job flush stays exact.
+pub static SAVE_JOB_LOG: AtomicBool = AtomicBool::new(false);
+
 fn clean_orphan_files(wd: &Path, keep_refs: bool) {
     if let Ok(entries) = fs::read_dir(wd) {
         for entry in entries.flatten() {
@@ -2212,6 +2217,11 @@ Ok(sc) => {
                         probe_promoted,
                         retry_reasons,
                     });
+                    // Incremental flush: the per-episode log file grows while the
+                    // batch runs instead of appearing only at job end.
+                    if SAVE_JOB_LOG.load(Ordering::Relaxed) {
+                        crate::ffmpeg::save_job_log(log, output);
+                    }
                 }
             });
         }

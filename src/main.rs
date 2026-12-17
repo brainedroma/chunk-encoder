@@ -1944,6 +1944,7 @@ impl ChunkEncoderApp {
             let _ = embed::ffmpeg_path();
             let _ = embed::ffprobe_path();
             let progress_for_finish = Arc::clone(&progress);
+            crate::chunk_encode::SAVE_JOB_LOG.store(save_log, Ordering::Relaxed);
             let res = engine::run_workflow(&input, &output, &encoder_name, tq, target_custom, frac, grain, ten_bit, backend, auto_metric, &log, progress, workers, preset_idx, Some(&cancelled), Some(&reg), seek_lookback_s, audio_codec, audio_bitrate, stereo_3d, bd_playlist, &track_filter, source_track_selection.as_ref());
             // Persist the complete job log next to the output file when the option is enabled.
             if save_log { crate::ffmpeg::save_job_log(&log, &output); }
@@ -4564,6 +4565,7 @@ fn run_queue_worker(
             save_queue_state(&q);
             (input, output, item_target, item_custom, item_grain, item_ten_bit, item_preset, item_audio, item_stereo, item_tracks, item_bd)
         };
+        crate::chunk_encode::SAVE_JOB_LOG.store(save_log, Ordering::Relaxed);
         let res = engine::run_workflow(
             &input, &output, &encoder_name, item_target, item_custom, min_bitrate_fraction, item_grain, item_ten_bit, backend, metric_idx == 0,
             &log, Arc::clone(&progress), workers, item_preset, Some(&cancelled), Some(&reg), seek_lookback_s,
