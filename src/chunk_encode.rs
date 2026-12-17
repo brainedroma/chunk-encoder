@@ -2042,9 +2042,11 @@ Ok(sc) => {
         // verdict: one green line per chunk, always the one that closes it. The probe is
         // kept only if it still clears the gate; otherwise attempt 0 (already on disk)
         // stands and gets the green line.
-        // Sub-3s chunks (dissolves, cuts) spend more on the probe encode+measure
-        // than they save in bytes: no upward probe for them.
-        let probe_plan = if a == 0 && r.duration_s >= 3.0 { compute_upward_probe_crf(cur_crf, m, p, thr) } else { None };
+        // Fragment-length chunks (sub-1.5 s dissolves/cuts) spend more on the
+        // probe encode+measure than they save in bytes: no upward probe for them.
+        // The threshold stays low because scene-cut content is all ~2 s chunks
+        // (Chuck 1x11): at 3 s the guard silently disabled the probe everywhere.
+        let probe_plan = if a == 0 && r.duration_s >= 1.5 { compute_upward_probe_crf(cur_crf, m, p, thr) } else { None };
         if let Some((probe_crf, probe_step)) = probe_plan {
             crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k -> overshoot (+{:.2}), probing upward crf={probe_crf:.0} (+{probe_step})", m - thr));
             let probe_path = wd.join(format!("chunk_{idx}_up.mp4"));
