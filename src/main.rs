@@ -6993,7 +6993,7 @@ mod tests {
         let mut out_label_x = f32::NAN;
         let mut src_input_x = f32::NAN;
         let mut out_input_x = f32::NAN;
-        let output = ctx.run_ui(input, |ui| {
+        run_ui_frame(&ctx, input, |ui| {
             let avail = ui.available_width();
             let label_col_w = 110.0;
             let cb_col_w = 110.0;
@@ -7019,7 +7019,6 @@ mod tests {
                 });
             });
         });
-        output.drop_without_applying_deltas();
         assert!(src_label_x < 20.0, "Source video label not flush with left margin (x={})", src_label_x);
         assert!(out_label_x < 20.0, "Output file label not flush with left margin (x={})", out_label_x);
         assert!((src_label_x - out_label_x).abs() < 1.0, "labels misaligned between rows (src={} out={})", src_label_x, out_label_x);
