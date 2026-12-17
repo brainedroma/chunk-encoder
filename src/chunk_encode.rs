@@ -1989,18 +1989,16 @@ Ok(sc) => {
         best_enc = Some(enc_path.clone());
         best_crf = cur_crf;
         did_accept = true;
-        if a == 0 {
-            crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED (within -{tol:.2} mean / -0.20 p5 tolerance)"));
-        } else {
-            crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] attempt {a} crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED"));
-        }
-        // Upward probe on a large first-attempt overshoot: the closed loop only ever moves
-        // down, so a chunk accepted at mean target+3.5 keeps bytes it does not need. Encode
-        // once at crf+3; keep it only if it still clears the gate, otherwise keep attempt 0
-        // (already on disk) and move on.
         let mut rec_crf = crf_to_record(cur_crf, base_crf, a == 0, m, thr);
+        // Log coherence: when the first attempt overshoots into the upward-probe window
+        // (the closed loop only ever moves down, so a chunk accepted at mean target+3.5
+        // keeps bytes it does not need), the green ACCEPTED line waits for the probe
+        // verdict: one green line per chunk, always the one that closes it. The probe is
+        // kept only if it still clears the gate; otherwise attempt 0 (already on disk)
+        // stands and gets the green line.
         if a == 0 && m >= thr + 3.5 && cur_crf <= 28.0 {
             let probe_crf = cur_crf + 3.0;
+            crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k -> overshoot (+{:.2}), probing upward crf={probe_crf:.0}", m - thr));
             let probe_path = wd.join(format!("chunk_{idx}_up.mp4"));
             let probe_ok = encode_one(&ref_path.to_string_lossy(), encoder, probe_crf as u32, probe_path.clone(), log, cancelled, registry, ten_bit, hdr, preset_args, threads_per_worker, grain_eff, film_grain_mode.is_on());
             let mut keep_probe = false;
@@ -2013,7 +2011,7 @@ Ok(sc) => {
                     let probe_kbps = (probe_bytes as f64 * 8.0) / (probe_dur * 1000.0);
                     let probe_met = min_kbps <= 0.0 || probe_kbps >= min_kbps;
                     if would_accept(probe_sc.mean, probe_sc.p5, probe_met, 1, thr, tol, grain_eff) {
-                        crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] upward probe crf={probe_crf:.0} mean={:.2} p5={:.2} bits={probe_kbps:.0}k ACCEPTED — lighter, replaces attempt 0 (mean={m:.2})", probe_sc.mean, probe_sc.p5));
+                        crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] upward probe crf={probe_crf:.0} mean={:.2} p5={:.2} bits={probe_kbps:.0}k ACCEPTED — lighter, replaces attempt 0 (mean={m:.2})", probe_sc.mean, probe_sc.p5));
                         best_score = Some(probe_sc);
                         best_enc = Some(probe_path.clone());
                         best_crf = probe_crf;
@@ -2026,11 +2024,16 @@ Ok(sc) => {
             } else {
                 let _ = fs::remove_file(&probe_path);
                 if probe_measured {
-                    crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] upward probe crf={probe_crf:.0} below gate — kept attempt 0 (mean={m:.2})"));
+                    crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] upward probe crf={probe_crf:.0} below gate -> keeping attempt 0"));
                 } else {
-                    crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] upward probe crf={probe_crf:.0} failed to encode — kept attempt 0 (mean={m:.2})"));
+                    crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] upward probe crf={probe_crf:.0} failed to encode -> keeping attempt 0"));
                 }
+                crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED (within -{tol:.2} mean / -0.20 p5 tolerance)"));
             }
+        } else if a == 0 {
+            crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED (within -{tol:.2} mean / -0.20 p5 tolerance)"));
+        } else {
+            crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] attempt {a} crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED"));
         }
         // Record the winning CRF into the shared history (with upward recovery when the first attempt
         // already overshoots the target) so the next chunk's warm start does not drift lower than what
