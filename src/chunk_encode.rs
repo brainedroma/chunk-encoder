@@ -777,6 +777,41 @@ pub fn apply_warm_start_crf(base_crf: f64, grain_off: f64, dark_off: f64, floor:
     (base_crf - grain_off + dark_off).clamp(floor, CRF_CEIL)
 }
 
+/// Ceiling of the upward probe: beyond this CRF the chunk is already compressed enough
+/// for the target, so stepping further up only buys encode time.
+const UPWARD_PROBE_CEIL: f64 = 35.0;
+
+/// Compute the upward-probe CRF for a first attempt that overshoots the target: the step
+/// scales with the excess (mean +3.5..+4.8 -> +3, ..+6 -> +4, ..+8 -> +5, >= +8 -> +6 CRF)
+/// and requires margin on both the mean (+3.5) and the p5 (+1.5), so a chunk whose worst
+/// frames sit near the target does not waste a probe. Returns None when there is nothing
+/// to gain (start CRF above 28, insufficient margins, or probe at/below the ceiling).
+pub fn compute_upward_probe_crf(current_crf: f64, mean: f64, p5: f64, target: f64) -> Option<(f64, i32)> {
+    if current_crf > 28.0 {
+        return None;
+    }
+    let mean_excess = mean - target;
+    let p5_excess = p5 - target;
+    if mean_excess < 3.5 || p5_excess < 1.5 {
+        return None;
+    }
+    let step = if mean_excess >= 8.0 && p5_excess >= 5.0 {
+        6.0
+    } else if mean_excess >= 6.0 && p5_excess >= 3.5 {
+        5.0
+    } else if mean_excess >= 4.8 && p5_excess >= 2.5 {
+        4.0
+    } else {
+        3.0
+    };
+    let candidate = (current_crf + step).min(UPWARD_PROBE_CEIL);
+    if candidate > current_crf {
+        Some((candidate, (candidate - current_crf) as i32))
+    } else {
+        None
+    }
+}
+
 /// CRF value recorded into the shared history after an accepted chunk. When the very first
 /// attempt already overshoots the target by more than 1.5 VMAF points, the chunk needed less
 /// compression than requested: record a nudged-up CRF (clamped to [CRF_FLOOR, CRF_CEIL], not
@@ -1996,9 +2031,9 @@ Ok(sc) => {
         // verdict: one green line per chunk, always the one that closes it. The probe is
         // kept only if it still clears the gate; otherwise attempt 0 (already on disk)
         // stands and gets the green line.
-        if a == 0 && m >= thr + 3.5 && cur_crf <= 28.0 {
-            let probe_crf = cur_crf + 3.0;
-            crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k -> overshoot (+{:.2}), probing upward crf={probe_crf:.0}", m - thr));
+        let probe_plan = if a == 0 { compute_upward_probe_crf(cur_crf, m, p, thr) } else { None };
+        if let Some((probe_crf, probe_step)) = probe_plan {
+            crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k -> overshoot (+{:.2}), probing upward crf={probe_crf:.0} (+{probe_step})", m - thr));
             let probe_path = wd.join(format!("chunk_{idx}_up.mp4"));
             let probe_ok = encode_one(&ref_path.to_string_lossy(), encoder, probe_crf as u32, probe_path.clone(), log, cancelled, registry, ten_bit, hdr, preset_args, threads_per_worker, grain_eff, film_grain_mode.is_on());
             let mut keep_probe = false;
@@ -2860,6 +2895,25 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::apply_warm_start_crf(16.0, 3.0, -2.0, 12.0), 12.0);
         // No offsets: unchanged.
         assert_eq!(super::apply_warm_start_crf(25.0, 0.0, 0.0, 8.0), 25.0);
+    }
+
+    #[test]
+    fn upward_probe_scales_with_overshoot_and_protects_p5() {
+        // Below the mean margin (+3.2): no probe.
+        assert_eq!(super::compute_upward_probe_crf(22.0, 94.2, 93.0, 91.0), None);
+        // High mean but p5 too close to the target (+1.0 < 1.5): no probe.
+        assert_eq!(super::compute_upward_probe_crf(22.0, 96.0, 92.0, 91.0), None);
+        // Base overshoot (+3.8 mean, +2.0 p5) -> +3 CRF.
+        assert_eq!(super::compute_upward_probe_crf(22.0, 94.8, 93.0, 91.0), Some((25.0, 3)));
+        // Medium overshoot (+5.1 mean, +2.8 p5) -> +4 CRF.
+        assert_eq!(super::compute_upward_probe_crf(21.0, 96.1, 93.8, 91.0), Some((25.0, 4)));
+        // Real CHUNK 529 (mean 97.21, p5 95.80 at target 91) -> +5 CRF.
+        assert_eq!(super::compute_upward_probe_crf(19.0, 97.21, 95.80, 91.0), Some((24.0, 5)));
+        // Real CHUNK 395 (mean 99.80, p5 97.75 at target 91) -> +6 CRF.
+        assert_eq!(super::compute_upward_probe_crf(22.0, 99.80, 97.75, 91.0), Some((28.0, 6)));
+        // Ceiling respected; start above 28 never probes.
+        assert_eq!(super::compute_upward_probe_crf(28.0, 99.80, 97.75, 91.0), Some((34.0, 6)));
+        assert_eq!(super::compute_upward_probe_crf(29.0, 99.80, 97.75, 91.0), None);
     }
 
     #[test]
