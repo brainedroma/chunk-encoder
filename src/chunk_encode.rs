@@ -835,11 +835,14 @@ fn would_accept(m: f64, p: f64, met_bits: bool, attempt: usize, target_quality: 
         target_quality
     };
     // Synthesized grain oscillates the 5th percentile even at full visual quality: on grained
-    // chunks whose mean already clears the target, widen the p5 margin instead of retrying
-    // down to near-lossless CRF over random-grain noise.
-    let grain_relief = if grain >= 8 && m >= target_quality + 0.5 {
+    // chunks whose mean already reaches the target, widen the p5 margin instead of retrying
+    // down to near-lossless CRF over random-grain noise. The trigger is "mean at target"
+    // (not target + 0.5): the mean gate already proves the chunk cleared the target, so a
+    // p5 dip below it on grained content is grain noise, not quality loss (Chuck 1x10
+    // CHUNK 325: mean 91.27 vs target 91.0, p5 89.66 — accepted at grain 15).
+    let grain_relief = if grain >= 8 && m >= target_quality {
         1.5
-    } else if grain >= 4 && m >= target_quality + 0.2 {
+    } else if grain >= 4 && m >= target_quality - 0.2 {
         0.75
     } else {
         0.0
@@ -2796,8 +2799,8 @@ use std::sync::{Arc, Mutex};
         assert!(!super::would_accept(93.6, 90.6, true, 3, target, 1.0, 0));
         // Grain < 8 keeps the plain margin: 90.6 fails the strict gate.
         assert!(!super::would_accept(93.6, 90.6, true, 3, target, 0.0, 6));
-        // Below the relief thresholds the relief does not apply even with grain.
-        assert!(!super::would_accept(92.1, 90.6, true, 3, target, 0.0, 10));
+        // Mean below the target: only the 0.75 bridge applies and 90.6 still fails it.
+        assert!(!super::would_accept(91.9, 90.6, true, 3, target, 0.0, 10));
     }
 
     #[test]
@@ -2820,6 +2823,11 @@ use std::sync::{Arc, Mutex};
         // p5 window accepts it; the same measurement on a clean chunk fails the gate.
         assert!(super::would_accept(91.55, 90.31, true, 3, 91.0, 0.0, 10));
         assert!(!super::would_accept(91.55, 90.31, true, 3, 91.0, 0.0, 0));
+        // Chuck 1x10 CHUNK 325: target 91, grain 15, mean 91.27 (at target, not above),
+        // p5 89.66 — the mean gate already proves the chunk cleared the target, so the
+        // full 1.5 p5 window applies; a clean chunk with the same numbers fails.
+        assert!(super::would_accept(91.27, 89.66, true, 2, 91.0, 0.0, 15));
+        assert!(!super::would_accept(91.27, 89.66, true, 2, 91.0, 0.0, 0));
     }
 
     #[test]
