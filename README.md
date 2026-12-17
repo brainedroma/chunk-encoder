@@ -38,7 +38,7 @@ the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.
 | Feature | What it does |
 |---|---|
 | 🎯 **Quality you can name** | Scene-aware chunking plus binary-search encoding against VMAF, XPSNR or SSIM: every chunk converges to your target (70–110) instead of guessing one global CRF. |
-| 🎞️ **Auto film grain** | Noise is measured per chunk and synthesized into the SVT-AV1 encode — grain-true output without the bitrate tax of raw grain. |
+| 🎞️ **Auto film grain** | Noise, luma and inter-frame motion are measured per chunk in a **single decode** (scratch in `/dev/shm` on Linux, never the system temp) and feed both the synthesized grain level and a dark-scene CRF warm-start — grain-true output without the bitrate tax of raw grain. |
 | 💬 **Tracks just work** | External `.srt`/`.ass` subtitles and extra audio tracks found next to the source are auto-discovered and muxed in, with graceful per-container fallback. The **Tracks** menu picks the exact streams to keep (index, language, codec, channels, title), filters by language across the whole queue, and preserves chapters &amp; MKV attachments (fonts, cover art). |
 | 🕶️ **3D &amp; Blu-ray** | SBS / TAB stereo packing with correct `stereo_mode` metadata and SAR/DAR. Blu-ray folder (BDMV) sources — 2D and 3D MVC rips decoded through the bundled JM pipeline into Full-SBS / Full-TAB; the richest playlist (most audio + subtitle tracks) is auto-selected (override with `--bd-playlist`), chapters &amp; audio preserved. |
 | 🖥️ **GUI + headless CLI** | Same engine everywhere: batch queue with resume &amp; instant restart, `--dry-run` planning, per-item quality overrides, full automation via flags. |
@@ -46,10 +46,12 @@ the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.
 
 ## Which VMAF model is used?
 
-Chunk verification measures every chunk against the source with the bundled **Netflix VMAF
-CLI (v3.2.1)** and external model files (`bin/models/`); when the CLI is absent it falls back
-to FFmpeg's libvmaf filter. With the **Auto** metric the model is picked from the probed
-source:
+Chunk verification measures every chunk against the source **in memory** with the
+**libvmaf built into the bundled FFmpeg** for SDR, and with the bundled **Netflix VMAF
+CLI (v3.2.1)** for the HDR models — the only build whose libvmaf carries zimg, which the
+`hdr_vmaf_v1.1.8` `conversion_target` (ICtCp 16-bit) requires. Both paths pair frames by
+index (`setpts=N/TB`), so pts quirks of joined MKVs can never misalign the measurement.
+With the **Auto** metric the model is picked from the probed source:
 
 | Source type | Metric | model | Default target |
 |---|---|---|---|
@@ -65,6 +67,11 @@ Picking **VMAF** manually now resolves the same external model family as Auto (f
 backend), so it no longer falls back to the v0.6.1 default. The per-model defaults (92 for
 the v1.0.16 and HDR models, 102 for the 2160p variants of both families) apply only until you move
 the target slider (range 70–110): afterwards your value wins and is saved.
+
+A codec-aware **bits-per-pixel analysis** of the source also caps the deep CRF sweep: a
+heavily compressed source (judged on its H.264-equivalent bitrate, so good HEVC rips are
+not misread) stops the sweep before it buys size instead of quality, and `--dry-run` warns
+when the requested target exceeds what the source can reward.
 
 ## The queue
 
@@ -106,11 +113,11 @@ Detected quality metric: VMAF — Ready
 ```
 
 *Real run — two-scene clip, SVT-AV1 "Ultra Fast", target VMAF 92 (excerpt). Each chunk is
-encoded, measured with the bundled Netflix VMAF CLI and re-tried until it meets the target.*
+encoded, measured with the bundled libvmaf filter and re-tried until it meets the target.*
 
 ## Download & quick start
 
-**[⬇ Download v0.99.5 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v0.99.5)** —
+**[⬇ Download v0.99.9 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v0.99.9)** —
 unpack and run: no installer, no dependencies. On Linux, `sh install-linux.sh` inside the
 extracted folder registers ChunkEncoder in the application menu with its icon;
 `sh uninstall-linux.sh` removes the entry and icon again.
@@ -124,7 +131,7 @@ chunk-encoder --cli --resume --no-skip-existing
 ```
 
 Run `chunk-encoder --cli -h` for the full option list (`--format`, `--metric`, `--floor`,
-`--workers`, `--film-grain`, `--10bit/--8bit`, `--stereo-3d`, `--bd-playlist`, …). Defaults are
+`--workers`, `--film-grain`, `--10bit/--8bit`, `--stereo-3d`, `--bd-playlist`, `--audio`, …). Defaults are
 read from `settings.json` next to the executable; the queue persists in `queue_state.json` for
 `--resume`. Exit codes: `0` = all successful, `1` = error or cancellation; panics append to
 `crash.log` next to the executable, so headless crashes stay diagnosable.
@@ -155,8 +162,8 @@ See `vendor/README.md` for decoder resolution order and licenses.
 
 ## Documentation
 
-- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v0.99.7_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v0.99.7_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
-- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v0.99.6
+- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v0.99.9_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v0.99.9_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
+- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v0.99.9
 - ⚖️ **[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)** — bundled FFmpeg (GPL v3, separate program), JM MVC decoder, Netflix VMAF (BSD-2-Clause-Patent), Rust crates
 
 ## Repository layout
