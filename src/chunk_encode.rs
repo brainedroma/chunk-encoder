@@ -769,6 +769,14 @@ pub fn grain_warm_start_offset(film_grain: u32, target_quality: f64, model_defau
     base + high_target_bonus
 }
 
+/// Combine the warm-start offsets (grain `grain_off` points closer to lossless, dark scene
+/// `dark_off` negative) onto the starting CRF and clamp the result to the source's dynamic
+/// deep-sweep floor: the warm-start may start closer to lossless but never below the floor
+/// the closed loop itself respects.
+pub fn apply_warm_start_crf(base_crf: f64, grain_off: f64, dark_off: f64, floor: f64) -> f64 {
+    (base_crf - grain_off + dark_off).clamp(floor, CRF_CEIL)
+}
+
 /// CRF value recorded into the shared history after an accepted chunk. When the very first
 /// attempt already overshoots the target by more than 1.5 VMAF points, the chunk needed less
 /// compression than requested: record a nudged-up CRF (clamped to [CRF_FLOOR, CRF_CEIL], not
@@ -1908,19 +1916,13 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         // deep-sweep floor (grain_warm_start_offset / source_deep_floor).
                         let model_default = if vmaf_model.map(|m| m.contains("2160")).unwrap_or(false) { 102.0 } else { 92.0 };
                         let grain_off = grain_warm_start_offset(grain, target_quality, model_default);
-                        let pre_grain_crf = cur_crf;
-                        cur_crf = (cur_crf - grain_off).clamp(source_deep_floor(), CRF_CEIL);
-                        if cur_crf != pre_grain_crf {
-                            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] high-grain warm-start crf={pre_grain_crf:.1} -> {cur_crf:.1} (grain={grain}, target={target_quality:.0})"));
-                        }
                         // Dark-scene offset: shadows amplify banding/noise, so start closer to
-                        // lossless when the probe flagged the chunk as dark.
-                        if dark_off != 0.0 {
-                            let pre_dark_crf = cur_crf;
-                            cur_crf = (cur_crf + dark_off).clamp(source_deep_floor(), CRF_CEIL);
-                            if cur_crf != pre_dark_crf {
-                                crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] dark warm-start crf={pre_dark_crf:.1} -> {cur_crf:.1}"));
-                            }
+                        // lossless when the probe flagged the chunk as dark. Both offsets go
+                        // through one clamp to the source's deep-sweep floor.
+                        let pre_warm_crf = cur_crf;
+                        cur_crf = apply_warm_start_crf(cur_crf, grain_off, dark_off, source_deep_floor());
+                        if cur_crf != pre_warm_crf {
+                            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] warm-start crf={pre_warm_crf:.1} -> {cur_crf:.1} (grain={grain}, dark={dark_off}, target={target_quality:.0})"));
                         }
                         
                          for a in 0..=MAX_RETRIES {
@@ -2796,6 +2798,28 @@ use std::sync::{Arc, Mutex};
         assert!(!super::would_accept(93.6, 90.6, true, 3, target, 0.0, 6));
         // Below the relief thresholds the relief does not apply even with grain.
         assert!(!super::would_accept(92.1, 90.6, true, 3, target, 0.0, 10));
+    }
+
+    #[test]
+    fn apply_warm_start_combines_offsets_and_respects_floor() {
+        // Grain offset alone: 27 - 3 = 24, above the floor.
+        assert_eq!(super::apply_warm_start_crf(27.0, 3.0, 0.0, 8.0), 24.0);
+        // Grain + dark offsets combine: 20 - 3 - 4 = 13.
+        assert_eq!(super::apply_warm_start_crf(20.0, 3.0, -4.0, 8.0), 13.0);
+        // Clamped at the dynamic floor (14, heavily compressed source).
+        assert_eq!(super::apply_warm_start_crf(18.0, 3.0, -4.0, 14.0), 14.0);
+        assert_eq!(super::apply_warm_start_crf(16.0, 3.0, -2.0, 12.0), 12.0);
+        // No offsets: unchanged.
+        assert_eq!(super::apply_warm_start_crf(25.0, 0.0, 0.0, 8.0), 25.0);
+    }
+
+    #[test]
+    fn grain_p5_relief_accepts_real_grained_chunk() {
+        // Chuck 1x10 CHUNK 173: target 91, grain 10, mean 91.55, p5 90.31. Synthesized
+        // grain oscillates the 5th percentile at full visual quality, so the widened
+        // p5 window accepts it; the same measurement on a clean chunk fails the gate.
+        assert!(super::would_accept(91.55, 90.31, true, 3, 91.0, 0.0, 10));
+        assert!(!super::would_accept(91.55, 90.31, true, 3, 91.0, 0.0, 0));
     }
 
     #[test]
