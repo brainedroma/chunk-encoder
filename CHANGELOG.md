@@ -1,6 +1,19 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.8`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.9`).
+
+## v0.99.9 (2026-12-17)
+
+A correctness release: the whole-file quality check finally measures what it claims to, the deep CRF sweep respects how compressed the source already is, and test scratch leaves the system temp.
+
+### Measurement correctness
+- The libvmaf filter measurement (whole-file check and per-chunk verify) now pairs the two inputs by frame index (`setpts=N/TB` on both sides) instead of by pts. On joined or decoded MKVs the pts grid can be shifted or quantized (concat millisecond grid, 24000/1001 sources), so pts-based framesync matched wrong neighbours: the final whole-file check read mean ~61-65 / p5 0.00 on episodes whose per-chunk ledger said ~95. Verified on Chuck 1x05 (window 60-80 s): mean 61.2 paired by pts vs 97.7 paired by index, the index number matching the ledger. The y4m CLI path (HDR) was already order-based and is untouched.
+
+### Source-aware CRF floor
+- `analyze_source_compression` classifies a source by bits-per-pixel (< 0.065 heavily compressed, < 0.110 moderate, else generous) and caps the deep CRF sweep accordingly (14 / 12 / 8): on already-tight sources the CRF-8 sweep was buying size instead of quality. The bitrate is first scaled to its H.264-equivalent (HEVC/H.265 x1.35), so a good HEVC rip is not misread as mediocre. A warning appears in the log and in `--dry-run` when the requested VMAF target exceeds what a heavily compressed source can reward.
+
+### Test hygiene
+- Test scratch now lives in `target/test_scratch_<pid>` inside the project instead of the system temp directory (project rule: scratch on the job disk or in RAM, never the system SSD).
 
 ## v0.99.8 (2026-12-17)
 
