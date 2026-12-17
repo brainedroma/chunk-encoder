@@ -1918,12 +1918,17 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         // against the active model's default target and clamped to the source's
                         // deep-sweep floor (grain_warm_start_offset / source_deep_floor).
                         let model_default = if vmaf_model.map(|m| m.contains("2160")).unwrap_or(false) { 102.0 } else { 92.0 };
-                        let grain_off = grain_warm_start_offset(grain, target_quality, model_default);
-                        // Dark-scene offset: shadows amplify banding/noise, so start closer to
-                        // lossless when the probe flagged the chunk as dark. Both offsets go
-                        // through one clamp to the source's deep-sweep floor.
+                        // The grain/dark offsets stack on top of the rolling average: once the
+                        // history has converged the average already carries grained and dark
+                        // chunks' winning CRFs, so re-subtracting the offsets double-counts and
+                        // collapses the start (Chuck 1x10: CRF 20-22 where 26-27 was enough).
+                        // Apply the offsets during warm-up only.
+                        let warm = crf_history.len() < 10;
+                        let grain_off = if warm { grain_warm_start_offset(grain, target_quality, model_default) } else { 0.0 };
+                        let dark_off_eff = if warm { dark_off } else { 0.0 };
+                        // Both offsets go through one clamp to the source's deep-sweep floor.
                         let pre_warm_crf = cur_crf;
-                        cur_crf = apply_warm_start_crf(cur_crf, grain_off, dark_off, source_deep_floor());
+                        cur_crf = apply_warm_start_crf(cur_crf, grain_off, dark_off_eff, source_deep_floor());
                         if cur_crf != pre_warm_crf {
                             crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] warm-start crf={pre_warm_crf:.1} -> {cur_crf:.1} (grain={grain}, dark={dark_off}, target={target_quality:.0})"));
                         }
@@ -1989,10 +1994,48 @@ Ok(sc) => {
         } else {
             crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] attempt {a} crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED"));
         }
+        // Upward probe on a large first-attempt overshoot: the closed loop only ever moves
+        // down, so a chunk accepted at mean target+3.5 keeps bytes it does not need. Encode
+        // once at crf+3; keep it only if it still clears the gate, otherwise keep attempt 0
+        // (already on disk) and move on.
+        let mut rec_crf = crf_to_record(cur_crf, base_crf, a == 0, m, thr);
+        if a == 0 && m >= thr + 3.5 && cur_crf <= 28.0 {
+            let probe_crf = cur_crf + 3.0;
+            let probe_path = wd.join(format!("chunk_{idx}_up.mp4"));
+            let probe_ok = encode_one(&ref_path.to_string_lossy(), encoder, probe_crf as u32, probe_path.clone(), log, cancelled, registry, ten_bit, hdr, preset_args, threads_per_worker, grain_eff, film_grain_mode.is_on());
+            let mut keep_probe = false;
+            let mut probe_measured = false;
+            if probe_ok {
+                if let Ok(probe_sc) = crate::quality::verify_chunk(&probe_path.to_string_lossy(), &ref_path.to_string_lossy(), backend, ten_bit, log, cancelled, registry, &wd, vmaf_threads, vmaf_model, &hdr.vmaf_color_flags()) {
+                    probe_measured = true;
+                    let probe_dur = r.duration_s.max(0.001);
+                    let probe_bytes = fs::metadata(&probe_path).map(|mm| mm.len()).unwrap_or(0);
+                    let probe_kbps = (probe_bytes as f64 * 8.0) / (probe_dur * 1000.0);
+                    let probe_met = min_kbps <= 0.0 || probe_kbps >= min_kbps;
+                    if would_accept(probe_sc.mean, probe_sc.p5, probe_met, 1, thr, tol, grain_eff) {
+                        crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] upward probe crf={probe_crf:.0} mean={:.2} p5={:.2} bits={probe_kbps:.0}k ACCEPTED — lighter, replaces attempt 0 (mean={m:.2})", probe_sc.mean, probe_sc.p5));
+                        best_score = Some(probe_sc);
+                        best_enc = Some(probe_path.clone());
+                        best_crf = probe_crf;
+                        keep_probe = true;
+                    }
+                }
+            }
+            if keep_probe {
+                rec_crf = probe_crf;
+            } else {
+                let _ = fs::remove_file(&probe_path);
+                if probe_measured {
+                    crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] upward probe crf={probe_crf:.0} below gate — kept attempt 0 (mean={m:.2})"));
+                } else {
+                    crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] upward probe crf={probe_crf:.0} failed to encode — kept attempt 0 (mean={m:.2})"));
+                }
+            }
+        }
         // Record the winning CRF into the shared history (with upward recovery when the first attempt
         // already overshoots the target) so the next chunk's warm start does not drift lower than what
         // this chunk actually required.
-        crf_history.record(crf_to_record(cur_crf, base_crf, a == 0, m, thr));
+        crf_history.record(rec_crf);
         break;
     } else {
                                     // Keep this attempt as the current best while retrying lower-CRF variants.
