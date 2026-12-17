@@ -437,6 +437,17 @@ pub fn run_workflow(
             _ => None,
         }
     };
+    // Source-compression advice (bits-per-pixel): caps the deep CRF sweep on sources that
+    // cannot reward it and warns when the requested target exceeds what they can deliver.
+    if let Some(s) = src.as_ref() {
+        let fps = if s.fps_den > 0 { s.fps_num as f64 / s.fps_den as f64 } else { 0.0 };
+        let advice = chunk_encode::analyze_source_compression(s.width, s.height, fps, s.avg_bitrate_bps, target_quality);
+        chunk_encode::set_source_deep_floor(advice.min_crf_floor);
+        if let Some(w) = &advice.warning {
+            crate::ffmpeg::log_push(log, w.clone());
+        }
+    }
+
     // 3. Scene pre-analysis.
     let analysis = match resumed_analysis {
         Some(a) => a,

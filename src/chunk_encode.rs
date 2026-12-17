@@ -116,6 +116,53 @@ pub const HARD_CRF_FLOOR: f64 = 14.0;
 /// a floor-violating best attempt.
 pub const FLOOR_CRF_FLOOR: f64 = 8.0;
 
+/// Source-compression classification: bits-per-pixel bands that cap the deep CRF sweep.
+/// A heavily compressed source cannot reward a CRF 8 sweep — the extra bits come back as
+/// size, not quality — so the sweep floor rises with the source's own bpp.
+pub struct SourceCompressionAdvice {
+    /// Deep-sweep CRF floor recommended for this source (8 = current default).
+    pub min_crf_floor: u32,
+    /// Suggested VMAF target when the source is already heavily compressed.
+    pub suggested_vmaf: Option<f64>,
+    /// Warning for the log / --dry-run when the requested target exceeds what the
+    /// source can reward. None when the target is already conservative.
+    pub warning: Option<String>,
+}
+
+/// Classify a source by bits-per-pixel (< 0.065 heavily compressed, < 0.110 moderate,
+/// else generous) and return the deep-sweep floor and advisory message it deserves.
+/// A zero/unknown bitrate falls back to the generous band (floor 8, no warning).
+pub fn analyze_source_compression(width: u32, height: u32, fps: f64, bitrate_bps: f64, requested_vmaf: f64) -> SourceCompressionAdvice {
+    let pps = (width as f64) * (height as f64) * fps.max(1.0);
+    let bpp = if pps > 0.0 && bitrate_bps > 0.0 { bitrate_bps / pps } else { 0.0 };
+    if bpp > 0.0 && bpp < 0.065 {
+        let warning = if requested_vmaf > 89.0 {
+            Some(format!(
+                "[ADVICE] source already heavily compressed ({bpp:.3} bpp): target VMAF {requested_vmaf:.0} may buy size instead of quality; deep CRF sweep capped at 14, 88-89 recommended"
+            ))
+        } else {
+            None
+        };
+        SourceCompressionAdvice { min_crf_floor: 14, suggested_vmaf: Some(89.0), warning }
+    } else if bpp > 0.0 && bpp < 0.110 {
+        SourceCompressionAdvice { min_crf_floor: 12, suggested_vmaf: Some(90.0), warning: None }
+    } else {
+        SourceCompressionAdvice { min_crf_floor: 8, suggested_vmaf: None, warning: None }
+    }
+}
+
+/// Per-job deep-sweep floor derived from the source's bpp (see `analyze_source_compression`);
+/// set once by the engine before the chunk loop starts, 8 (no cap) by default.
+static SOURCE_DEEP_FLOOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8);
+
+pub fn set_source_deep_floor(floor: u32) {
+    SOURCE_DEEP_FLOOR.store(floor.max(1), Ordering::Relaxed);
+}
+
+pub fn source_deep_floor() -> f64 {
+    SOURCE_DEEP_FLOOR.load(Ordering::Relaxed) as f64
+}
+
 /// Parse a numeric field value that follows `key` in a line of ffmpeg stderr output.
 fn num_after(s: &str, key: &str) -> Option<f64> {
     let i = s.find(key)?;
@@ -1909,7 +1956,7 @@ Ok(sc) => {
         let reason = if q_fail { "quality" } else if !met_bits { "bitrate-floor" } else { "p5" };
         retry_reasons.push(reason.to_string());
                                       let step = adaptive_retry_step(m, p, thr, met_bits);
-                                      let floor_crf = if (min_bitrate_fraction > 0.0 && !met_bits) || m < thr { FLOOR_CRF_FLOOR } else { HARD_CRF_FLOOR };
+                                      let floor_crf = if (min_bitrate_fraction > 0.0 && !met_bits) || m < thr { FLOOR_CRF_FLOOR.max(source_deep_floor()) } else { HARD_CRF_FLOOR };
                                       let next_crf = (cur_crf - step).clamp(floor_crf, 52.0);
                                       // Anti-duplicate guard: once CRF has hit HARD_CRF_FLOOR the next value clamps back to the
                                       // same CRF, so break out and keep the best attempt instead of re-encoding identical files.
@@ -2592,6 +2639,32 @@ use std::sync::{Arc, Mutex};
 
     fn fixture_output(stem: &str) -> String {
         crate::test_utils::temp_output(stem).to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn source_compression_bands_and_fallback() {
+        // 1080p25 @ 3022 kbps -> 0.058 bpp: heavily compressed band, floor 14, warning
+        // above a 89 target, silent at/below it.
+        let a = super::analyze_source_compression(1920, 1080, 25.0, 3022.0 * 1000.0, 92.0);
+        assert_eq!(a.min_crf_floor, 14);
+        assert_eq!(a.suggested_vmaf, Some(89.0));
+        assert!(a.warning.is_some());
+        let quiet = super::analyze_source_compression(1920, 1080, 25.0, 3022.0 * 1000.0, 88.0);
+        assert_eq!(quiet.min_crf_floor, 14);
+        assert!(quiet.warning.is_none());
+        // 1080p24 @ 4500 kbps -> moderate band, floor 12.
+        let m = super::analyze_source_compression(1920, 1080, 24.0, 4500.0 * 1000.0, 92.0);
+        assert_eq!(m.min_crf_floor, 12);
+        assert!(m.warning.is_none());
+        // 1080p24 @ 14000 kbps (Blu-ray) -> generous band, floor 8.
+        let h = super::analyze_source_compression(1920, 1080, 24.0, 14000.0 * 1000.0, 92.0);
+        assert_eq!(h.min_crf_floor, 8);
+        assert!(h.suggested_vmaf.is_none());
+        assert!(h.warning.is_none());
+        // Unknown bitrate falls back to the generous band.
+        let z = super::analyze_source_compression(1920, 1080, 24.0, 0.0, 92.0);
+        assert_eq!(z.min_crf_floor, 8);
+        assert!(z.warning.is_none());
     }
 
     #[test]
