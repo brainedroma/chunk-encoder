@@ -303,7 +303,7 @@ pub fn verify_chunk(
 ) -> Result<ChunkScore, String> {
     match backend {
         // VMAF: parse per-frame scores from the JSON log so static frames don't mask action spikes.
-        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, None, false, false, 0.0).map(|(s, _)| s),
+        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, None, false, false, 0.0, 1).map(|(s, _)| s),
         // XPSNR: per-frame dB values from the dedicated filter, combined over Y/U/V.
         MetricBackend::Xpsnr => run_xpsnr_compare(encoded, ref_path, log, cancelled, registry, cwd, vmaf_threads),
         // Aggregate SSIM fallback mapped onto the same 0..100 scale (single value -> both stats).
@@ -331,9 +331,13 @@ pub fn verify_chunk_with_drops(
     color_flags: &[String],
     fps: f64,
     force_filter: bool,
+    // Measure every K-th frame on both sides (1 = all frames). Whole-file sanity
+    // checks use K > 1: join alignment is visible on any sampled frame pair, and
+    // halving/thirding the frames halves/thirds the decode+libvmaf cost.
+    sample_every: usize,
 ) -> Result<(ChunkScore, DropStats), String> {
     match backend {
-        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, None, false, force_filter, fps),
+        MetricBackend::VmaF => run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, None, false, force_filter, fps, sample_every),
         MetricBackend::Xpsnr => run_xpsnr_compare(encoded, ref_path, log, cancelled, registry, cwd, vmaf_threads).map(|s| (s, DropStats::default())),
         MetricBackend::Ssim => {
             let v = measure_pair_metric(ref_path, encoded, "ssim", log, cancelled, registry, cwd, vmaf_threads).unwrap_or_default();
@@ -387,7 +391,7 @@ pub fn verify_scored(
         windows.iter().map(|&w| Some(w)).collect()
     };
     for window in list {
-        let (s, _) = run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, window, denoise, false, 0.0)?;
+        let (s, _) = run_vmaf_compare(encoded, ref_path, ten_bit, log, cancelled, registry, cwd, vmaf_threads, vmaf_model, color_flags, window, denoise, false, 0.0, 1)?;
         means.push(s.mean);
         p5s.push(s.p5);
     }
@@ -398,7 +402,7 @@ pub fn verify_scored(
     })
 }
 
-fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize, vmaf_model: Option<&str>, color_flags: &[String], window: Option<(f64, f64)>, denoise: bool, force_filter: bool, fps: f64) -> Result<(ChunkScore, DropStats), String> {
+fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize, vmaf_model: Option<&str>, color_flags: &[String], window: Option<(f64, f64)>, denoise: bool, force_filter: bool, fps: f64, sample_every: usize) -> Result<(ChunkScore, DropStats), String> {
     if !fs::exists(encoded).unwrap_or(false) || !fs::exists(ref_path).unwrap_or(false) {
         return Err(format!("reference/encoded chunk missing ({encoded}/{ref_path})"));
     }
@@ -442,14 +446,19 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
                 // Light denoise on both sides for the grain-matched diagnostic: separates
                 // "grain mismatch" from "quality loss" in the whole-file number.
                 let dn = if denoise { ",hqdn3d=2:1:3:2" } else { "" };
+                // Whole-file sanity checks may subsample: measuring every K-th frame on
+                // BOTH sides keeps the index pairing intact (setpts re-indexes the sampled
+                // streams identically) at a fraction of the decode+libvmaf cost. The mean is
+                // subsampling-robust; short single-frame dips are the per-chunk ledger's job.
+                let sel = if sample_every > 1 { format!("select=not(mod(n\\,{})),", sample_every) } else { String::new() };
                 // setpts=N/TB on both sides: pair frames by index, not by pts. The pts grid
                 // of a decoded/joined MKV can be shifted or quantized (concat millisecond
                 // grid, 24000/1001 sources), and pts-based framesync then pairs wrong
                 // neighbours — measured on Chuck 1x05: mean 61.2 by pts vs 97.7 by index,
                 // the index number matching the per-chunk ledger.
                 let fc = format!(
-                    "[0:v]setpts=N/TB,scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}{dn}[vref];[1:v]setpts=N/TB,scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}{dn}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={json_rel}:n_threads={vmaf_t}",
-                    pix = pix, dn = dn, seg = model_seg, json_rel = json_rel, vmaf_t = vmaf_t
+                    "[0:v]{sel}setpts=N/TB,scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}{dn}[vref];[1:v]{sel}setpts=N/TB,scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}{dn}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={json_rel}:n_threads={vmaf_t}",
+                    sel = sel, pix = pix, dn = dn, seg = model_seg, json_rel = json_rel, vmaf_t = vmaf_t
                 );
                 let mut cmd: Vec<String> = vec![
                     ff.clone(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),

@@ -579,6 +579,7 @@ pub fn run_workflow(
             .unwrap_or(std::path::Path::new("."))
             .join(format!(".av1_vmaftmp_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&vmaftmp);
+        crate::ffmpeg::log_push(log, "[CHECK] Whole-file sanity on every 2nd frame (join alignment; the per-chunk ledger remains the quality gate)".to_string());
         match crate::quality::verify_chunk_with_drops(
             output,
             &video_input,
@@ -595,6 +596,11 @@ pub fn run_workflow(
             // Whole-file safety net: read the MKVs straight through the bundled libvmaf
             // filter instead of the CLI's y4m copies (135 GB per side at 720p/10-bit).
             true,
+            // Sanity, not quality gate: every 2nd frame on both sides. A join/remux
+            // misalignment shows on any sampled pair, while the per-chunk ledger
+            // already measured every frame of every chunk — halving the frames halves
+            // the decode+libvmaf cost of the phase the user waits on longest.
+            2,
         ) {
             Ok((s, drops)) => {
                 let (low_frac, run_count) = (drops.low_frac, drops.runs.len());
