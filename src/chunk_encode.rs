@@ -129,12 +129,23 @@ pub struct SourceCompressionAdvice {
     pub warning: Option<String>,
 }
 
+/// Codec-efficiency factor applied to the source bitrate before the bpp calculation: at
+/// equal bitrate HEVC carries ~35-40% more information than H.264, so an HEVC rip must be
+/// judged on its H.264-equivalent bitrate or a good HEVC source is misread as mediocre.
+fn codec_efficiency(codec: &str) -> f64 {
+    match codec.to_ascii_lowercase().as_str() {
+        "hevc" | "h265" => 1.35,
+        _ => 1.0,
+    }
+}
+
 /// Classify a source by bits-per-pixel (< 0.065 heavily compressed, < 0.110 moderate,
-/// else generous) and return the deep-sweep floor and advisory message it deserves.
-/// A zero/unknown bitrate falls back to the generous band (floor 8, no warning).
-pub fn analyze_source_compression(width: u32, height: u32, fps: f64, bitrate_bps: f64, requested_vmaf: f64) -> SourceCompressionAdvice {
+/// else generous) and return the deep-sweep floor and advisory message it deserves. The
+/// bitrate is first scaled to its H.264-equivalent via `codec_efficiency`. A zero/unknown
+/// bitrate falls back to the generous band (floor 8, no warning).
+pub fn analyze_source_compression(width: u32, height: u32, fps: f64, bitrate_bps: f64, codec: &str, requested_vmaf: f64) -> SourceCompressionAdvice {
     let pps = (width as f64) * (height as f64) * fps.max(1.0);
-    let bpp = if pps > 0.0 && bitrate_bps > 0.0 { bitrate_bps / pps } else { 0.0 };
+    let bpp = if pps > 0.0 && bitrate_bps > 0.0 { (bitrate_bps * codec_efficiency(codec)) / pps } else { 0.0 };
     if bpp > 0.0 && bpp < 0.065 {
         let warning = if requested_vmaf > 89.0 {
             Some(format!(
@@ -2645,26 +2656,33 @@ use std::sync::{Arc, Mutex};
     fn source_compression_bands_and_fallback() {
         // 1080p25 @ 3022 kbps -> 0.058 bpp: heavily compressed band, floor 14, warning
         // above a 89 target, silent at/below it.
-        let a = super::analyze_source_compression(1920, 1080, 25.0, 3022.0 * 1000.0, 92.0);
+        let a = super::analyze_source_compression(1920, 1080, 25.0, 3022.0 * 1000.0, "h264", 92.0);
         assert_eq!(a.min_crf_floor, 14);
         assert_eq!(a.suggested_vmaf, Some(89.0));
         assert!(a.warning.is_some());
-        let quiet = super::analyze_source_compression(1920, 1080, 25.0, 3022.0 * 1000.0, 88.0);
+        let quiet = super::analyze_source_compression(1920, 1080, 25.0, 3022.0 * 1000.0, "h264", 88.0);
         assert_eq!(quiet.min_crf_floor, 14);
         assert!(quiet.warning.is_none());
         // 1080p24 @ 4500 kbps -> moderate band, floor 12.
-        let m = super::analyze_source_compression(1920, 1080, 24.0, 4500.0 * 1000.0, 92.0);
+        let m = super::analyze_source_compression(1920, 1080, 24.0, 4500.0 * 1000.0, "h264", 92.0);
         assert_eq!(m.min_crf_floor, 12);
         assert!(m.warning.is_none());
         // 1080p24 @ 14000 kbps (Blu-ray) -> generous band, floor 8.
-        let h = super::analyze_source_compression(1920, 1080, 24.0, 14000.0 * 1000.0, 92.0);
+        let h = super::analyze_source_compression(1920, 1080, 24.0, 14000.0 * 1000.0, "h264", 92.0);
         assert_eq!(h.min_crf_floor, 8);
         assert!(h.suggested_vmaf.is_none());
         assert!(h.warning.is_none());
         // Unknown bitrate falls back to the generous band.
-        let z = super::analyze_source_compression(1920, 1080, 24.0, 0.0, 92.0);
+        let z = super::analyze_source_compression(1920, 1080, 24.0, 0.0, "h264", 92.0);
         assert_eq!(z.min_crf_floor, 8);
         assert!(z.warning.is_none());
+        // HEVC carries more information per bit: a 4 Mbps HEVC rip is judged on its
+        // ~5.4 Mbps H.264-equivalent bitrate (moderate band), an 8 Mbps one on ~10.8
+        // (generous band) - the codec factor must not flip a good HEVC into a warning.
+        let hevc4 = super::analyze_source_compression(1920, 1080, 24.0, 4000.0 * 1000.0, "hevc", 92.0);
+        assert_eq!(hevc4.min_crf_floor, 12);
+        let hevc8 = super::analyze_source_compression(1920, 1080, 24.0, 8000.0 * 1000.0, "hevc", 92.0);
+        assert_eq!(hevc8.min_crf_floor, 8);
     }
 
     #[test]

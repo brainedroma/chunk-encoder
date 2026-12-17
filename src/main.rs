@@ -5188,7 +5188,7 @@ fn dry_run_plan(app: &ChunkEncoderApp, input: &std::path::Path, output: &std::pa
                 info.codec, dur
             ));
             let fps = if info.fps_den > 0 { info.fps_num as f64 / info.fps_den as f64 } else { 0.0 };
-            let advice = crate::chunk_encode::analyze_source_compression(info.width, info.height, fps, info.avg_bitrate_bps, app.target_quality as f64);
+            let advice = crate::chunk_encode::analyze_source_compression(info.width, info.height, fps, info.avg_bitrate_bps, &info.codec, app.target_quality as f64);
             if let Some(w) = &advice.warning {
                 s.push_str(&format!("  Advice:             {}\n", w));
             }
