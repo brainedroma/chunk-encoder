@@ -749,18 +749,24 @@ fn warm_start_crf(rolling_avg: f64, r_crf: u32, base_crf: f64) -> f64 {
     (rolling_avg + (r_crf as f64 - base_crf)).clamp(CRF_FLOOR, CRF_CEIL)
 }
 
-/// Adjust the per-scene initial warm-start CRF when heavy analog film grain is present alongside a
-/// high perceptual target: lower the starting CRF by 3 points (or by 4 points when the grain is very
-/// heavy at an even higher target) so the closed loop starts closer to lossless and burns fewer
-/// retries on noisy scenes. Clamped to the CRF 14 floor; the base CRF is returned unchanged when
-/// the grain or target is below threshold.
-pub fn high_grain_initial_crf(base_crf: f64, target_quality: f64, film_grain: u32) -> f64 {
-    let offset = if target_quality >= 94.0 && film_grain >= 15 {
-        if film_grain >= 22 && target_quality >= 95.0 { 4.0 } else { 3.0 }
-    } else {
-        0.0
+/// CRF offset (points to subtract from the starting CRF) for the grain warm-start, normalised
+/// against the active model's default target (92.0 for the v1.0.16/HDR family, 102.0 for the
+/// 2160p variants) instead of the old v0.6.1-era fixed 94.0 threshold: grained chunks start
+/// closer to lossless so the closed loop burns fewer retries on noisy scenes. One extra point
+/// when the requested target exceeds the model default. Returns 0 below the activation target
+/// or for light/no grain; the caller applies the clamp to the source's deep-sweep floor.
+pub fn grain_warm_start_offset(film_grain: u32, target_quality: f64, model_default: f64) -> f64 {
+    if target_quality < model_default - 2.0 {
+        return 0.0;
+    }
+    let base = match film_grain {
+        0..=7 => return 0.0,
+        8..=11 => 2.0,
+        12..=17 => 3.0,
+        _ => 4.0,
     };
-    (base_crf - offset).clamp(HARD_CRF_FLOOR, CRF_CEIL)
+    let high_target_bonus = if target_quality >= model_default + 1.0 { 1.0 } else { 0.0 };
+    base + high_target_bonus
 }
 
 /// CRF value recorded into the shared history after an accepted chunk. When the very first
@@ -812,7 +818,7 @@ fn adaptive_retry_step(mean: f64, p5: f64, target_quality: f64, met_bits: bool) 
 /// overshoots the target by >= 2.0 points, the worst-case p5 margin is widened so a single end-credit or
 /// fade-to-black frame does not force endless retries down to near-lossless CRF; otherwise the strict
 /// per-attempt thresholds apply.
-fn would_accept(m: f64, p: f64, met_bits: bool, attempt: usize, target_quality: f64, tol: f64) -> bool {
+fn would_accept(m: f64, p: f64, met_bits: bool, attempt: usize, target_quality: f64, tol: f64, grain: u32) -> bool {
     let p_threshold = if m >= target_quality + 2.0 {
         target_quality - 3.5
     } else if attempt == 0 {
@@ -820,6 +826,17 @@ fn would_accept(m: f64, p: f64, met_bits: bool, attempt: usize, target_quality: 
     } else {
         target_quality
     };
+    // Synthesized grain oscillates the 5th percentile even at full visual quality: on grained
+    // chunks whose mean already clears the target, widen the p5 margin instead of retrying
+    // down to near-lossless CRF over random-grain noise.
+    let grain_relief = if grain >= 8 && m >= target_quality + 0.5 {
+        1.5
+    } else if grain >= 4 && m >= target_quality + 0.2 {
+        0.75
+    } else {
+        0.0
+    };
+    let p_threshold = p_threshold - grain_relief;
     if attempt == 0 {
         m >= target_quality - tol && p >= p_threshold && met_bits
     } else {
@@ -1885,11 +1902,14 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                 crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] warm-start crf={warm_crf:.1} (base={base_crf:.1}, rolling_avg={rolling_avg:.1})"));
                                 cur_crf = warm_crf;
                             }
-                        // High-grain warm-start: when heavy analog film grain coincides with a high
-                        // perceptual target, start the closed loop closer to lossless (lower CRF) so it
-                        // needs fewer retries. Clamped to the CRF 14 floor; a no-op below threshold.
+                        // High-grain warm-start: start grained chunks closer to lossless so the
+                        // closed loop burns fewer retries on noisy scenes. The offset is normalised
+                        // against the active model's default target and clamped to the source's
+                        // deep-sweep floor (grain_warm_start_offset / source_deep_floor).
+                        let model_default = if vmaf_model.map(|m| m.contains("2160")).unwrap_or(false) { 102.0 } else { 92.0 };
+                        let grain_off = grain_warm_start_offset(grain, target_quality, model_default);
                         let pre_grain_crf = cur_crf;
-                        cur_crf = high_grain_initial_crf(cur_crf, target_quality, grain);
+                        cur_crf = (cur_crf - grain_off).clamp(source_deep_floor(), CRF_CEIL);
                         if cur_crf != pre_grain_crf {
                             crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] high-grain warm-start crf={pre_grain_crf:.1} -> {cur_crf:.1} (grain={grain}, target={target_quality:.0})"));
                         }
@@ -1897,7 +1917,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         // lossless when the probe flagged the chunk as dark.
                         if dark_off != 0.0 {
                             let pre_dark_crf = cur_crf;
-                            cur_crf = (cur_crf + dark_off).clamp(HARD_CRF_FLOOR, CRF_CEIL);
+                            cur_crf = (cur_crf + dark_off).clamp(source_deep_floor(), CRF_CEIL);
                             if cur_crf != pre_dark_crf {
                                 crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] dark warm-start crf={pre_dark_crf:.1} -> {cur_crf:.1}"));
                             }
@@ -1952,7 +1972,7 @@ Ok(sc) => {
         }
         continue;
     }
-    let accepted = would_accept(m, p, met_bits, a, thr, tol);
+    let accepted = would_accept(m, p, met_bits, a, thr, tol, grain_eff);
     // (per-attempt mean/p5/bits/accept decision is recorded via log_success/log_retry below)
     if accepted {
         best_score = Some(sc.clone());
@@ -2745,19 +2765,37 @@ use std::sync::{Arc, Mutex};
     }
 
     #[test]
-    fn high_grain_initial_crf_works() {
-        // No offset when the grain or the target is below threshold -> base CRF unchanged.
-        assert_eq!(super::high_grain_initial_crf(30.0, 90.0, 10), 30.0);
-        assert_eq!(super::high_grain_initial_crf(30.0, 93.0, 20), 30.0);
-        // grain >= 15 with target >= 94.0 -> lower by 3 points.
-        assert_eq!(super::high_grain_initial_crf(30.0, 94.0, 15), 27.0);
-        assert_eq!(super::high_grain_initial_crf(30.0, 96.0, 15), 27.0);
-        // grain >= 22 with target >= 95.0 -> lower by 4 points.
-        assert_eq!(super::high_grain_initial_crf(30.0, 95.0, 22), 26.0);
-        assert_eq!(super::high_grain_initial_crf(30.0, 99.0, 30), 26.0);
-        // Clamped to the CRF 14 floor when the offset would go below it.
-        assert_eq!(super::high_grain_initial_crf(16.0, 95.0, 22), 14.0);
-        assert_eq!(super::high_grain_initial_crf(15.0, 94.0, 15), 14.0);
+    fn grain_warm_start_offset_works() {
+        // Below the active model default minus 2: no warm-start at all.
+        assert_eq!(super::grain_warm_start_offset(30.0 as u32, 89.0, 92.0), 0.0);
+        assert_eq!(super::grain_warm_start_offset(30, 99.0, 102.0), 0.0);
+        // Light grain never warms up, even at the model default.
+        assert_eq!(super::grain_warm_start_offset(5, 92.0, 92.0), 0.0);
+        // Band boundaries against the 92.0 default: 8-11 -> 2, 12-17 -> 3, >=18 -> 4.
+        assert_eq!(super::grain_warm_start_offset(8, 92.0, 92.0), 2.0);
+        assert_eq!(super::grain_warm_start_offset(11, 92.0, 92.0), 2.0);
+        assert_eq!(super::grain_warm_start_offset(12, 92.0, 92.0), 3.0);
+        assert_eq!(super::grain_warm_start_offset(17, 92.0, 92.0), 3.0);
+        assert_eq!(super::grain_warm_start_offset(22, 92.0, 92.0), 4.0);
+        // One extra point once the target exceeds the model default.
+        assert_eq!(super::grain_warm_start_offset(15, 93.0, 92.0), 4.0);
+        assert_eq!(super::grain_warm_start_offset(20, 95.0, 92.0), 5.0);
+        // The 2160p family defaults to 102.0: same bands, shifted.
+        assert_eq!(super::grain_warm_start_offset(15, 102.0, 102.0), 3.0);
+        assert_eq!(super::grain_warm_start_offset(20, 103.0, 102.0), 5.0);
+    }
+
+    #[test]
+    fn would_accept_widens_p5_on_grained_chunks() {
+        let target = 92.0;
+        // Grain >= 8 with the mean clearing target+0.5: the p5 margin widens by 1.5, so a
+        // p5 of target-1.4 (90.6) is accepted where the plain gate would reject it.
+        assert!(super::would_accept(93.6, 90.6, true, 3, target, 0.4, 10));
+        assert!(!super::would_accept(93.6, 90.6, true, 3, target, 1.0, 0));
+        // Grain < 8 keeps the plain margin: 90.6 fails the strict gate.
+        assert!(!super::would_accept(93.6, 90.6, true, 3, target, 0.0, 6));
+        // Below the relief thresholds the relief does not apply even with grain.
+        assert!(!super::would_accept(92.1, 90.6, true, 3, target, 0.0, 10));
     }
 
     #[test]
@@ -2839,15 +2877,15 @@ use std::sync::{Arc, Mutex};
     fn high_mean_chunks_accept_minor_p5_dips() {
         let target = 94.0;
         // Mean well above the target with only a minor p5 dip: accepted on both attempt 0 and retries.
-        assert!(super::would_accept(97.74, 90.90, true, 0, target, 1.0));
-        assert!(super::would_accept(97.74, 90.90, true, 3, target, 1.0));
+        assert!(super::would_accept(97.74, 90.90, true, 0, target, 1.0, 0));
+        assert!(super::would_accept(97.74, 90.90, true, 3, target, 1.0, 0));
         // A p5 dipping to exactly target - 3.5 is the widened acceptance boundary: still accepted.
-        assert!(super::would_accept(97.74, 90.5, true, 0, target, 1.0));
+        assert!(super::would_accept(97.74, 90.5, true, 0, target, 1.0, 0));
         // A p5 dipping below target - 3.5 is rejected even when the mean is high.
-        assert!(!super::would_accept(97.74, 90.0, true, 0, target, 1.0));
+        assert!(!super::would_accept(97.74, 90.0, true, 0, target, 1.0, 0));
         // Low-mean chunks keep the strict thresholds (attempt 0: -0.2, retries: 0).
-        assert!(!super::would_accept(93.5, 93.5, true, 0, target, 1.0));
-        assert!(!super::would_accept(93.5, 93.5, true, 3, target, 1.0));
+        assert!(!super::would_accept(93.5, 93.5, true, 0, target, 1.0, 0));
+        assert!(!super::would_accept(93.5, 93.5, true, 3, target, 1.0, 0));
     }
 
     #[test]
