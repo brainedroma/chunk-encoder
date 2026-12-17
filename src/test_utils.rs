@@ -4,9 +4,14 @@
 
 use std::path::PathBuf;
 
-/// Per-process scratch directory for test outputs.
+/// Per-process scratch directory for test outputs. Lives inside the project's
+/// `target/` directory, never the system temp: the project rule is that scratch
+/// (app probe files and test outputs alike) stays on the job/data disk or in
+/// RAM, not on the system SSD.
 pub fn test_dir() -> PathBuf {
-    let base = std::env::temp_dir().join(format!("chunk_encoder_test_{}", std::process::id()));
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("test_scratch_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&base);
     base
 }
