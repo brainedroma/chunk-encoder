@@ -1332,6 +1332,10 @@ pub struct ChunkOutcome {
     pub attempts: usize,
     /// True when the chunk was accepted on its very first encode attempt.
     pub first_attempt_accepted: bool,
+    /// Number of upward probes run for this chunk (0 or 1).
+    pub upward_probes: u8,
+    /// True when an upward probe was promoted as the winning encode.
+    pub probe_promoted: bool,
     /// Primary reason of every failed attempt of this chunk ("quality", "bitrate-floor" or
     /// "p5"), in attempt order — feeds the report's retry breakdown.
     pub retry_reasons: Vec<String>,
@@ -1799,6 +1803,8 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     let mut best_score: Option<crate::quality::ChunkScore> = None;
                     let mut best_enc: Option<PathBuf> = None;
                     let mut did_accept = false;
+                    let mut probes_run = 0u8;
+                    let mut probe_promoted = false;
                     let mut attempts = 0usize;
                     let mut retry_reasons: Vec<String> = Vec::new();
                     let mut cur_crf = r.crf as f64;
@@ -2048,6 +2054,7 @@ Ok(sc) => {
         // (Chuck 1x11): at 3 s the guard silently disabled the probe everywhere.
         let probe_plan = if a == 0 && r.duration_s >= 1.5 { compute_upward_probe_crf(cur_crf, m, p, thr) } else { None };
         if let Some((probe_crf, probe_step)) = probe_plan {
+            probes_run = 1;
             crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k -> overshoot (+{:.2}), probing upward crf={probe_crf:.0} (+{probe_step})", m - thr));
             let probe_path = wd.join(format!("chunk_{idx}_up.mp4"));
             let probe_ok = encode_one(&ref_path.to_string_lossy(), encoder, probe_crf as u32, probe_path.clone(), log, cancelled, registry, ten_bit, hdr, preset_args, threads_per_worker, grain_eff, film_grain_mode.is_on());
@@ -2071,6 +2078,7 @@ Ok(sc) => {
             }
             if keep_probe {
                 rec_crf = probe_crf;
+                probe_promoted = true;
             } else {
                 let _ = fs::remove_file(&probe_path);
                 if probe_measured {
@@ -2200,6 +2208,8 @@ Ok(sc) => {
                         grain_level: grain_eff,
                         attempts,
                         first_attempt_accepted: did_accept && attempts <= 1,
+                        upward_probes: probes_run,
+                        probe_promoted,
                         retry_reasons,
                     });
                 }

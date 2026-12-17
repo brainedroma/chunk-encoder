@@ -515,6 +515,8 @@ pub fn run_workflow(
               grain_level: if film_grain_mode.is_on() { 1 } else { 0 },
               attempts: 1,
               first_attempt_accepted: ok,
+              upward_probes: 0,
+              probe_promoted: false,
               retry_reasons: Vec::new(),
           });
      } else {

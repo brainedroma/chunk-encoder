@@ -102,6 +102,9 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
         }
         let first_ok = result.chunks.iter().filter(|o| o.first_attempt_accepted).count();
         s.push_str(&format!("  Chunks accepted on first attempt: {}\n", first_ok));
+        let probes: usize = result.chunks.iter().map(|o| o.upward_probes as usize).sum();
+        let promoted = result.chunks.iter().filter(|o| o.probe_promoted).count();
+        s.push_str(&format!("  Upward probes: {probes} run, {promoted} promoted (lighter replacements)\n"));
         let total_chunks = result.chunks.len();
         let grain_chunks = result.chunks.iter().filter(|o| o.grain_level > 0).count();
         s.push_str(&format!("  Chunks with film grain: {}/{}\n", grain_chunks, total_chunks));
@@ -305,6 +308,8 @@ mod tests {
                     grain_level: 3,
                     attempts: 1,
                     first_attempt_accepted: true,
+                    upward_probes: 1,
+                    probe_promoted: true,
                     retry_reasons: Vec::new(),
                 },
                 crate::chunk_encode::ChunkOutcome {
@@ -314,6 +319,8 @@ mod tests {
                     grain_level: 3,
                     attempts: 2,
                     first_attempt_accepted: false,
+                    upward_probes: 0,
+                    probe_promoted: false,
                     retry_reasons: vec!["quality".to_string()],
                 },
             ],
