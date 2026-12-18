@@ -1864,6 +1864,9 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     // offset further down: the auto-grain path measures noise + luma + motion in
                     // one decode, and the warm-start reuses that decode instead of re-measuring.
                     let mut probe_cache: Option<(Vec<f64>, Vec<f64>)> = None;
+                    // Single merged log line for the probe/warm-start decision (one ffmpeg
+                    // decode feeds all of it): collected here, emitted once below.
+                    let mut warm_log: Vec<String> = Vec::new();
                     // Determine this chunk's film-grain level. Auto mode measures high-frequency noise on
                     // the reference clip and calibrates a level; Fixed uses the user's value; Off stays 0.
                     let grain: u32 = match &film_grain_mode {
@@ -1883,7 +1886,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                     probe_cache = Some((luma, motion));
                                     let noise = percentile_25(&noise_series);
                                     let level = estimate_svtav1_grain(noise);
-                                    crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] scene noise={:.3} -> film-grain={level}", noise));
+                                    warm_log.push(format!("grain={level} (noise={noise:.3})"));
                                     level
                                 }
                             }
@@ -1926,6 +1929,9 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                             record_chunk(&job_state, &wd, idx, mm.len(), expected_frames, mean, p5, r.crf as f64, grain, log);
                                         }
                                         crf_history.record(r.crf as f64);
+                                        if !warm_log.is_empty() {
+                                            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] {}", warm_log.join(" | ")));
+                                        }
                                     }
                                     other => {
                                         let actual = other.unwrap_or(0);
@@ -1968,7 +1974,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         let (luma_avg, dark_frac, motion_avg) = aggregate_luma_stats(&yavg_samples, &motion_samples);
                         let dark_off = darkness_offset(luma_avg, dark_frac);
                         if dark_off != 0.0 {
-                            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] dark scene luma avg={luma_avg:.1} dark={:.0}% motion={motion_avg:.2} -> warm-start offset {dark_off:+.0}", dark_frac * 100.0));
+                            warm_log.push(format!("luma={luma_avg:.1} dark={:.0}% motion={motion_avg:.2} off={dark_off:+.0}", dark_frac * 100.0));
                         }
                         // Warm-start the initial CRF from the rolling mean of recent winning CRFs, blended
                         // with this chunk's relative scene-complexity offset vs. the base CRF.
@@ -1977,7 +1983,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         if crf_history.len() >= 2
                             && let Some(rolling_avg) = crf_history.rolling_mean() {
                                 let warm_crf = warm_start_crf(rolling_avg, r.crf, base_crf);
-                                crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] warm-start crf={warm_crf:.1} (base={base_crf:.1}, rolling_avg={rolling_avg:.1})"));
+                                warm_log.push(format!("warm-start crf={warm_crf:.1} (base={base_crf:.1}, rolling_avg={rolling_avg:.1})"));
                                 cur_crf = warm_crf;
                             }
                         // High-grain warm-start: start grained chunks closer to lossless so the
@@ -1998,6 +2004,9 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         cur_crf = apply_warm_start_crf(cur_crf, grain_off, dark_off_eff, source_deep_floor());
                         if cur_crf != pre_warm_crf {
                             crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] warm-start crf={pre_warm_crf:.1} -> {cur_crf:.1} (grain={grain}, dark={dark_off}, target={target_quality:.0})"));
+                        }
+                        if !warm_log.is_empty() {
+                            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] {}", warm_log.join(" | ")));
                         }
                         
                          for a in 0..=MAX_RETRIES {
