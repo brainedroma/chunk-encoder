@@ -798,9 +798,10 @@ pub fn apply_warm_start_crf(base_crf: f64, grain_off: f64, dark_off: f64, floor:
 const UPWARD_PROBE_CEIL: f64 = 35.0;
 
 /// Compute the upward-probe CRF for a first attempt that overshoots the target: the step
-/// scales with the excess (mean +3.5..+4.8 -> +3, ..+6 -> +4, ..+8 -> +5, >= +8 -> +6 CRF)
-/// and requires margin on both the mean (+3.5) and the p5 (+1.5), so a chunk whose worst
-/// frames sit near the target does not waste a probe. Returns None when there is nothing
+/// scales with the excess (>= +8 with p5 >= +5 -> +6, else +5 CRF) and requires margin on
+/// both the mean (+6) and the p5 (+3.5): the narrow trigger (2026-12-18, measured on Chuck
+/// 1x12-2x04: 37% of probes carry 56% of the saved bytes) keeps small-overshoot chunks from
+/// spending an encode for ~0.2 MB each. Returns None when there is nothing
 /// to gain (start CRF above 28, insufficient margins, or probe at/below the ceiling).
 pub fn compute_upward_probe_crf(current_crf: f64, mean: f64, p5: f64, target: f64) -> Option<(f64, i32)> {
     if current_crf > 28.0 {
@@ -808,17 +809,13 @@ pub fn compute_upward_probe_crf(current_crf: f64, mean: f64, p5: f64, target: f6
     }
     let mean_excess = mean - target;
     let p5_excess = p5 - target;
-    if mean_excess < 3.5 || p5_excess < 1.5 {
+    if mean_excess < 6.0 || p5_excess < 3.5 {
         return None;
     }
     let step = if mean_excess >= 8.0 && p5_excess >= 5.0 {
         6.0
-    } else if mean_excess >= 6.0 && p5_excess >= 3.5 {
-        5.0
-    } else if mean_excess >= 4.8 && p5_excess >= 2.5 {
-        4.0
     } else {
-        3.0
+        5.0
     };
     let candidate = (current_crf + step).min(UPWARD_PROBE_CEIL);
     if candidate > current_crf {
@@ -865,11 +862,16 @@ fn adaptive_retry_step(mean: f64, p5: f64, target_quality: f64, met_bits: bool) 
     let deficit = mean_gap.max(p5_gap);
     if deficit <= 0.6 {
         if !met_bits { 4.0 } else { 2.0 }
-    } else {
-        // Capped at 4.0: larger jumps (6-8) skipped too much of the CRF range
-        // (17 -> 12 -> 8), risking both overshooting the bitrate and missing the
-        // sweet spot; a uniform -4 sweep stays inside the MAX_RETRIES budget.
+    } else if deficit <= 2.5 {
         4.0
+    } else if deficit <= 4.5 {
+        6.0
+    } else {
+        // Cap lifted 2026-12-18 (measured on Chuck 1x12-2x04): chunks whose first retry
+        // sits 2.5-4 points below target needed 2.5-3.8 attempts under the uniform -4
+        // cap; the old reason for the cap (jumping 17 -> 12 -> 8 misses the sweet spot)
+        // no longer applies because the upward probe now pulls overshoot back down.
+        8.0
     }
 }
 
@@ -895,6 +897,14 @@ fn would_accept(m: f64, p: f64, met_bits: bool, attempt: usize, target_quality: 
         1.5
     } else if grain >= 4 && m >= target_quality - 0.2 {
         0.75
+    } else if m >= target_quality + 1.0 && m < target_quality + 2.0 {
+        // Grain-free relief (2026-12-18): 1508 retry lines across Chuck 1x12-2x04 had
+        // mean >= target but p5 < target, and only half were grained. A mean a full
+        // point above target proves the gate cleared, so a p5 dip below it is noise
+        // on clean content too; without this the loop re-encodes to chase p5.
+        // Bounded below target+2: above that the widened -3.5 band already owns the
+        // minor-dip case and the two reliefs must not stack.
+        1.5
     } else {
         0.0
     };
@@ -2057,7 +2067,7 @@ Ok(sc) => {
         // probe encode+measure than they save in bytes: no upward probe for them.
         // The threshold stays low because scene-cut content is all ~2 s chunks
         // (Chuck 1x11): at 3 s the guard silently disabled the probe everywhere.
-        let probe_plan = if a == 0 && r.duration_s >= 1.5 { compute_upward_probe_crf(cur_crf, m, p, thr) } else { None };
+        let probe_plan = if a == 0 && r.duration_s >= 1.5 && kbps >= 4000.0 { compute_upward_probe_crf(cur_crf, m, p, thr) } else { None };
         if let Some((probe_crf, probe_step)) = probe_plan {
             probes_run = 1;
             crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k -> overshoot (+{:.2}), probing upward crf={probe_crf:.0} (+{probe_step})", m - thr));
@@ -2912,9 +2922,11 @@ use std::sync::{Arc, Mutex};
         // Grain >= 8 with the mean clearing target+0.5: the p5 margin widens by 1.5, so a
         // p5 of target-1.4 (90.6) is accepted where the plain gate would reject it.
         assert!(super::would_accept(93.6, 90.6, true, 3, target, 0.4, 10));
-        assert!(!super::would_accept(93.6, 90.6, true, 3, target, 1.0, 0));
-        // Grain < 8 keeps the plain margin: 90.6 fails the strict gate.
-        assert!(!super::would_accept(93.6, 90.6, true, 3, target, 0.0, 6));
+        assert!(super::would_accept(93.6, 90.6, true, 3, target, 1.0, 0));
+        // Grain < 8 with mean below target+1 keeps the plain margin: 90.6 fails.
+        assert!(!super::would_accept(92.5, 90.6, true, 3, target, 0.0, 6));
+        // Grain-free relief: mean >= target+1 widens the p5 window on clean content.
+        assert!(super::would_accept(93.1, 90.6, true, 3, target, 0.0, 0));
         // Mean below the target: only the 0.75 bridge applies and 90.6 still fails it.
         assert!(!super::would_accept(91.9, 90.6, true, 3, target, 0.0, 10));
     }
@@ -2951,10 +2963,12 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::compute_upward_probe_crf(22.0, 94.2, 93.0, 91.0), None);
         // High mean but p5 too close to the target (+1.0 < 1.5): no probe.
         assert_eq!(super::compute_upward_probe_crf(22.0, 96.0, 92.0, 91.0), None);
-        // Base overshoot (+3.8 mean, +2.0 p5) -> +3 CRF.
-        assert_eq!(super::compute_upward_probe_crf(22.0, 94.8, 93.0, 91.0), Some((25.0, 3)));
-        // Medium overshoot (+5.1 mean, +2.8 p5) -> +4 CRF.
-        assert_eq!(super::compute_upward_probe_crf(21.0, 96.1, 93.8, 91.0), Some((25.0, 4)));
+        // Narrowed trigger: +3.8 mean is below the +6 margin -> no probe.
+        assert_eq!(super::compute_upward_probe_crf(22.0, 94.8, 93.0, 91.0), None);
+        // +5.1 mean still below the narrowed +6 margin -> no probe.
+        assert_eq!(super::compute_upward_probe_crf(21.0, 96.1, 93.8, 91.0), None);
+        // Boundary: +6.0 mean, +3.5 p5 -> +5 CRF.
+        assert_eq!(super::compute_upward_probe_crf(22.0, 97.0, 94.5, 91.0), Some((27.0, 5)));
         // Real CHUNK 529 (mean 97.21, p5 95.80 at target 91) -> +5 CRF.
         assert_eq!(super::compute_upward_probe_crf(19.0, 97.21, 95.80, 91.0), Some((24.0, 5)));
         // Real CHUNK 395 (mean 99.80, p5 97.75 at target 91) -> +6 CRF.
@@ -3008,11 +3022,12 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::adaptive_retry_step(96.0, 96.0, 96.0, false), 4.0);
         // Deficit in (0.6, 2.0] -> 4.0.
         assert_eq!(super::adaptive_retry_step(94.0, 94.0, 96.0, true), 4.0);
-        // Deficit in (2.0, 4.0] -> 4.0 (capped).
-        assert_eq!(super::adaptive_retry_step(92.0, 92.0, 96.0, true), 4.0);
-        // Deficit > 4.0 -> still 4.0: the step is capped so the sweep does not
-        // skip the middle of the CRF range.
-        assert_eq!(super::adaptive_retry_step(91.0, 91.0, 96.0, true), 4.0);
+        // Deficit in (2.5, 4.5] -> 6.0 (cap lifted 2026-12-18; overshoot recovered by probes).
+        assert_eq!(super::adaptive_retry_step(92.0, 92.0, 96.0, true), 6.0);
+        // Deficit > 4.5 -> 8.0.
+        assert_eq!(super::adaptive_retry_step(91.0, 91.0, 96.0, true), 8.0);
+        // Boundary: deficit 2.5 -> 4.0.
+        assert_eq!(super::adaptive_retry_step(93.5, 93.5, 96.0, true), 4.0);
     }
 
     #[test]
