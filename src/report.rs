@@ -214,7 +214,7 @@ fn format_utc_timestamp_from_secs(secs: u64) -> String {
 }
 
 /// Format an elapsed duration as `<X>s` (< 60s) or `<X>m <Y>s` (>= 60s).
-fn format_elapsed(seconds: f64) -> String {
+pub(crate) fn format_elapsed(seconds: f64) -> String {
     if seconds < 60.0 {
         format!("{:.1}s", seconds)
     } else {

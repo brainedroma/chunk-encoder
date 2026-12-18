@@ -270,6 +270,10 @@ struct QueueItem {
     /// Per-item Blu-ray playlist override; `None` = inherit the application-level selection
     /// (auto = richest playlist). "+ Queue" carries the source bar's dropdown selection over.
     bd_playlist: Option<u32>,
+    /// Cumulative wall-clock encoding time for this item across ALL sessions (stops and
+    /// version updates included): added at every job close (Done, Failed or mid-flight
+    /// cancel). Persisted in queue_state.json; the report's elapsed line shows this total.
+    cum_secs: f64,
 }
 
 /// Effective target VMAF for a queue item: the per-item override when set, otherwise the
@@ -928,6 +932,8 @@ fn save_queue_state(items: &[QueueItem]) {
         // "Apply to folder" flags: only written when on, so old queue_state.json files stay clean.
         if it.folder_sync { m.insert("folder_sync".into(), serde_json::json!(true)); }
         if let Some(v) = it.bd_playlist { m.insert("bd_playlist".into(), serde_json::json!(v)); }
+        // Cumulative across-sessions time: only written when non-zero, old files stay clean.
+        if it.cum_secs > 0.0 { m.insert("cum_secs".into(), serde_json::json!(it.cum_secs)); }
         m
             })
             .collect::<Vec<_>>(),
@@ -982,8 +988,9 @@ fn load_queue_state() -> Vec<QueueItem> {
             || item.get("folder_sync_enc").and_then(|x| x.as_bool()).unwrap_or(false)
             || item.get("folder_sync_streams").and_then(|x| x.as_bool()).unwrap_or(false);
         let bd_playlist = item.get("bd_playlist").and_then(|x| x.as_u64()).map(|n| n as u32);
+        let cum_secs = item.get("cum_secs").and_then(|x| x.as_f64()).unwrap_or(0.0);
         if let (Some(ip), Some(op)) = (input_path, output_path) {
-            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5, target_override, format_override, preset_override, film_grain_override, ten_bit_override, audio_codec_override, stereo_3d_override, track_selection, folder_sync, bd_playlist });
+            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5, target_override, format_override, preset_override, film_grain_override, ten_bit_override, audio_codec_override, stereo_3d_override, track_selection, folder_sync, bd_playlist, cum_secs });
         }
     }
     out
@@ -2042,6 +2049,7 @@ impl ChunkEncoderApp {
                 track_selection: None,
                 folder_sync: false,
                 bd_playlist: None,
+                cum_secs: 0.0,
             });
         }
         // Remembered track selection: probe the still-unselected items (newly added here
@@ -4642,12 +4650,16 @@ fn run_queue_worker(
         } else {
             (None, None)
         };
+        // Cumulative wall-clock: every job close (Done, Failed or mid-flight cancel) adds its
+        // session time to the item, so stops for version updates never lose time from the record.
+        let prev_cum = { queue.lock().unwrap()[idx].cum_secs };
         {
             let mut q = queue.lock().unwrap();
             if let Some(it) = q.get_mut(idx) {
                 it.status = status;
                 it.quality_mean = quality_mean;
                 it.quality_p5 = quality_p5;
+                it.cum_secs = prev_cum + res.elapsed_seconds;
             }
             // Failed items sink to the bottom of the queue: once the run settles they form a
             // visible "problem list" instead of sitting among the finished items.
@@ -4656,6 +4668,25 @@ fn run_queue_worker(
                 q.push(item);
             }
             save_queue_state(&q);
+        }
+        // The report's elapsed line carries the cumulative across-sessions total when the item
+        // had previous sessions; a single-session report already equals the cumulative.
+        if prev_cum > 0.0 && !res.report_path.as_os_str().is_empty() {
+            if let Ok(txt) = std::fs::read_to_string(&res.report_path) {
+                let line = format!("  Elapsed time: {}\n", crate::report::format_elapsed(prev_cum + res.elapsed_seconds));
+                let mut out = String::with_capacity(txt.len() + 16);
+                let mut done = false;
+                for l in txt.lines() {
+                    if !done && l.starts_with("  Elapsed time:") {
+                        out.push_str(&line);
+                        done = true;
+                    } else {
+                        out.push_str(l);
+                        out.push('\n');
+                    }
+                }
+                if done { let _ = std::fs::write(&res.report_path, out); }
+            }
         }
         // This file has been processed: refresh the total-queue ETA for the remaining items.
         {
