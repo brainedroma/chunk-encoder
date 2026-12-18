@@ -1997,7 +1997,18 @@ impl ChunkEncoderApp {
             // structure); everything else must be a recognized video container.
             if !is_video_path(p) && crate::bluray::detect_bluray_root(p).is_none() { continue; }
             let p = p.canonicalize().unwrap_or_else(|_| p.clone());
-            if self.queue.lock().unwrap().iter().any(|it| it.input_path == p) { continue; }
+            if self.queue.lock().unwrap().iter().any(|it| it.input_path == p) {
+                // Silent no-ops confuse: the user just picked the file and expects
+                // something to happen, so make the dedup skip visible in the log.
+                crate::ffmpeg::log_push(
+                    &self.shared_log,
+                    format!(
+                        "[QUEUE] {} already in queue, skipped",
+                        p.file_name().map(|f| f.to_string_lossy()).unwrap_or_default()
+                    ),
+                );
+                continue;
+            }
             // The queued output extension follows the Format selection so the batch output
             // container is explicit (or, for "Original", equals each source file's own container).
             let fmt = CONTAINERS[self.format_idx];
