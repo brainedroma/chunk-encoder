@@ -1087,29 +1087,44 @@ fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_sta
     let total = pending.len();
     if total == 0 { return 0; }
     crate::ffmpeg::log_push(log, format!("[PHASE] Pre-extracting {} reference chunks via fast keyframe seeking...", total));
-    let mut extracted = 0usize;
-    for &idx in &pending {
-        // Stop claiming new extractions once cancellation is requested.
-        if let Some(c) = cancelled
-            && c.load(Ordering::Relaxed) { break; }
-        let r = &ranges[idx];
-        let ref_path = wd.join(format!("ref_{idx}.mp4"));
-        let args = reference_extraction_args(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), lookback_s, threads_per_worker, &ref_path);
-        crate::ffmpeg::set_proc_label(format!("pre-extracting reference for chunk {idx}"));
-        if crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None).0 && fs::exists(&ref_path).unwrap_or(false) {
-            extracted += 1;
-        } else {
-            // Drop partial clips so a stale file isn't mistaken for a valid reference.
-            let _ = fs::remove_file(&ref_path);
+    // Parallel extractions: the serial loop left the CPU mostly idle during this
+    // phase (one ffmpeg at a time on an 8-core VM). Chunks are independent, so
+    // spread them over a small thread pool; each ffmpeg keeps its own threads.
+    let par = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4);
+    let par_count = par.min(total.max(1));
+    let extracted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let progress = progress.clone();
+    std::thread::scope(|s| {
+        for grp in pending.chunks((total + par_count - 1) / par_count) {
+            let extracted_c = extracted.clone();
+            let progress_c = progress.clone();
+            s.spawn(move || {
+                for &idx in grp {
+                    // Stop claiming new extractions once cancellation is requested.
+                    if let Some(c) = cancelled
+                        && c.load(Ordering::Relaxed) { break; }
+                    let r = &ranges[idx];
+                    let ref_path = wd.join(format!("ref_{idx}.mp4"));
+                    let args = reference_extraction_args(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), lookback_s, threads_per_worker, &ref_path);
+                    crate::ffmpeg::set_proc_label(format!("pre-extracting reference for chunk {idx}"));
+                    if crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None).0 && fs::exists(&ref_path).unwrap_or(false) {
+                        extracted_c.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        // Drop partial clips so a stale file isn't mistaken for a valid reference.
+                        let _ = fs::remove_file(&ref_path);
+                    }
+                    // Report per-chunk extraction progress to the UI.
+                    {
+                        let mut p = progress_c.lock().unwrap();
+                        if p.completed < p.total_chunks {
+                            p.completed += 1;
+                        }
+                    }
+                }
+            });
         }
-        // Report per-chunk extraction progress to the UI.
-        {
-            let mut p = progress.lock().unwrap();
-            if p.completed < p.total_chunks {
-                p.completed += 1;
-            }
-        }
-    }
+    });
+    let extracted = extracted.load(Ordering::Relaxed);
     crate::ffmpeg::log_push(log, format!("[REF] Extracted {extracted}/{total} reference chunks"));
     extracted
 }
