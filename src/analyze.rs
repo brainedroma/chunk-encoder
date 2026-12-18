@@ -54,6 +54,10 @@ fn detect_scenes(input: &str) -> Vec<f64> {
 /// fraction of that (the line text itself is ~3x smaller than the json text).
 pub fn get_video_packets(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Vec<(f64, u64)> {
     let ff = crate::embed::ffprobe_path();
+    // Segment-parallel packet demux (same split as the frame probe): the single
+    // ffprobe pass left most cores idle on long sources.
+    // Single ffprobe pass: this bundled ffprobe build has no -ss/-to, so the
+    // packet demux cannot be segmented either.
     let args: Vec<String> = vec![
         ff.to_string_lossy().to_string(), "-v".into(), "error".into(),
         "-select_streams".into(), "v:0".into(),

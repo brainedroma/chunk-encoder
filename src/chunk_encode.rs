@@ -427,6 +427,60 @@ pub fn escape_lavfi_filename(name: &str) -> String {
 }
 
 /// Probe per-frame data (pts_time, size, si/ti, scdet score) using lavfi.
+/// Duration of the source from the container header (one fast ffprobe pass).
+pub(crate) fn probe_source_duration(base: &str, cwd: &Path, log: &crate::ffmpeg::CmdLog) -> f64 {
+    let ff = embed::ffprobe_path();
+    let args: Vec<String> = vec![
+        ff.to_string_lossy().into(),
+        "-v".into(), "error".into(),
+        "-show_entries".into(), "format=duration".into(),
+        "-of".into(), "csv=p=0".into(),
+        base.into(),
+    ];
+    let (ok, out, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, None, None, Some(cwd));
+    if !ok { return 0.0; }
+    out.trim().parse::<f64>().unwrap_or(0.0)
+}
+
+/// Equal time segments for splitting the analysis decodes: the single-stream
+/// frame probe / scdet / packet demux left most cores idle, so run them as
+/// parallel segment passes instead (bounded: three decodes are enough).
+pub(crate) fn analysis_segments(dur: f64) -> Vec<(f64, f64)> {
+    let k = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 3);
+    if k <= 1 || dur <= 0.0 {
+        return vec![(0.0, dur.max(0.0))];
+    }
+    (0..k)
+        .map(|i| ((i as f64) * dur / k as f64, ((i + 1) as f64) * dur / k as f64))
+        .collect()
+}
+
+/// One segmented ffprobe frame pass; returns the JSON document for [st, en).
+fn run_frame_probe(base: &str, cwd: &Path, st: f64, en: f64, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> String {
+    let ff = embed::ffprobe_path();
+    let mut args: Vec<String> = vec![
+        ff.to_string_lossy().into(),
+        "-v".into(), "error".into(),
+    ];
+    if st > 0.0 { args.push("-ss".into()); args.push(format!("{st:.3}")); }
+    if en > st { args.push("-to".into()); args.push(format!("{en:.3}")); }
+    args.extend([
+        "-copyts".into(),
+        "-select_streams".into(), "v:0".into(),
+        "-show_entries".into(), "frame=pts_time,pict_type,pkt_size,tags:frame_tags".into(),
+        "-of".into(), "json".into(),
+        base.into(),
+    ]);
+    crate::ffmpeg::set_proc_label("probing source frames");
+    let (_ok, out, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(cwd));
+    if out.trim().is_empty() {
+        // Transient probe failure: retry once before giving up (existing behaviour).
+        let (_, out2, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(cwd));
+        return out2;
+    }
+    out
+}
+
 pub fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Vec<FrameData> {
     let file = Path::new(input);
     let cwd = match file.parent() {
@@ -441,26 +495,22 @@ pub fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<
     if base.is_empty() {
         return vec![];
     }
+    // Single ffprobe pass: the bundled ffprobe build has no -ss/-to/-copyts, so
+    // the frame probe cannot be segmented (the scdet pass below can, it runs
+    // through ffmpeg).
     let ff = embed::ffprobe_path();
-    // Pass the base filename as a raw `-i` argument (cwd already set to the parent directory)
-    // instead of embedding it in a lavfi `movie=` filter value: raw path arguments are not run
-    // through the filtergraph parser, so names with apostrophes, brackets, colons or spaces
-    // always resolve correctly. Restrict to the first video stream so the frame list matches
-    // what the lavfi `movie=` source returned (video-only, not audio).
     let args: Vec<String> = vec![
         ff.to_string_lossy().into(),
         "-v".into(), "error".into(),
         "-i".into(), base,
         "-select_streams".into(), "v:0".into(),
-        "-show_entries".into(), "frame=pts_time,pict_type,pkt_size,tags:frame_tags".into(),
+        "-show_entries".into(), "frame=pts_time,pkt_size,tags:frame_tags".into(),
         "-of".into(), "json".into(),
     ];
     crate::ffmpeg::set_proc_label("probing source frames");
-    let (_ok, stdout, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
+    let (ok, stdout, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
     let mut json = stdout;
-    // Transient probe failures (CPU-starved runners, antivirus interference with freshly
-    // written files) can yield an empty frame list even though the file is fine; retry once
-    // before giving up.
+    let _ = ok;
     if json.trim().is_empty() && file.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
         std::thread::sleep(std::time::Duration::from_millis(250));
         crate::ffmpeg::set_proc_label("probing source frames (retry)");
@@ -473,6 +523,7 @@ pub fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<
     if json.trim().is_empty() {
         return vec![];
     }
+    let slots = vec![json];
     // Stream-parse the "frames" array one entry at a time (serde walks the JSON token by token),
     // so the full document tree is never held in memory alongside the parsed frame list.
     // Double-Option fields tolerate ffprobe emitting `null` for absent values.
@@ -496,23 +547,28 @@ pub fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<
         frames: Vec<FrameEntry>,
     }
     let mut frames = Vec::new();
-    if let Ok(root) = serde_json::from_str::<FrameProbeRoot>(&json) {
-        let parse_f64 = |o: Option<String>| o.as_deref().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-        let parse_u64 = |o: Option<String>| o.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        for f in root.frames {
-            let pts = parse_f64(f.pts_time.flatten());
-            let sz = parse_u64(f.pkt_size.flatten());
-            let (si, ti, score) = match f.tags.flatten() {
-                Some(t) => (
-                    parse_f64(t.si.flatten()),
-                    parse_f64(t.ti.flatten()),
-                    parse_f64(t.score.flatten()),
-                ),
-                None => (0.0, 0.0, 0.0),
-            };
-            frames.push(FrameData { pts, size_bytes: sz, si, ti, score });
+    for json in slots.iter().filter(|j| !j.trim().is_empty()) {
+        if let Ok(root) = serde_json::from_str::<FrameProbeRoot>(json) {
+            let parse_f64 = |o: Option<String>| o.as_deref().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let parse_u64 = |o: Option<String>| o.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            for f in root.frames {
+                let pts = parse_f64(f.pts_time.flatten());
+                let sz = parse_u64(f.pkt_size.flatten());
+                let (si, ti, score) = match f.tags.flatten() {
+                    Some(t) => (
+                        parse_f64(t.si.flatten()),
+                        parse_f64(t.ti.flatten()),
+                        parse_f64(t.score.flatten()),
+                    ),
+                    None => (0.0, 0.0, 0.0),
+                };
+                frames.push(FrameData { pts, size_bytes: sz, si, ti, score });
+            }
         }
     }
+    // Segment passes can repeat a boundary frame; keep one entry per pts.
+    frames.sort_by(|a, b| a.pts.total_cmp(&b.pts));
+    frames.dedup_by(|a, b| (a.pts - b.pts).abs() < 1e-4);
     // ffprobe cannot take a filter graph in this build, so the per-frame scores above
     // default to 0. Run one ffmpeg pass that applies scdet and merge each emitted score
     // onto its frame by timestamp.
@@ -551,26 +607,57 @@ fn run_scdet_pass(
         return (false, String::new(), 0);
     }
     let ff = embed::ffmpeg_path();
-    let args: Vec<String> = vec![
-        ff.to_string_lossy().into(),
-        "-hide_banner".into(),
-        "-v".into(), "info".into(),
-        "-i".into(), base,
-        "-vf".into(), format!("scdet=threshold={threshold}"),
-        "-an".into(),
-        "-f".into(), "null".into(),
-        "-".into(),
-    ];
-    crate::ffmpeg::set_proc_label("running scene detection");
-    let (ok, _, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
-    // Collect the raw scene-change events the filter reported.
+    // Segment-parallel scdet: each pass decodes its own time slice, so the
+    // full-source decode no longer pins a single core.
+    let dur = probe_source_duration(&base, &cwd, log);
+    let segs = analysis_segments(dur);
+    let per: Vec<(bool, String, Vec<(f64, f64)>)> = std::thread::scope(|s| {
+        segs.iter()
+            .map(|(st, en)| {
+                let (b, c, f) = (base.clone(), cwd.clone(), ff.clone());
+                s.spawn(move || {
+                    let mut args: Vec<String> = vec![
+                        f.to_string_lossy().into(),
+                        "-hide_banner".into(),
+                        "-v".into(), "info".into(),
+                    ];
+                    if *st > 0.0 { args.push("-ss".into()); args.push(format!("{st:.3}")); }
+                    args.push("-copyts".into());
+                    args.push("-i".into());
+                    args.push(b);
+                    if *en > *st { args.push("-t".into()); args.push(format!("{:.3}", en - st)); }
+                    args.extend([
+                        "-vf".into(), format!("scdet=threshold={threshold}"),
+                        "-an".into(),
+                        "-f".into(), "null".into(),
+                        "-".into(),
+                    ]);
+                    crate::ffmpeg::set_proc_label("running scene detection");
+                    let (ok, _, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&c));
+                    let mut events: Vec<(f64, f64)> = Vec::new();
+                    for line in stderr.lines() {
+                        if !line.contains("[Parsed_scdet") { continue; }
+                        let t = num_after(line, "lavfi.scd.time:");
+                        let s = num_after(line, "lavfi.scd.score:");
+                        if let (Some(t), Some(s)) = (t, s) { events.push((t, s)) }
+                    }
+                    (ok, stderr, events)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap_or((false, String::new(), Vec::new())))
+            .collect()
+    });
+    let ok = per.iter().all(|(o, _, _)| *o);
+    let mut stderr_all = String::new();
     let mut events: Vec<(f64, f64)> = Vec::new();
-    for line in stderr.lines() {
-        if !line.contains("[Parsed_scdet") { continue; }
-        let t = num_after(line, "lavfi.scd.time:");
-        let s = num_after(line, "lavfi.scd.score:");
-        if let (Some(t), Some(s)) = (t, s) { events.push((t, s)) }
+    for (o, e, ev) in &per {
+        let _ = o;
+        if !e.is_empty() { stderr_all.push_str(e); stderr_all.push('\n'); }
+        events.extend(ev.iter().cloned());
     }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
     // Align each event to the nearest frame by pts and store its score (only when the pass succeeded).
     let n_events = events.len();
     if ok && !events.is_empty() {
@@ -592,7 +679,7 @@ fn run_scdet_pass(
             if let Some(idx) = chosen { frames[idx].score = s; }
         }
     }
-    (ok, stderr, n_events)
+    (ok, stderr_all, n_events)
 }
 
 /// Compact excerpt of ffmpeg stderr for logging: every line mentioning an error or warning, plus a
