@@ -428,6 +428,7 @@ pub fn escape_lavfi_filename(name: &str) -> String {
 
 /// Probe per-frame data (pts_time, size, si/ti, scdet score) using lavfi.
 /// Duration of the source from the container header (one fast ffprobe pass).
+#[allow(dead_code)]
 pub(crate) fn probe_source_duration(base: &str, cwd: &Path, log: &crate::ffmpeg::CmdLog) -> f64 {
     let ff = embed::ffprobe_path();
     let args: Vec<String> = vec![
@@ -445,6 +446,7 @@ pub(crate) fn probe_source_duration(base: &str, cwd: &Path, log: &crate::ffmpeg:
 /// Equal time segments for splitting the analysis decodes: the single-stream
 /// frame probe / scdet / packet demux left most cores idle, so run them as
 /// parallel segment passes instead (bounded: three decodes are enough).
+#[allow(dead_code)]
 pub(crate) fn analysis_segments(dur: f64) -> Vec<(f64, f64)> {
     let k = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 3);
     if k <= 1 || dur <= 0.0 {
@@ -610,58 +612,29 @@ fn run_scdet_pass(
         return (false, String::new(), 0);
     }
     let ff = embed::ffmpeg_path();
-    // Segment-parallel scdet: each pass decodes its own time slice, so the
-    // full-source decode no longer pins a single core.
-    let dur = probe_source_duration(&base, &cwd, log);
-    let segs = analysis_segments(dur);
-    let per: Vec<(bool, String, Vec<(f64, f64)>)> = std::thread::scope(|s| {
-        segs.iter()
-            .map(|(st, en)| {
-                let (b, c, f) = (base.clone(), cwd.clone(), ff.clone());
-                s.spawn(move || {
-                    let mut args: Vec<String> = vec![
-                        f.to_string_lossy().into(),
-                        "-hide_banner".into(),
-                        "-v".into(), "info".into(),
-                    ];
-                    if *st > 0.0 { args.push("-ss".into()); args.push(format!("{st:.3}")); }
-                    args.push("-copyts".into());
-                    args.push("-i".into());
-                    args.push(b);
-                    // -to, NOT -t: with -copyts an output -t is taken as an absolute
-                    // pts limit, so "-ss S -copyts -i f -t D" stops at pts D and the
-                    // segment comes out empty (verified: 0 scdet events instead of 2).
-                    if *en > 0.0 { args.push("-to".into()); args.push(format!("{en:.3}")); }
-                    args.extend([
-                        "-vf".into(), format!("scdet=threshold={threshold}"),
-                        "-an".into(),
-                        "-f".into(), "null".into(),
-                        "-".into(),
-                    ]);
-                    crate::ffmpeg::set_proc_label("running scene detection");
-                    let (ok, _, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&c));
-                    let mut events: Vec<(f64, f64)> = Vec::new();
-                    for line in stderr.lines() {
-                        if !line.contains("[Parsed_scdet") { continue; }
-                        let t = num_after(line, "lavfi.scd.time:");
-                        let s = num_after(line, "lavfi.scd.score:");
-                        if let (Some(t), Some(s)) = (t, s) { events.push((t, s)) }
-                    }
-                    (ok, stderr, events)
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|h| h.join().unwrap_or((false, String::new(), Vec::new())))
-            .collect()
-    });
-    let ok = per.iter().all(|(o, _, _)| *o);
-    let mut stderr_all = String::new();
+    // Single full-source scdet pass, exactly as in the pre-segmentation build:
+    // the segmented variant (7bcdbe8) lost the scene cuts (with -copyts an output
+    // -t is an absolute pts cap, so segments decoded ~0 frames), and the cut
+    // parameters are the user's tested values — keep this path bit-identical to
+    // the build that produced the 1113-chunk cuts on Chuck 1x09.
+    let args: Vec<String> = vec![
+        ff.to_string_lossy().into(),
+        "-hide_banner".into(),
+        "-v".into(), "info".into(),
+        "-i".into(), base,
+        "-vf".into(), format!("scdet=threshold={threshold}"),
+        "-an".into(),
+        "-f".into(), "null".into(),
+        "-".into(),
+    ];
+    crate::ffmpeg::set_proc_label("running scene detection");
+    let (ok, _, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
     let mut events: Vec<(f64, f64)> = Vec::new();
-    for (o, e, ev) in &per {
-        let _ = o;
-        if !e.is_empty() { stderr_all.push_str(e); stderr_all.push('\n'); }
-        events.extend(ev.iter().cloned());
+    for line in stderr.lines() {
+        if !line.contains("[Parsed_scdet") { continue; }
+        let t = num_after(line, "lavfi.scd.time:");
+        let s = num_after(line, "lavfi.scd.score:");
+        if let (Some(t), Some(s)) = (t, s) { events.push((t, s)) }
     }
     events.sort_by(|a, b| a.0.total_cmp(&b.0));
     // Align each event to the nearest frame by pts and store its score (only when the pass succeeded).
@@ -685,7 +658,7 @@ fn run_scdet_pass(
             if let Some(idx) = chosen { frames[idx].score = s; }
         }
     }
-    (ok, stderr_all, n_events)
+    (ok, stderr, n_events)
 }
 
 /// Compact excerpt of ffmpeg stderr for logging: every line mentioning an error or warning, plus a
