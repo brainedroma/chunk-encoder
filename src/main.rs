@@ -94,6 +94,18 @@ fn collect_videos(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// True when two queue inputs point at the same file: exact path match, or same
+/// file name and same size. queue_state.json can carry a stale mount alias
+/// (e.g. an old /mnt/<alias> prefix), which made exact string comparison miss
+/// and re-add already-queued episodes as pending duplicates.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    a.file_name() == b.file_name()
+        && std::fs::metadata(a).map(|m| m.len()).ok() == std::fs::metadata(b).map(|m| m.len()).ok()
+}
+
 /// Is this file an already-encoded AV1 output (`<stem>.av1.<ext>` or legacy `<stem>_av1.<ext>`)?
 fn is_already_encoded(p: &std::path::Path) -> bool {
     p.file_name()
@@ -1997,7 +2009,7 @@ impl ChunkEncoderApp {
             // structure); everything else must be a recognized video container.
             if !is_video_path(p) && crate::bluray::detect_bluray_root(p).is_none() { continue; }
             let p = p.canonicalize().unwrap_or_else(|_| p.clone());
-            if self.queue.lock().unwrap().iter().any(|it| it.input_path == p) {
+            if self.queue.lock().unwrap().iter().any(|it| same_file(&it.input_path, &p)) {
                 // Silent no-ops confuse: the user just picked the file and expects
                 // something to happen, so make the dedup skip visible in the log.
                 crate::ffmpeg::log_push(
