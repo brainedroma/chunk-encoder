@@ -570,7 +570,12 @@ pub fn run_workflow(
     let mut final_win_plain: Option<(f64, f64)> = None;
     let mut final_win_desc: Option<String> = None;
     if success && matches!(backend, crate::quality::MetricBackend::VmaF) {
-        let vt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+        // Measured on Chuck 2x03 (2026-12-18): the subsampled check (select every
+        // 2nd frame) at 8 threads dies with "Cannot allocate memory" in the filter
+        // graph (exit non-zero, no json on the VM; partial json locally), while the
+        // same command at 4 threads completes (and is still ~2x faster than the
+        // every-frame check at 8). Cap the sanity check at 4 threads.
+        let vt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 4);
         let fps = src.as_ref().map(|s| if s.fps_den > 0 { s.fps_num as f64 / s.fps_den as f64 } else { 0.0 }).unwrap_or(0.0);
         // VMAF scratch lives next to the output — the same NAS/mechanical disk as the job —
         // instead of the system SSD: a hidden temp dir removed with the check.
