@@ -456,6 +456,9 @@ pub(crate) fn analysis_segments(dur: f64) -> Vec<(f64, f64)> {
 }
 
 /// One segmented ffprobe frame pass; returns the JSON document for [st, en).
+/// Unused while the bundled ffprobe lacks -ss/-to (the frame probe is single-pass);
+/// kept for when a segmented ffprobe becomes possible.
+#[allow(dead_code)]
 fn run_frame_probe(base: &str, cwd: &Path, st: f64, en: f64, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> String {
     let ff = embed::ffprobe_path();
     let mut args: Vec<String> = vec![
@@ -1517,8 +1520,10 @@ pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&Atom
         // Short video with no cuts: keep a single chunk (existing behavior).
         crate::ffmpeg::log_push(log, format!("[SCDET] 0 cuts on {:.1}s video (<={}s): using a single pass", total_dur, SCDET_RETRY_DURATION_S));
     }
-    // Real per-packet sizes (lavfi `pkt_size` is unreliable for container streams).
-    let pkts = crate::analyze::get_video_packets(input, log, cancelled, registry);
+    // Scene sizes come from the frame probe's pkt_size: ffprobe's per-frame
+    // pkt_size is the real compressed packet size (the old "constant 424 B"
+    // problem belonged to the lavfi `movie=` path, not this one), so the
+    // separate packet-demux pass is no longer needed.
     let mut bounds = vec![0usize];
     for b in boundaries {
         if b <= *bounds.last().unwrap() || b >= frames.len() {
@@ -1537,15 +1542,7 @@ pub fn analyze(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&Atom
         }
         let count = end - start;
         let dur_s = (count as f64 * fd).max(0.0);
-        // Prefer real compressed-packet sizes over lavfi per-frame pkt_size
-        // (which was constant 424 B/frame and made every scene identical).
-        let t_start = frames[start].pts;
-        let t_end = if end < frames.len() { frames[end].pts } else { total_dur };
-        let sz_sum: u64 = if !pkts.is_empty() {
-            pkts.iter().filter(|(pt, _)| pt >= &t_start && pt < &t_end).map(|(_, sz)| *sz).sum()
-        } else {
-            frames[start..end].iter().map(|f| f.size_bytes).sum()
-        };
+        let sz_sum: u64 = frames[start..end].iter().map(|f| f.size_bytes).sum();
         let density_bps = if dur_s > 0.0 {
             (sz_sum as f64 * 8.0) / dur_s
         } else {
