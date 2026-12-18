@@ -628,7 +628,10 @@ fn run_scdet_pass(
                     args.push("-copyts".into());
                     args.push("-i".into());
                     args.push(b);
-                    if *en > *st { args.push("-t".into()); args.push(format!("{:.3}", en - st)); }
+                    // -to, NOT -t: with -copyts an output -t is taken as an absolute
+                    // pts limit, so "-ss S -copyts -i f -t D" stops at pts D and the
+                    // segment comes out empty (verified: 0 scdet events instead of 2).
+                    if *en > 0.0 { args.push("-to".into()); args.push(format!("{en:.3}")); }
                     args.extend([
                         "-vf".into(), format!("scdet=threshold={threshold}"),
                         "-an".into(),
