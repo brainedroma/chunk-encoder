@@ -578,11 +578,27 @@ pub fn run_workflow(
         let vt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 4);
         let fps = src.as_ref().map(|s| if s.fps_den > 0 { s.fps_num as f64 / s.fps_den as f64 } else { 0.0 }).unwrap_or(0.0);
         // VMAF scratch lives next to the output — the same NAS/mechanical disk as the job —
-        // instead of the system SSD: a hidden temp dir removed with the check.
+        // instead of the system SSD: a hidden temp dir removed with the check. It is the
+        // child process working directory, so it is needed with the bundled libvmaf too:
+        // the filter path writes its vmaf_<seq>.json there (relative log_path), same as
+        // the external CLI's y4m intermediates.
         let vmaftmp = std::path::Path::new(output)
             .parent()
             .unwrap_or(std::path::Path::new("."))
             .join(format!(".av1_vmaftmp_{}", std::process::id()));
+        // Best-effort sweep: a run killed mid-check leaves its scratch dir behind
+        // (the per-check remove_dir_all below never gets to run). The batch is a
+        // single process, so any sibling scratch dir is stale from an earlier pid.
+        if let Some(parent) = vmaftmp.parent() {
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                for e in rd.flatten() {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    if n.starts_with(".av1_vmaftmp_") && e.path() != vmaftmp {
+                        let _ = std::fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+        }
         let _ = std::fs::create_dir_all(&vmaftmp);
         crate::ffmpeg::log_push(log, "[CHECK] Whole-file sanity on every 2nd frame (join alignment; the per-chunk ledger remains the quality gate)".to_string());
         match crate::quality::verify_chunk_with_drops(

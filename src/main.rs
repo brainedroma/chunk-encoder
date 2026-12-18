@@ -3438,10 +3438,14 @@ impl ChunkEncoderApp {
                             full.clone()
                         };
                         let slot_w = ((shown.chars().count() as f32) * 6.0 + 10.0).min(head_w).max(40.0);
+                        // Only the outer slot carries the full-path tooltip: the inner
+                        // label rect sits inside it, so a second .on_hover_text stacked
+                        // the same tooltip twice (two rows) on hover.
                         h.add_sized(
                             egui::Vec2::new(slot_w, 18.0),
-                            |r: &mut egui::Ui| r.add(egui::Label::new(RichText::new(shown.clone()).color(Color32::from_rgb(150, 150, 150)))).on_hover_text(full.clone()),
-                        ).on_hover_text(full.clone());
+                            |r: &mut egui::Ui| r.add(egui::Label::new(RichText::new(shown.clone()).color(Color32::from_rgb(150, 150, 150)))),
+                        )
+                        .on_hover_text(full.clone());
                         if h.add_enabled(std::fs::metadata(dir).is_ok(), egui::Button::new("Open Dest"))
                             .on_hover_text("Open the selected output directory in the file explorer.")
                             .clicked()
