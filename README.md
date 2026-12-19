@@ -117,7 +117,7 @@ encoded, measured with the bundled libvmaf filter and re-tried until it meets th
 
 ## Download & quick start
 
-**[⬇ Download v0.99.9 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v0.99.9)** —
+**[⬇ Download v1.0.0 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v1.0.0)** —
 unpack and run: no installer, no dependencies. On Linux, `sh install-linux.sh` inside the
 extracted folder registers ChunkEncoder in the application menu with its icon;
 `sh uninstall-linux.sh` removes the entry and icon again.
@@ -162,8 +162,8 @@ See `vendor/README.md` for decoder resolution order and licenses.
 
 ## Documentation
 
-- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v0.99.9_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v0.99.9_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
-- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v0.99.9
+- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v1.0_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v1.0_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
+- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v1.0.0
 - ⚖️ **[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)** — bundled FFmpeg (GPL v3, separate program), JM MVC decoder, Netflix VMAF (BSD-2-Clause-Patent), Rust crates
 
 ## Repository layout
