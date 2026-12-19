@@ -859,20 +859,15 @@ pub fn apply_warm_start_crf(base_crf: f64, grain_off: f64, dark_off: f64, floor:
     (base_crf - grain_off + dark_off).clamp(floor, CRF_CEIL)
 }
 
-/// Combine the grain and dark warm-start offsets (user rule 2026-12-19):
-/// a single active factor keeps its full value; both active combine as the
-/// LARGER one (max, not the sum), then the result is clamped to 4 CRF so the
-/// start never drops more than 4 below the pre-offset CRF. The clamp bounds
-/// the double-count against the rolling average that caused the old always-on
-/// sum to collapse (Chuck 1x10: CRF 20-22 where 26-27 was enough).
+/// Combine the grain and dark warm-start offsets (user experiment 2026-12-19):
+/// the OLD mechanic — the sum of the two offsets, always on (no warm-up gate) —
+/// capped by the 4-CRF clamp so the start never drops more than 4 below the
+/// pre-offset CRF. The clamp bounds the double-count against the rolling
+/// average that made the old uncapped sum collapse (Chuck 1x10: CRF 20-22
+/// where 26-27 was enough). A single active factor keeps its full value.
 pub fn combine_warm_offset(grain_off: f64, dark_off: f64) -> f64 {
     let dark_mag = dark_off.abs();
-    let off = if grain_off > 0.0 && dark_mag > 0.0 {
-        grain_off.max(dark_mag)
-    } else {
-        grain_off + dark_mag
-    };
-    off.min(4.0)
+    (grain_off + dark_mag).min(4.0)
 }
 
 /// Ceiling of the upward probe: beyond this CRF the chunk is already compressed enough
@@ -3018,16 +3013,16 @@ use std::sync::{Arc, Mutex};
     }
 
     #[test]
-    fn combine_warm_offset_max_and_clamp() {
+    fn combine_warm_offset_sum_and_clamp() {
         // Single active factor keeps its full value.
         assert_eq!(super::combine_warm_offset(2.0, 0.0), 2.0);
         assert_eq!(super::combine_warm_offset(0.0, -4.0), 4.0);
         assert_eq!(super::combine_warm_offset(0.0, 0.0), 0.0);
-        // Both active: the larger one, NOT the sum (sum would be 5).
-        assert_eq!(super::combine_warm_offset(2.0, -3.0), 3.0);
+        // Both active: the SUM (2+3=5), capped by the clamp at 4.
+        assert_eq!(super::combine_warm_offset(2.0, -3.0), 4.0);
         // Clamp: never more than 4 CRF below the pre-offset start.
         assert_eq!(super::combine_warm_offset(3.0, -5.0), 4.0);
-        assert_eq!(super::combine_warm_offset(2.0, -4.0), 4.0);
+        assert_eq!(super::combine_warm_offset(2.0, -2.0), 4.0);
     }
 
     #[test]
