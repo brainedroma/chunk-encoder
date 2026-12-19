@@ -876,17 +876,19 @@ const UPWARD_PROBE_CEIL: f64 = 35.0;
 
 /// Compute the upward-probe CRF for a first attempt that overshoots the target: the step
 /// scales with the excess (>= +8 with p5 >= +5 -> +6, else +5 CRF) and requires margin on
-/// both the mean (+6) and the p5 (+3.5): the narrow trigger (2026-12-18, measured on Chuck
-/// 1x12-2x04: 37% of probes carry 56% of the saved bytes) keeps small-overshoot chunks from
-/// spending an encode for ~0.2 MB each. Returns None when there is nothing
-/// to gain (start CRF above 28, insufficient margins, or probe at/below the ceiling).
+/// both the mean and the p5 (+3.5). The mean margin is +3 (trigger-3 experiment, 2026-12-19:
+/// the +6 trigger left the whole 3-6 overshoot band - 387 chunks / 2248 MB on Chuck 1x11 -
+/// uncompressed while the +6 band alone was already probed); the earlier +6 narrowing
+/// (2026-12-18) had kept small-overshoot chunks from spending an encode for ~0.2 MB each.
+/// Returns None when there is nothing to gain (start CRF above 28, insufficient margins,
+/// or probe at/below the ceiling).
 pub fn compute_upward_probe_crf(current_crf: f64, mean: f64, p5: f64, target: f64) -> Option<(f64, i32)> {
     if current_crf > 28.0 {
         return None;
     }
     let mean_excess = mean - target;
     let p5_excess = p5 - target;
-    if mean_excess < 6.0 || p5_excess < 3.5 {
+    if mean_excess < 3.0 || p5_excess < 3.5 {
         return None;
     }
     let step = if mean_excess >= 8.0 && p5_excess >= 5.0 {
@@ -3078,6 +3080,10 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::compute_upward_probe_crf(21.0, 96.1, 93.8, 91.0), None);
         // Boundary: +6.0 mean, +3.5 p5 -> +5 CRF.
         assert_eq!(super::compute_upward_probe_crf(22.0, 97.0, 94.5, 91.0), Some((27.0, 5)));
+        // Trigger-3 boundary: +3.0 mean with +3.5 p5 probes (+5 CRF).
+        assert_eq!(super::compute_upward_probe_crf(22.0, 94.0, 94.5, 91.0), Some((27.0, 5)));
+        // Just below the +3 mean margin: no probe.
+        assert_eq!(super::compute_upward_probe_crf(22.0, 93.9, 94.5, 91.0), None);
         // Real CHUNK 529 (mean 97.21, p5 95.80 at target 91) -> +5 CRF.
         assert_eq!(super::compute_upward_probe_crf(19.0, 97.21, 95.80, 91.0), Some((24.0, 5)));
         // Real CHUNK 395 (mean 99.80, p5 97.75 at target 91) -> +6 CRF.
