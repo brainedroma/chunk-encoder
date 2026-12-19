@@ -1,6 +1,6 @@
 # Changelog
 
-All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.9`).
+All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v1.0.0`).
 
 ## v1.0.0 (2026-12-19) — "Intersect"
 
@@ -33,6 +33,25 @@ The quality-loop release: the closed loop now recovers its own overshoot instead
 ### Cleanup
 - Internal reorganisation: the queue model and its persistence moved to `queue.rs`, the closed-loop quality rules (warm-start, probe, retry, acceptance) moved to `closed_loop.rs` — pure moves, no behaviour change.
 - Dead code left by the configuration experiments removed: `combine_warm_offset`, the unused `suggested_vmaf` field and the inert lavfi/segmented-probe helpers.
+
+## v1.0.1 (unreleased)
+
+Post-release target and per-file control fixes from the same evening, verified on the
+Chuck queue batch.
+
+### Target and per-file VMAF controls
+- The per-file VMAF override in the Options popup is now a continuous slider with the same
+  model-dependent window as the global Target, instead of the fixed 11-step ladder: any
+  value is selectable per file, and dragging exactly onto the global value clears the
+  override (back to "follow global"). The ladder (`QUEUE_VMAF_LADDER` /
+  `queue_vmaf_options`) is removed.
+- The code default without `settings.json` is now 92 — the v1.0.16 model default — instead
+  of the old 94: loading a source no longer silently moves the target for users who never
+  touched it.
+- Both target sliders follow the model family: 90-110 for the 2160p variants (their score
+  scale reaches ~110, default 102), 70-100 for the legacy v0.6.1 (saturates at 100), 80-100
+  otherwise (default 92 centred). A stored target outside the window is clamped when the
+  source changes.
 
 ## v0.99.9 (2026-12-17)
 
