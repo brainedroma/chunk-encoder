@@ -15,6 +15,17 @@ pub enum MetricBackend {
     Ssim,
 }
 
+impl MetricBackend {
+    /// UI-style label ("VMAF"), unlike the lowercase `Display` form ("vmaf").
+    pub fn label(self) -> &'static str {
+        match self {
+            MetricBackend::VmaF => "VMAF",
+            MetricBackend::Xpsnr => "XPSNR",
+            MetricBackend::Ssim => "SSIM",
+        }
+    }
+}
+
 impl std::fmt::Display for MetricBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

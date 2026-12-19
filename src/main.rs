@@ -4990,13 +4990,37 @@ fn run_cli(args: &[String]) -> i32 {
     let registry = app.cancel_registry.clone();
     install_cli_ctrl_c(&app.cancelled, registry.as_ref());
 
+    // The CLI has no "load source" step, so app.source_info stays unset and the
+    // progress label's auto metric resolution would fall back to the height-0
+    // answer for the whole run. Probe the first pending item once so the label
+    // matches the source (and backend) the worker actually uses.
+    if app.source_info.is_none() {
+        let first = app
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|it| matches!(it.status, QueueStatus::Pending))
+            .map(|it| it.input_path.clone());
+        if let Some(p) = first {
+            app.source_info =
+                crate::ffmpeg::probe_stream_info(&p.to_string_lossy(), &app.shared_log, None, None);
+        }
+    }
+
     // Polling loop: stream logs and progress to stdout until the worker finishes.
-    let metric_label = if app.metric_idx == 0 {
-        let si = app.source_info.as_ref();
-        let fps = match si { Some(s) if s.fps_den > 0 => s.fps_num as f64 / s.fps_den as f64, _ => 0.0 };
-        quality::auto_metric_for_source(si.map(|s| s.height).unwrap_or(0), fps).backend.to_string()
-    } else {
-        METRIC_LABELS[app.metric_idx].to_string()
+    // The metric label follows the auto-resolved backend and must be recomputed
+    // every poll: at start-up the source has not been probed yet, so a one-shot
+    // label would show the height-0 fallback (XPSNR) for the whole run.
+    let metric_label_of = |app: &ChunkEncoderApp| -> String {
+        if app.metric_idx == 0 {
+            let si = app.source_info.as_ref();
+            let fps = match si { Some(s) if s.fps_den > 0 => s.fps_num as f64 / s.fps_den as f64, _ => 0.0 };
+            quality::auto_metric_for_source(si.map(|s| s.height).unwrap_or(0), fps).backend.label()
+                .to_string()
+        } else {
+            METRIC_LABELS[app.metric_idx].to_string()
+        }
     };
     let mut last_status = String::new();
     while app.busy.load(Ordering::Relaxed) {
@@ -5004,6 +5028,7 @@ fn run_cli(args: &[String]) -> i32 {
             println!("{}", if app.log_timestamps { format!("{} {}", crate::ffmpeg::fmt_log_ts(e.ts_ms), e.msg) } else { e.msg.clone() });
         }
         let p = app.progress.lock().unwrap();
+        let metric_label = metric_label_of(&app);
         let pct = if p.total_chunks > 0 { p.completed as f64 * 100.0 / p.total_chunks as f64 } else { 0.0 };
         // Surface the sub-phase name (e.g. extraction) so users can tell they're not mid-encoding.
         let phase_prefix = if !p.current_phase.is_empty() && p.current_phase != "Encoding & checking scenes" {

@@ -89,31 +89,34 @@ or the Resume button.*
 $ chunk-encoder --cli -i movie.mp4 -o movie.av1.mkv --encoder libsvtav1 --preset "Ultra Fast" --target 92
 
 [ENCODERS] Available: SVT-AV1 (libsvtav1), RaV1e (librav1e), AOM AV1 (libaom-av1)
-Detected quality metric: VMAF — Ready
+Detected quality metric: Auto — Ready
 [VMAF] using model version=vmaf_v1.0.16_3d0h
-[DISK] pre-flight OK: 148.50 GB free on the output filesystem, ~271.5 MB needed
-[SETUP] workers=auto->4 (16 threads, 1080p)
+[DISK] pre-flight OK: 198.88 GB free on the output filesystem, ~313.7 MB needed
+[SETUP] workers=auto->4 (16 threads, 1920p)
 [PHASE] Analyzing video & detecting scenes
 [PHASE] Encoding & checking scenes
 [SETUP] film-grain auto — measuring noise per chunk
-[PHASE] Pre-extracting 2 reference chunks via fast keyframe seeking...
-[REF] Extracted 2/2 reference chunks
-[CHUNK 0] scene noise=2.509 -> film-grain=22
-[CHUNK 1] scene noise=2.004 -> film-grain=21
-[CHUNK 1] attempt 0 crf=33 mean=97.72 p5=97.35 bits=134k ACCEPTED (within -0.40 mean / -0.20 p5 tolerance)
-[CHUNK 1] promoted 133833 bytes -> .av1_work\chunk_1.mp4
-50% — 1/2 chunks (Last VMAF: 97.72 | Elapsed: 22.1s)
-[CHUNK 0] attempt 0 crf=30 mean=96.19 p5=93.93 bits=4001k ACCEPTED (within -0.40 mean / -0.20 p5 tolerance)
-[CHUNK 0] promoted 4001072 bytes -> .av1_work\chunk_0.mp4
-[PHASE] Joining segments & remuxing — subtitles, audio & chapters preserved
+[PHASE] Pre-extracting 10 reference chunks via fast keyframe seeking...
+[REF] Extracted 10/10 reference chunks
+[CHUNK 4] grain=24 (noise=3.858)
+[CHUNK 4] warm-start crf=30.0 -> 26.0 (grain=24, dark=0, target=92)
+[CHUNK 4] attempt 0 crf=26 mean=95.64 p5=94.52 bits=3847k ACCEPTED (within -0.40 mean / -0.20 p5 tolerance)
+[CHUNK 4] promoted 1182051 bytes -> .av1_work\chunk_4.mp4
+[CHUNK 3] attempt 0 crf=28 mean=96.18 p5=93.97 bits=5278k -> overshoot (+4.18), probing upward crf=33 (+5)
+[CHUNK 3] upward probe crf=33 mean=94.43 p5=91.79 bits=3978k ACCEPTED — lighter, replaces attempt 0 (mean=96.18)
+[CHUNK 3] promoted 1325934 bytes -> .av1_work\chunk_3.mp4
+10% — 1/10 chunks (Last VMAF: 95.64 | Elapsed: 13.3s)
+[PHASE] Joining segments & remuxing
 [PHASE] Measuring final bitrate
-[VMAF] final whole-file check vs source: mean=97.05 p5=95.60 (model version=vmaf_v1.0.16_3d0h)
-[DONE] 28.87 MB -> 17.34 MB (60.1% of source) | vmaf_v1.0.16_3d0h mean=97.05 | Total: 00:53
+[VMAF] final whole-file check vs source: mean=96.53 p5=93.53 (model version=vmaf_v1.0.16_3d0h, 0.0% of frames below 50 over 0 runs)
+[QUEUE DONE] 1/1 succeeded | 28.9 MB -> 13.7 MB (47.5% of source) | Elapsed: 00:45
 [DONE] 1 succeeded · 0 failed · 0 cancelled
 ```
 
-*Real run — two-scene clip, SVT-AV1 "Ultra Fast", target VMAF 92 (excerpt). Each chunk is
-encoded, measured with the bundled libvmaf filter and re-tried until it meets the target.*
+*Real run — test.m4v (10 chunks, 1080x1920), SVT-AV1 "Ultra Fast", target VMAF 92; excerpt
+with timestamps and command echoes elided. Each chunk is encoded, measured with the bundled
+libvmaf filter (v1.0.16 model) and re-tried until it meets the target; chunks that overshoot
+the target are re-encoded lighter by the upward probe and promoted (`promoted … bytes`).*
 
 ## Download & quick start
 
