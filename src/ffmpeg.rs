@@ -177,6 +177,25 @@ pub fn is_ffmpeg_command_line(msg: &str) -> bool {
     false
 }
 
+/// Sliding-window size for the ETA estimators: the last N chunk (or file) durations feed a
+/// median that is blended with the overall mean, so the ETA follows the recent pace without
+/// collapsing on a single outlier.
+const ETA_WINDOW: usize = 50;
+
+/// Median of the windowed durations blended 50/50 with the overall mean: the window tracks
+/// the recent pace (chunk lengths vary with content), the mean keeps the estimate stable
+/// while the window is short or noisy.
+fn blend_window(window: &VecDeque<f64>, mean: f64) -> f64 {
+    if window.is_empty() {
+        return mean;
+    }
+    let mut s: Vec<f64> = window.iter().copied().collect();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = s.len();
+    let med = if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 };
+    0.5 * med + 0.5 * mean
+}
+
 /// Live progress state shared between the encode worker thread(s) and the GUI.
 #[derive(Default, Clone)]
 pub struct LiveProgress {
@@ -200,25 +219,47 @@ pub struct LiveProgress {
     /// Aggregate "[QUEUE DONE]" summary of a finished queue run; the UI surfaces it in
     /// the progress bar's final-summary line (set by the worker, cleared at run start).
     pub queue_summary: Option<String>,
+    /// Sliding window of the last `ETA_WINDOW` per-chunk durations (median blended with the
+    /// mean for the file ETA).
+    chunk_window: VecDeque<f64>,
+    /// Timestamp of the previous chunk completion (base for the next duration sample).
+    last_chunk_ts: Option<Instant>,
+    /// Sliding window of the last `ETA_WINDOW` queue-file durations (same blend).
+    file_window: VecDeque<f64>,
+    /// Timestamp of the previous queue-file completion.
+    last_file_ts: Option<Instant>,
 }
 
 impl LiveProgress {
     pub fn new(total: usize) -> Self {
-        Self { total_chunks: total, completed: 0, total_retries: 0, started_at: None, current_phase: String::new(), eta_secs: 0.0, last_score: None, finished: false, current_attempt: 1, current_file: 0, total_files: 0, files_done: 0, queue_started_at: None, queue_eta_secs: 0.0, queue_summary: None }
+        Self { total_chunks: total, completed: 0, total_retries: 0, started_at: None, current_phase: String::new(), eta_secs: 0.0, last_score: None, finished: false, current_attempt: 1, current_file: 0, total_files: 0, files_done: 0, queue_started_at: None, queue_eta_secs: 0.0, queue_summary: None, chunk_window: VecDeque::new(), last_chunk_ts: None, file_window: VecDeque::new(), last_file_ts: None }
     }
 
-    /// Set the total number of chunks (resets progress counters).
+    /// Set the total number of chunks (resets progress counters and the ETA windows).
     pub fn set_total(&mut self, n: usize) {
         self.total_chunks = n;
         self.completed = 0;
         self.eta_secs = 0.0;
         self.finished = false;
         self.current_attempt = 1;
+        self.chunk_window.clear();
+        self.last_chunk_ts = None;
+        self.file_window.clear();
+        self.last_file_ts = None;
     }
 
     /// Mark that encoding has begun (starts the timer for ETA calculation).
     pub fn start(&mut self) {
         self.started_at = Some(Instant::now());
+        self.last_chunk_ts = Some(Instant::now());
+    }
+
+    /// Mark the start of a queue run: timer base for the queue ETA, fresh file window.
+    pub fn queue_start(&mut self) {
+        self.queue_started_at = Some(Instant::now());
+        self.last_file_ts = None;
+        self.file_window.clear();
+        self.queue_eta_secs = 0.0;
     }
 
     pub fn elapsed_secs(&self) -> f64 {
@@ -226,15 +267,25 @@ impl LiveProgress {
     }
 
     /// Record one more chunk as complete (called only when its final accepted attempt is done)
-    /// and recompute ETA from remaining work.
+    /// and recompute ETA from remaining work. The per-chunk estimate blends the median of the
+    /// last `ETA_WINDOW` chunk durations with the overall mean (see `blend_window`).
     pub fn advance(&mut self) {
         if self.total_chunks == 0 { return; }
+        let now = Instant::now();
+        if let Some(t) = self.last_chunk_ts {
+            self.chunk_window.push_back(t.elapsed().as_secs_f64());
+            while self.chunk_window.len() > ETA_WINDOW {
+                self.chunk_window.pop_front();
+            }
+        }
+        self.last_chunk_ts = Some(now);
         if self.completed < self.total_chunks {
             self.completed += 1;
         }
         let remaining = self.total_chunks.saturating_sub(self.completed);
         if remaining > 0 && self.completed > 0 {
-            let per_chunk = self.elapsed_secs() / self.completed as f64;
+            let mean = self.elapsed_secs() / self.completed as f64;
+            let per_chunk = blend_window(&self.chunk_window, mean);
             self.eta_secs = per_chunk * remaining as f64;
         } else {
             self.eta_secs = 0.0;
@@ -242,11 +293,22 @@ impl LiveProgress {
     }
 
     /// Record that one queued file has finished and recompute the ETA for the remaining queue.
+    /// Same estimator as the per-chunk one: the median of the last `ETA_WINDOW` file
+    /// durations blended with the overall mean.
     pub fn queue_file_completed(&mut self) {
+        let now = Instant::now();
+        if let Some(t) = self.last_file_ts {
+            self.file_window.push_back(t.elapsed().as_secs_f64());
+            while self.file_window.len() > ETA_WINDOW {
+                self.file_window.pop_front();
+            }
+        }
+        self.last_file_ts = Some(now);
         self.files_done += 1;
         let remaining = self.total_files.saturating_sub(self.files_done);
         if remaining > 0 && self.files_done > 0 {
-            let per_file = self.elapsed_queue_secs() / self.files_done as f64;
+            let mean = self.elapsed_queue_secs() / self.files_done as f64;
+            let per_file = blend_window(&self.file_window, mean);
             self.queue_eta_secs = per_file * remaining as f64;
         } else {
             self.queue_eta_secs = 0.0;

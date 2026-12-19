@@ -1751,8 +1751,7 @@ impl ChunkEncoderApp {
             p.total_files = pending;
             p.current_file = 0;
             p.files_done = 0;
-            p.queue_started_at = Some(std::time::Instant::now());
-            p.queue_eta_secs = 0.0;
+            p.queue_start();
         }
         self.result_store.lock().unwrap().take();
         self.cached_result = None;
