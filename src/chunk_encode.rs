@@ -122,8 +122,6 @@ pub const FLOOR_CRF_FLOOR: f64 = 8.0;
 pub struct SourceCompressionAdvice {
     /// Deep-sweep CRF floor recommended for this source (8 = current default).
     pub min_crf_floor: u32,
-    /// Suggested VMAF target when the source is already heavily compressed.
-    pub suggested_vmaf: Option<f64>,
     /// Warning for the log / --dry-run when the requested target exceeds what the
     /// source can reward. None when the target is already conservative.
     pub warning: Option<String>,
@@ -154,11 +152,11 @@ pub fn analyze_source_compression(width: u32, height: u32, fps: f64, bitrate_bps
         } else {
             None
         };
-        SourceCompressionAdvice { min_crf_floor: 14, suggested_vmaf: Some(89.0), warning }
+        SourceCompressionAdvice { min_crf_floor: 14, warning }
     } else if bpp > 0.0 && bpp < 0.110 {
-        SourceCompressionAdvice { min_crf_floor: 12, suggested_vmaf: Some(90.0), warning: None }
+        SourceCompressionAdvice { min_crf_floor: 12, warning: None }
     } else {
-        SourceCompressionAdvice { min_crf_floor: 8, suggested_vmaf: None, warning: None }
+        SourceCompressionAdvice { min_crf_floor: 8, warning: None }
     }
 }
 
@@ -406,84 +404,6 @@ fn parse_count(text: &str) -> Option<usize> {
         }
     }
     None
-}
-
-/// Escape a filename for use as the value of the lavfi `movie=` option: `[`/`]` delimit filter
-/// subgraphs, and `\`, `'`, `=`, `:`, `,`, `;` are option/graph separators, so every one of them
-/// must be backslash-escaped to stay literal.
-#[allow(dead_code)]
-pub fn escape_lavfi_filename(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
-        match c {
-            '\\' | '\'' | '=' | ':' | ',' | ';' | '[' | ']' => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Probe per-frame data (pts_time, size, si/ti, scdet score) using lavfi.
-/// Duration of the source from the container header (one fast ffprobe pass).
-#[allow(dead_code)]
-pub(crate) fn probe_source_duration(base: &str, cwd: &Path, log: &crate::ffmpeg::CmdLog) -> f64 {
-    let ff = embed::ffprobe_path();
-    let args: Vec<String> = vec![
-        ff.to_string_lossy().into(),
-        "-v".into(), "error".into(),
-        "-show_entries".into(), "format=duration".into(),
-        "-of".into(), "csv=p=0".into(),
-        base.into(),
-    ];
-    let (ok, out, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, None, None, Some(cwd));
-    if !ok { return 0.0; }
-    out.trim().parse::<f64>().unwrap_or(0.0)
-}
-
-/// Equal time segments for splitting the analysis decodes: the single-stream
-/// frame probe / scdet / packet demux left most cores idle, so run them as
-/// parallel segment passes instead (bounded: three decodes are enough).
-#[allow(dead_code)]
-pub(crate) fn analysis_segments(dur: f64) -> Vec<(f64, f64)> {
-    let k = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 3);
-    if k <= 1 || dur <= 0.0 {
-        return vec![(0.0, dur.max(0.0))];
-    }
-    (0..k)
-        .map(|i| ((i as f64) * dur / k as f64, ((i + 1) as f64) * dur / k as f64))
-        .collect()
-}
-
-/// One segmented ffprobe frame pass; returns the JSON document for [st, en).
-/// Unused while the bundled ffprobe lacks -ss/-to (the frame probe is single-pass);
-/// kept for when a segmented ffprobe becomes possible.
-#[allow(dead_code)]
-fn run_frame_probe(base: &str, cwd: &Path, st: f64, en: f64, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> String {
-    let ff = embed::ffprobe_path();
-    let mut args: Vec<String> = vec![
-        ff.to_string_lossy().into(),
-        "-v".into(), "error".into(),
-    ];
-    if st > 0.0 { args.push("-ss".into()); args.push(format!("{st:.3}")); }
-    if en > st { args.push("-to".into()); args.push(format!("{en:.3}")); }
-    args.extend([
-        "-copyts".into(),
-        "-select_streams".into(), "v:0".into(),
-        "-show_entries".into(), "frame=pts_time,pict_type,pkt_size,tags:frame_tags".into(),
-        "-of".into(), "json".into(),
-        base.into(),
-    ]);
-    crate::ffmpeg::set_proc_label("probing source frames");
-    let (_ok, out, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(cwd));
-    if out.trim().is_empty() {
-        // Transient probe failure: retry once before giving up (existing behaviour).
-        let (_, out2, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(cwd));
-        return out2;
-    }
-    out
 }
 
 pub fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>) -> Vec<FrameData> {
@@ -857,17 +777,6 @@ pub fn grain_warm_start_offset(film_grain: u32, target_quality: f64, model_defau
 /// the closed loop itself respects.
 pub fn apply_warm_start_crf(base_crf: f64, grain_off: f64, dark_off: f64, floor: f64) -> f64 {
     (base_crf - grain_off + dark_off).clamp(floor, CRF_CEIL)
-}
-
-/// Combine the grain and dark warm-start offsets (user experiment 2026-12-19):
-/// the OLD mechanic — the sum of the two offsets, always on (no warm-up gate) —
-/// capped by the 4-CRF clamp so the start never drops more than 4 below the
-/// pre-offset CRF. The clamp bounds the double-count against the rolling
-/// average that made the old uncapped sum collapse (Chuck 1x10: CRF 20-22
-/// where 26-27 was enough). A single active factor keeps its full value.
-pub fn combine_warm_offset(grain_off: f64, dark_off: f64) -> f64 {
-    let dark_mag = dark_off.abs();
-    (grain_off + dark_mag).min(4.0)
 }
 
 /// Ceiling of the upward probe: beyond this CRF the chunk is already compressed enough
@@ -2925,7 +2834,6 @@ use std::sync::{Arc, Mutex};
         // above a 89 target, silent at/below it.
         let a = super::analyze_source_compression(1920, 1080, 25.0, 3022.0 * 1000.0, "h264", 92.0);
         assert_eq!(a.min_crf_floor, 14);
-        assert_eq!(a.suggested_vmaf, Some(89.0));
         assert!(a.warning.is_some());
         let quiet = super::analyze_source_compression(1920, 1080, 25.0, 3022.0 * 1000.0, "h264", 88.0);
         assert_eq!(quiet.min_crf_floor, 14);
@@ -2937,7 +2845,6 @@ use std::sync::{Arc, Mutex};
         // 1080p24 @ 14000 kbps (Blu-ray) -> generous band, floor 8.
         let h = super::analyze_source_compression(1920, 1080, 24.0, 14000.0 * 1000.0, "h264", 92.0);
         assert_eq!(h.min_crf_floor, 8);
-        assert!(h.suggested_vmaf.is_none());
         assert!(h.warning.is_none());
         // Unknown bitrate falls back to the generous band.
         let z = super::analyze_source_compression(1920, 1080, 24.0, 0.0, "h264", 92.0);
@@ -3014,19 +2921,6 @@ use std::sync::{Arc, Mutex};
         // The 2160p family defaults to 102.0: same bands, shifted.
         assert_eq!(super::grain_warm_start_offset(15, 102.0, 102.0), 3.0);
         assert_eq!(super::grain_warm_start_offset(20, 103.0, 102.0), 5.0);
-    }
-
-    #[test]
-    fn combine_warm_offset_sum_and_clamp() {
-        // Single active factor keeps its full value.
-        assert_eq!(super::combine_warm_offset(2.0, 0.0), 2.0);
-        assert_eq!(super::combine_warm_offset(0.0, -4.0), 4.0);
-        assert_eq!(super::combine_warm_offset(0.0, 0.0), 0.0);
-        // Both active: the SUM (2+3=5), capped by the clamp at 4.
-        assert_eq!(super::combine_warm_offset(2.0, -3.0), 4.0);
-        // Clamp: never more than 4 CRF below the pre-offset start.
-        assert_eq!(super::combine_warm_offset(3.0, -5.0), 4.0);
-        assert_eq!(super::combine_warm_offset(2.0, -2.0), 4.0);
     }
 
     #[test]
@@ -3280,23 +3174,6 @@ use std::sync::{Arc, Mutex};
         let fd = crate::chunk_encode::frame_duration_from_frames(&frames);
         let scenes = crate::chunk_encode::detect_scenes(&frames, fd);
         assert!(!scenes.is_empty(), "expected scene boundaries but got {}", scenes.len());
-    }
-
-    #[test]
-    fn escape_lavfi_filename_escapes_brackets_and_separators() {
-        // Filenames with brackets (common in TV-rip titles) must escape [ and ].
-        let name = "Geronimo Stilton - 1x01 [WEBRip 1080p x264 AC3 ITA-ENG SUBS] Tiger.mkv";
-        assert_eq!(
-            super::escape_lavfi_filename(name),
-            "Geronimo Stilton - 1x01 \\[WEBRip 1080p x264 AC3 ITA-ENG SUBS\\] Tiger.mkv"
-        );
-        // Plain filenames pass through unchanged.
-        assert_eq!(super::escape_lavfi_filename("video.mp4"), "video.mp4");
-        // Every lavfi special character must be backslash-escaped.
-        assert_eq!(
-            super::escape_lavfi_filename(r"a:b,c;d\e[f]'g=h"),
-            r"a\:b\,c\;d\\e\[f\]\'g\=h"
-        );
     }
 
     #[test]
