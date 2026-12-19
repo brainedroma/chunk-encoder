@@ -2,6 +2,33 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v0.99.9`).
 
+## v1.0.0 (2026-12-19) — "Intersect"
+
+The quality-loop release: the closed loop now recovers its own overshoot instead of keeping the extra bits, the warm-start offsets stop double-counting once the rolling average converges, and the console/queue/report gained the observability needed to run unattended batches.
+
+### Quality loop (mainline configuration)
+- Warm-start gate: the grain/dark warm-start offsets (sum of the two factors) are applied only while the job is in warm-up (`CrfHistory.total() < 10`). After that the rolling average already carries the grained and dark winners, and re-subtracting the offsets double-counted and collapsed the start (measured: CRF 20-22 where 26-27 was enough).
+- Upward probe: a first attempt that overshoots the target by at least 3 mean points and 1.5 p5 points is re-encoded at CRF +5 (+6 on extreme overshoot) and promoted when the lighter encode still passes acceptance. This recovers the overshoot band that previously kept its extra bits; the report carries the ledger line "Upward probes: X run, Y promoted".
+- High-mean acceptance band widened to target - 4.0: when the mean already exceeds the target by 2 points, the p5 threshold relaxes to target - 4.0 (mean surplus buys the p5 deficit), so end-credits and fade-to-black frames no longer force retries.
+- Measured on Chuck 1x11 (1152 scenes, same source and cuts): 1362.8 MB (0.62x), mean 94.05 / p5 91.98, whole-file 95.11 / 91.18 — versus 1443 MB / 95.33 / 91.26 for the gate-only configuration and 1738 MB / 95.98 / 93.11 for always-on offsets.
+
+### Scene detection and analysis
+- Scene detection restored to a single full-source scdet pass: the segmented variant lost the cuts because with `-copyts` an output `-t` is an absolute pts cap (empty segments, 0 cuts). The fixed-interval fallback (12 s chunks) fires only when a long video shows 0 cuts even after the half-threshold retry.
+- Reference-clip pre-extraction parallelized up to 4 threads instead of one ffmpeg at a time.
+
+### Console, queue and report
+- Every console line is prefixed with its local wall-clock time (HH:MM:SS.mmm) behind a persisted "Timestamps" checkbox; saved logs stay plain. "Hide cmds" now also recognizes ffmpeg/ffprobe executable paths containing spaces; "Hide procs" filters the process lifecycle lines.
+- Queue items accumulate their elapsed time across resumes; the report's "Elapsed time" shows the cumulative figure for stopped-and-restarted jobs.
+- Files re-added to the queue are deduplicated by name and size instead of silently doubling the list.
+
+### Robustness
+- The whole-file check is capped at 4 threads: the subsampled libvmaf filter graph OOMs at 8.
+- Stale `.av1_vmaftmp_*` scratch folders are swept at startup.
+- Headless GUI tests fixed (epui textures delta without a rendering integration).
+
+### Cleanup
+- Dead code left by the configuration experiments removed: `combine_warm_offset`, the unused `suggested_vmaf` field and the inert lavfi/segmented-probe helpers.
+
 ## v0.99.9 (2026-12-17)
 
 A correctness release: the whole-file quality check finally measures what it claims to, the deep CRF sweep respects how compressed the source already is, and test scratch leaves the system temp.
