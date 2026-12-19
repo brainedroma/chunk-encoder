@@ -87,6 +87,18 @@ pub fn default_target_for_model(m: Option<&str>) -> Option<f64> {
     }
 }
 
+/// Slider range for the VMAF target sliders, following the model family: the 2160p
+/// variants score on a scale reaching ~110 (default 102), so their window sits higher;
+/// the legacy v0.6.1 scale saturates at 100; the v1.0.16/hdr family (default 92) gets a
+/// tighter window centred on that default so fine tuning is easier.
+pub fn slider_range_for_model(m: Option<&str>) -> (f32, f32) {
+    match m {
+        Some(name) if name.contains("_2160") => (90.0, 110.0),
+        Some(name) if name.contains("v0.6.1") => (70.0, 100.0),
+        _ => (80.0, 100.0),
+    }
+}
+
 pub fn metric_threshold(backend: MetricBackend, target: f64) -> f64 {
     match backend {
         MetricBackend::Xpsnr => vmaf_target_to_xpsnr(target),
@@ -710,5 +722,12 @@ mod tests {
         // Legacy and unknown models keep the user-saved target.
         assert_eq!(default_target_for_model(Some("version=vmaf_v0.6.1")), None);
         assert_eq!(default_target_for_model(None), None);
+        // The slider window follows the model family (default centred, legacy saturates at 100).
+        assert_eq!(slider_range_for_model(Some("version=vmaf_v1.0.16_3d0h")), (80.0, 100.0));
+        assert_eq!(slider_range_for_model(Some("version=vmaf_v1.0.16_hfr_3d0h_2160")), (90.0, 110.0));
+        assert_eq!(slider_range_for_model(Some("version=hdr_vmaf_v1.1.8_3d0h")), (80.0, 100.0));
+        assert_eq!(slider_range_for_model(Some("version=hdr_vmaf_v1.1.8_3d0h_2160")), (90.0, 110.0));
+        assert_eq!(slider_range_for_model(Some("version=vmaf_v0.6.1")), (70.0, 100.0));
+        assert_eq!(slider_range_for_model(None), (80.0, 100.0));
     }
 }

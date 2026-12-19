@@ -935,6 +935,19 @@ const GRID_GAP_MAX: f32 = 48.0;
 const MAX_GROUP_W: f32 = 1380.0;
 
 impl ChunkEncoderApp {
+    /// VMAF model of the loaded source (the auto-resolved metric decision), if any.
+    fn vmaf_model_of(&self) -> Option<&'static str> {
+        let si = self.source_info.as_ref()?;
+        let fps = if si.fps_den > 0 { si.fps_num as f64 / si.fps_den as f64 } else { 0.0 };
+        quality::auto_metric_for_source(si.height, fps).vmaf_model
+    }
+
+    /// Slider range for the VMAF target sliders: follows the model family
+    /// (`quality::slider_range_for_model`).
+    fn vmaf_slider_range(&self) -> (f32, f32) {
+        quality::slider_range_for_model(self.vmaf_model_of())
+    }
+
     /// When Auto resolves to a v1.0.16 model and the user never set the target
     /// explicitly, adopt the v1-calibrated default target instead of the v0.6.1-era value.
     fn apply_v1_default_target(&mut self) {
@@ -2650,7 +2663,11 @@ impl ChunkEncoderApp {
                                         r.add_enabled(target_on, egui::Label::new(RichText::new(format!("{:.1} dB", db)).weak()));
                                     } else {
                                         let old_tq = self.target_quality;
-                                        r.add_enabled(target_on, egui::Slider::new(&mut self.target_quality, 70.0..=110.0).fixed_decimals(1))
+                                        let (lo, hi) = self.vmaf_slider_range();
+                                        // Keep the stored target inside the model's window when
+                                        // the source (and with it the model family) changes.
+                                        self.target_quality = old_tq.clamp(lo, hi);
+                                        r.add_enabled(target_on, egui::Slider::new(&mut self.target_quality, lo..=hi).fixed_decimals(1))
                                             .on_hover_text("Quality score target to enforce per scene chunk; the encoder raises CRF until both mean and p5 worst-frame scores reach it.");
                                         if self.target_quality != old_tq { self.target_custom = true; }
                                         r.add_enabled(target_on, egui::Label::new(RichText::new(tier_label(self.target_quality)).weak()));
@@ -3289,11 +3306,14 @@ impl ChunkEncoderApp {
                 g.end_row();
                 g.horizontal(|r| label(r, "VMAF"));
                 g.horizontal(|r| {
-                    // Continuous slider in the same range as the global Target: every value
-                    // is selectable per file. The cell width follows the grid column (the
-                    // neighbouring combos set 140 px), so the row stays aligned with them.
+                    // Continuous slider in the same model-dependent window as the global
+                    // Target: every value is selectable per file. The cell width follows
+                    // the grid column (the neighbouring combos set 140 px), so the row
+                    // stays aligned with them.
+                    let (lo, hi) = self.vmaf_slider_range();
+                    vmaf_val = vmaf_val.clamp(lo, hi);
                     r.add(
-                        egui::Slider::new(&mut vmaf_val, 70.0..=110.0).fixed_decimals(1),
+                        egui::Slider::new(&mut vmaf_val, lo..=hi).fixed_decimals(1),
                     )
                     .on_hover_text("Per-file VMAF override; equal to the global value = follow global");
                 });
