@@ -430,7 +430,7 @@ pub fn run_workflow(
             .and_then(|s| serde_json::from_str(&s).ok());
         let current = crate::chunk_encode::current_job_state(input, &encoder, &preset_args, target_quality, min_bitrate_fraction, film_grain_mode, ten_bit);
         match loaded {
-            Some(l) if l.matches_job_params(&current) && !l.scenes.is_empty() => {
+            Some(l) if l.matches_analysis_key(&current) && !l.scenes.is_empty() => {
                 crate::ffmpeg::log_push(log, format!("[RESUME] scene plan recovered from state.json ({} chunks, {} frames) — skipping frame probe & scene detection", l.scenes.len(), l.n_frames));
                 Some(chunk_encode::ChunkAnalysis { n_frames: l.n_frames, duration: l.duration_s, scenes: l.scenes })
             }

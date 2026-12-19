@@ -287,6 +287,26 @@ impl JobState {
         self.to_json() == other.to_json()
     }
 
+    /// Analysis-resume key: the persisted scene plan (frame probe + scene detection) depends
+    /// only on the source file and the requested target — not on the encoder, preset, grain
+    /// or 10-bit settings, which the workers apply per chunk. A resume that keeps the source
+    /// and the target may therefore reuse the scene plan even when the encode parameters
+    /// changed (only the cached *chunks* still require the full fingerprint).
+    pub fn matches_analysis_key(&self, other: &Self) -> bool {
+        let key = |s: &JobState| {
+            let mut m = serde_json::json!({
+                "input_path": s.input_path,
+                "input_size": s.input_size,
+                "target_quality": s.target_quality,
+            });
+            if s.input_mtime != 0 {
+                m.as_object_mut().expect("json object").insert("input_mtime".into(), serde_json::json!(s.input_mtime));
+            }
+            m
+        };
+        key(self) == key(other)
+    }
+
     /// Atomically persist this state to `<wd>/state.json` (write tmp, then rename over the target).
     pub fn save(wd: &Path, state: &Self, log: Option<&crate::ffmpeg::CmdLog>) {
         let tmp = wd.join("state.json.tmp");
@@ -423,6 +443,11 @@ pub fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<
     // Single ffprobe pass: the bundled ffprobe build has no -ss/-to/-copyts, so
     // the frame probe cannot be segmented (the scdet pass below can, it runs
     // through ffmpeg).
+    // The scdet pass is a second full-source decode: run it concurrently with the frame
+    // probe so the two overlaps instead of stacking (the analysis wall time roughly
+    // halves). Both passes share the log and the cancellation flag.
+    let scdet_base = base.clone();
+    let scdet_cwd = cwd.clone();
     let ff = embed::ffprobe_path();
     let args: Vec<String> = vec![
         ff.to_string_lossy().into(),
@@ -432,132 +457,116 @@ pub fn probe_frames(input: &str, log: &crate::ffmpeg::CmdLog, cancelled: Option<
         "-show_entries".into(), "frame=pts_time,pkt_size,tags:frame_tags".into(),
         "-of".into(), "json".into(),
     ];
-    crate::ffmpeg::set_proc_label("probing source frames");
-    let (ok, stdout, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
-    let mut json = stdout;
-    let _ = ok;
-    if json.trim().is_empty() && file.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        crate::ffmpeg::set_proc_label("probing source frames (retry)");
-        let (_, retry_stdout, _) =
-            crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
-        if !retry_stdout.trim().is_empty() {
-            json = retry_stdout;
-        }
-    }
-    if json.trim().is_empty() {
-        return vec![];
-    }
-    let slots = vec![json];
-    // Stream-parse the "frames" array one entry at a time (serde walks the JSON token by token),
-    // so the full document tree is never held in memory alongside the parsed frame list.
-    // Double-Option fields tolerate ffprobe emitting `null` for absent values.
-    #[derive(serde::Deserialize)]
-    struct FrameEntry {
-        pts_time: Option<Option<String>>,
-        pkt_size: Option<Option<String>>,
-        tags: Option<Option<Tags>>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Tags {
-        #[serde(rename = "lavfi.siti.si")]
-        si: Option<Option<String>>,
-        #[serde(rename = "lavfi.siti.ti")]
-        ti: Option<Option<String>>,
-        #[serde(rename = "lavfi.scd.score")]
-        score: Option<Option<String>>,
-    }
-    #[derive(serde::Deserialize)]
-    struct FrameProbeRoot {
-        frames: Vec<FrameEntry>,
-    }
-    let mut frames = Vec::new();
-    for json in slots.iter().filter(|j| !j.trim().is_empty()) {
-        if let Ok(root) = serde_json::from_str::<FrameProbeRoot>(json) {
-            let parse_f64 = |o: Option<String>| o.as_deref().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let parse_u64 = |o: Option<String>| o.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            for f in root.frames {
-                let pts = parse_f64(f.pts_time.flatten());
-                let sz = parse_u64(f.pkt_size.flatten());
-                let (si, ti, score) = match f.tags.flatten() {
-                    Some(t) => (
-                        parse_f64(t.si.flatten()),
-                        parse_f64(t.ti.flatten()),
-                        parse_f64(t.score.flatten()),
-                    ),
-                    None => (0.0, 0.0, 0.0),
-                };
-                frames.push(FrameData { pts, size_bytes: sz, si, ti, score });
+    std::thread::scope(|scope| {
+        let scdet = scope.spawn(move || {
+            let args = scdet_args(&scdet_base, SCORE_THRESHOLD);
+            crate::ffmpeg::set_proc_label("running scene detection");
+            let (ok, _, stderr) =
+                crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&scdet_cwd));
+            (ok, stderr)
+        });
+        crate::ffmpeg::set_proc_label("probing source frames");
+        let (ok, stdout, _) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
+        let mut json = stdout;
+        let _ = ok;
+        if json.trim().is_empty() && file.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            crate::ffmpeg::set_proc_label("probing source frames (retry)");
+            let (_, retry_stdout, _) =
+                crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
+            if !retry_stdout.trim().is_empty() {
+                json = retry_stdout;
             }
         }
-    }
-    // Segment passes can repeat a boundary frame; keep one entry per pts.
-    frames.sort_by(|a, b| a.pts.total_cmp(&b.pts));
-    frames.dedup_by(|a, b| (a.pts - b.pts).abs() < 1e-4);
-    // ffprobe cannot take a filter graph in this build, so the per-frame scores above
-    // default to 0. Run one ffmpeg pass that applies scdet and merge each emitted score
-    // onto its frame by timestamp.
-    if !frames.is_empty() {
-        let (ok, stderr, n_events) = run_scdet_pass(&mut frames, input, log, cancelled, registry, SCORE_THRESHOLD);
-        if !ok {
-            crate::ffmpeg::log_push(log, format!("[SCDET] scdet pass exited abnormally; stderr tail: {}", stderr_excerpt(&stderr, 5)));
-        } else if n_events == 0 {
-            crate::ffmpeg::log_push(log, format!("[SCDET] scdet found no scene changes above threshold {:.1}; the video may lack hard cuts", SCORE_THRESHOLD));
+        let mut frames: Vec<FrameData> = Vec::new();
+        if !json.trim().is_empty() {
+            // Stream-parse the "frames" array one entry at a time (serde walks the JSON
+            // token by token) so the full document tree is never held in memory alongside
+            // the parsed frame list. Double-Option fields tolerate ffprobe emitting
+            // `null` for absent values.
+            #[derive(serde::Deserialize)]
+            struct FrameEntry {
+                pts_time: Option<Option<String>>,
+                pkt_size: Option<Option<String>>,
+                tags: Option<Option<Tags>>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Tags {
+                #[serde(rename = "lavfi.siti.si")]
+                si: Option<Option<String>>,
+                #[serde(rename = "lavfi.siti.ti")]
+                ti: Option<Option<String>>,
+                #[serde(rename = "lavfi.scd.score")]
+                score: Option<Option<String>>,
+            }
+            #[derive(serde::Deserialize)]
+            struct FrameProbeRoot {
+                frames: Vec<FrameEntry>,
+            }
+            for json in [json].iter().filter(|j| !j.trim().is_empty()) {
+                if let Ok(root) = serde_json::from_str::<FrameProbeRoot>(json) {
+                    let parse_f64 = |o: Option<String>| o.as_deref().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                    let parse_u64 = |o: Option<String>| o.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                    for f in root.frames {
+                        let pts = parse_f64(f.pts_time.flatten());
+                        let sz = parse_u64(f.pkt_size.flatten());
+                        let (si, ti, score) = match f.tags.flatten() {
+                            Some(t) => (
+                                parse_f64(t.si.flatten()),
+                                parse_f64(t.ti.flatten()),
+                                parse_f64(t.score.flatten()),
+                            ),
+                            None => (0.0, 0.0, 0.0),
+                        };
+                        frames.push(FrameData { pts, size_bytes: sz, si, ti, score });
+                    }
+                }
+            }
         }
-    }
-    frames
+        // Segment passes can repeat a boundary frame; keep one entry per pts.
+        frames.sort_by(|a, b| a.pts.total_cmp(&b.pts));
+        frames.dedup_by(|a, b| (a.pts - b.pts).abs() < 1e-4);
+        // Merge the scdet scores onto the frames (the pass ran concurrently above).
+        let (ok, stderr) = scdet.join().unwrap_or((false, String::new()));
+        if !frames.is_empty() {
+            let n_events = merge_scdet_events(&mut frames, ok, &stderr);
+            if !ok {
+                crate::ffmpeg::log_push(log, format!("[SCDET] scdet pass exited abnormally; stderr tail: {}", stderr_excerpt(&stderr, 5)));
+            } else if n_events == 0 {
+                crate::ffmpeg::log_push(log, format!("[SCDET] scdet found no scene changes above threshold {:.1}; the video may lack hard cuts", SCORE_THRESHOLD));
+            }
+        }
+        frames
+    })
 }
 
-/// Run the ffmpeg `scdet` pass at `threshold` over `input`, merging each emitted score onto its
-/// matching frame (by PTS) in place. Returns `(ok, stderr, event_count)` where `event_count` is the
-/// number of raw scene-change events the filter reported before frame alignment.
-fn run_scdet_pass(
-    frames: &mut Vec<FrameData>,
-    input: &str,
-    log: &crate::ffmpeg::CmdLog,
-    cancelled: Option<&AtomicBool>,
-    registry: Option<&crate::ffmpeg::ProcessRegistry>,
-    threshold: f64,
-) -> (bool, String, usize) {
-    let file = Path::new(input);
-    let cwd = match file.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        Some(_) | None => PathBuf::from("."),
-    };
-    let base = match file.file_name() {
-        Some(b) => b.to_string_lossy().to_string(),
-        None => String::new(),
-    };
-    if base.is_empty() {
-        return (false, String::new(), 0);
-    }
+/// Build the ffmpeg `scdet` command line for `base` at the given threshold.
+fn scdet_args(base: &str, threshold: f64) -> Vec<String> {
     let ff = embed::ffmpeg_path();
-    // Single full-source scdet pass, exactly as in the pre-segmentation build:
-    // the segmented variant (7bcdbe8) lost the scene cuts (with -copyts an output
-    // -t is an absolute pts cap, so segments decoded ~0 frames), and the cut
-    // parameters are the user's tested values — keep this path bit-identical to
-    // the build that produced the 1113-chunk cuts on Chuck 1x09.
-    let args: Vec<String> = vec![
+    vec![
         ff.to_string_lossy().into(),
         "-hide_banner".into(),
         "-v".into(), "info".into(),
-        "-i".into(), base,
+        "-i".into(), base.to_string(),
         "-vf".into(), format!("scdet=threshold={threshold}"),
         "-an".into(),
         "-f".into(), "null".into(),
         "-".into(),
-    ];
-    crate::ffmpeg::set_proc_label("running scene detection");
-    let (ok, _, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
+    ]
+}
+
+/// Parse the scdet events from the ffmpeg stderr and merge each event's score onto the
+/// matching frame (by pts) of `frames` in place. Returns the number of raw events the
+/// filter reported before frame alignment.
+fn merge_scdet_events(frames: &mut Vec<FrameData>, ok: bool, stderr: &str) -> usize {
     let mut events: Vec<(f64, f64)> = Vec::new();
     for line in stderr.lines() {
         if !line.contains("[Parsed_scdet") { continue; }
         let t = num_after(line, "lavfi.scd.time:");
         let s = num_after(line, "lavfi.scd.score:");
-        if let (Some(t), Some(s)) = (t, s) { events.push((t, s)) }
+        if let (Some(t), Some(s)) = (t, s) { events.push((t, s)); }
     }
     events.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Align each event to the nearest frame by pts and store its score (only when the pass succeeded).
     let n_events = events.len();
     if ok && !events.is_empty() {
         let pts: Vec<f64> = frames.iter().map(|fr| fr.pts).collect();
@@ -578,6 +587,43 @@ fn run_scdet_pass(
             if let Some(idx) = chosen { frames[idx].score = s; }
         }
     }
+    n_events
+}
+
+/// Run the ffmpeg `scdet` pass at `threshold` over `input`, merging each emitted score onto
+/// its matching frame (by PTS) in place. Returns `(ok, stderr, event_count)` where
+/// `event_count` is the number of raw scene-change events the filter reported before frame
+/// alignment.
+///
+/// Single full-source pass, exactly as in the pre-segmentation build: the segmented
+/// variant (7bcdbe8) lost the scene cuts (with -copyts an output -t is an absolute pts
+/// cap, so segments decoded ~0 frames), and the cut parameters are the user's tested
+/// values - keep this path bit-identical to the build that produced the 1113-chunk cuts
+/// on Chuck 1x09.
+fn run_scdet_pass(
+    frames: &mut Vec<FrameData>,
+    input: &str,
+    log: &crate::ffmpeg::CmdLog,
+    cancelled: Option<&AtomicBool>,
+    registry: Option<&crate::ffmpeg::ProcessRegistry>,
+    threshold: f64,
+) -> (bool, String, usize) {
+    let file = Path::new(input);
+    let cwd = match file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        Some(_) | None => PathBuf::from("."),
+    };
+    let base = match file.file_name() {
+        Some(b) => b.to_string_lossy().to_string(),
+        None => String::new(),
+    };
+    if base.is_empty() {
+        return (false, String::new(), 0);
+    }
+    let args = scdet_args(&base, threshold);
+    crate::ffmpeg::set_proc_label("running scene detection");
+    let (ok, _, stderr) = crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, Some(&cwd));
+    let n_events = merge_scdet_events(frames, ok, &stderr);
     (ok, stderr, n_events)
 }
 
@@ -3222,6 +3268,21 @@ use std::sync::{Arc, Mutex};
         assert_eq!(rec.grain_level, 12);
         // The fingerprint (9 job-identity fields) must survive the round-trip too.
         assert!(parsed.matches_job_params(&state), "fingerprint must round-trip");
+    }
+
+    #[test]
+    fn analysis_key_ignores_encode_params_but_tracks_target() {
+        // The scene plan depends only on the source and the target: changing encoder,
+        // preset, grain or 10-bit must not force a re-analysis (the workers apply those
+        // per chunk), while a target or source change must.
+        let a = super::current_job_state("/nowhere/src.mp4", "libsvtav1", &[], 94.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, true);
+        let b = super::current_job_state("/nowhere/src.mp4", "libsvtav1e", &["-extra".into()], 94.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Auto, false);
+        assert!(a.matches_analysis_key(&b), "encode params must not invalidate the scene plan");
+        assert!(!a.matches_job_params(&b), "the full fingerprint still differs");
+        let c = super::current_job_state("/nowhere/src.mp4", "libsvtav1", &[], 92.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, true);
+        assert!(!a.matches_analysis_key(&c), "a target change must re-run the analysis");
+        let d = super::current_job_state("/nowhere/other.mp4", "libsvtav1", &[], 94.0, crate::chunk_encode::MIN_BITRATE_FRACTION, FilmGrainMode::Off, true);
+        assert!(!a.matches_analysis_key(&d), "a source change must re-run the analysis");
     }
 
     #[test]
