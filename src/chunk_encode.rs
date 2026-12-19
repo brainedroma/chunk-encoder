@@ -2082,18 +2082,17 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         // against the active model's default target and clamped to the source's
                         // deep-sweep floor (grain_warm_start_offset / source_deep_floor).
                         let model_default = if vmaf_model.map(|m| m.contains("2160")).unwrap_or(false) { 102.0 } else { 92.0 };
-                        // The grain/dark offsets stack on top of the rolling average: once the
-                        // history has converged the average already carries grained and dark
-                        // chunks' winning CRFs, so re-subtracting the offsets double-counts and
-                        // collapses the start (Chuck 1x10: CRF 20-22 where 26-27 was enough).
-                        // Max-always-on (user rule 2026-12-19): the offset is always applied but
-                        // combined as MAX(grain, dark) instead of the sum, and clamped to 4 CRF so
-                        // the start never falls below (pre-offset crf - 4). The double-count that
-                        // made the old always-on sum collapse (Chuck 1x10: CRF 20-22 where 26-27
-                        // was enough) is bounded twice, by the max and by the clamp.
+                        // Gate-form offset (user base for the knob experiments, 2026-12-19):
+                        // the grain+dark SUM is applied only while the history is in warm-up
+                        // (total() < 10); afterwards the rolling average already carries the
+                        // grained and dark winners and re-subtracting the offsets double-counts
+                        // (Chuck 1x10 collapse: CRF 20-22 where 26-27 was enough). No clamp is
+                        // needed here: with the gate the sum never stacks on a converged average.
                         let grain_off = grain_warm_start_offset(grain, target_quality, model_default);
+                        let warm = crf_history.total() < 10;
                         let pre_warm_crf = cur_crf;
-                        cur_crf = apply_warm_start_crf(cur_crf, combine_warm_offset(grain_off, dark_off), 0.0, source_deep_floor());
+                        let off = if warm { grain_off + dark_off.abs() } else { 0.0 };
+                        cur_crf = apply_warm_start_crf(cur_crf, off, 0.0, source_deep_floor());
                         if cur_crf != pre_warm_crf {
                             crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] warm-start crf={pre_warm_crf:.1} -> {cur_crf:.1} (grain={grain}, dark={dark_off}, target={target_quality:.0})"));
                         }
