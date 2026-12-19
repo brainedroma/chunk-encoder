@@ -365,21 +365,6 @@ pub(crate) struct FolderSyncReport {
     pub(crate) probes: Vec<(PathBuf, tracks::ItemProbe)>,
 }
 
-/// Fixed ladder of per-item VMAF overrides offered by the queue row selector. The entry
-/// equal to the global target is omitted at render time ("Global" already covers it).
-pub(crate) const QUEUE_VMAF_LADDER: [f32; 11] = [80.0, 85.0, 88.0, 90.0, 92.0, 94.0, 95.0, 96.0, 97.0, 98.0, 99.0];
-
-/// Build the queue-row VMAF selector options: `(label, override_value)` pairs, the first
-/// entry being the global default. Pure so the UI and the tests share one definition.
-pub(crate) fn queue_vmaf_options(global: f32) -> Vec<(String, Option<f32>)> {
-    let mut out = vec![(format!("VMAF global ({:.0})", global), None)];
-    for v in QUEUE_VMAF_LADDER {
-        if (v - global).abs() > 0.05 {
-            out.push((format!("VMAF {:.0}", v), Some(v)));
-        }
-    }
-    out
-}
 /// Compute the output path for a queued item: under the batch output directory in a subfolder
 /// named after the source's own folder when one is set, otherwise next to the source file. The name is
 /// `<stem>.av1.<fmt>` when the ".av1" suffix is enabled or the plain name would equal the input

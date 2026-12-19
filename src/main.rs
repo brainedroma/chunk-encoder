@@ -329,7 +329,7 @@ fn load_settings() -> Option<SavedPrefs> {
             let migrated = if raw <= 2 && v.get("metric_scheme").is_none() { if raw == 0 { 0 } else { raw + 1 } } else { raw };
             migrated.min(METRIC_LABELS.len() - 1)
         },
-        target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(94.0).clamp(70.0, 110.0),
+        target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(92.0).clamp(70.0, 110.0),
         target_custom: v.get("target_custom").and_then(|x| x.as_bool()).unwrap_or(false),
         film_grain_mode: match v.get("film_grain_mode") {
             Some(m) => serde_json::from_value::<FilmGrainMode>(m.clone()).ok().unwrap_or(FilmGrainMode::Auto),
@@ -986,14 +986,14 @@ impl ChunkEncoderApp {
                     )
                 }
                 None => (
-                    0, 0, 94.0, false, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, false, true, None, String::new(), (Vec::new(), Vec::new()), 0, stereo3d::Stereo3dSetting::Auto,
+                    0, 0, 92.0, false, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, false, true, None, String::new(), (Vec::new(), Vec::new()), 0, stereo3d::Stereo3dSetting::Auto,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
                         preset_idx: crate::config::DEFAULT_PRESET_IDX,
                         workers: 0,
                         metric_idx,
-                        target_quality: 94.0,
+                        target_quality: 92.0,
                         target_custom: false,
                         film_grain_mode: FilmGrainMode::Auto,
                         film_grain_level: 8,
@@ -3247,9 +3247,11 @@ impl ChunkEncoderApp {
             }
         };
         // Per-item VMAF target lives in this popup (after Format), not on the queue row.
-        let vmaf_opts = queue_vmaf_options(self.target_quality);
-        let vmaf_cur = vmaf_opts.iter().position(|(_, v)| *v == target_ovr).unwrap_or(0);
-        let mut vmaf_sel = vmaf_cur;
+        // Per-file VMAF override: a continuous slider (same range as the global Target),
+        // initialised with the effective value. Landing exactly on the global value clears
+        // the override again (back to "follow global").
+        let vmaf_global = self.target_quality;
+        let mut vmaf_val = target_ovr.unwrap_or(vmaf_global);
         let (grain_mode, grain_level) = grain;
         ui.set_min_width(240.0);
         let mut folder_sync = folder_sync;
@@ -3287,10 +3289,13 @@ impl ChunkEncoderApp {
                 g.end_row();
                 g.horizontal(|r| label(r, "VMAF"));
                 g.horizontal(|r| {
-                    egui::ComboBox::from_id_salt("io_vmaf")
-                        .width(140.0)
-                        .wrap_mode(egui::TextWrapMode::Truncate)
-                        .show_index(r, &mut vmaf_sel, vmaf_opts.len(), |i| RichText::new(vmaf_opts[i].0.clone()));
+                    // Continuous slider in the same range as the global Target: every value
+                    // is selectable per file. The cell width follows the grid column (the
+                    // neighbouring combos set 140 px), so the row stays aligned with them.
+                    r.add(
+                        egui::Slider::new(&mut vmaf_val, 70.0..=110.0).fixed_decimals(1),
+                    )
+                    .on_hover_text("Per-file VMAF override; equal to the global value = follow global");
                 });
                 g.end_row();
                 g.horizontal(|r| label(r, "Preset"));
@@ -3333,9 +3338,12 @@ impl ChunkEncoderApp {
                 g.end_row();
             });
         let mut enc_changed = false;
-        if vmaf_sel != vmaf_cur {
+        // Persist the per-file override: any value away from the global target is stored as
+        // an override; landing back on the global value clears it (follow global again).
+        let new_ovr = if (vmaf_val - vmaf_global).abs() > 0.049 { Some(vmaf_val) } else { None };
+        if new_ovr != target_ovr {
             let mut q = self.queue.lock().unwrap();
-            if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.target_override = vmaf_opts[vmaf_sel].1; }
+            if let Some(it) = q.iter_mut().find(|x| x.input_path == path) { it.target_override = new_ovr; }
             save_queue_state(&q);
             enc_changed = true;
         }
@@ -5177,12 +5185,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_vmaf_options_and_effective_target() {
-        let opts = super::queue_vmaf_options(94.0);
-        assert_eq!(opts[0], ("VMAF global (94)".to_string(), None));
-        assert!(opts.iter().any(|(l, v)| l == "VMAF 90" && *v == Some(90.0)), "ladder entry missing");
-        // The value equal to the global target is not duplicated in the ladder.
-        assert!(!opts.iter().any(|(l, _)| l == "VMAF 94"), "global value duplicated: {:?}", opts);
+    fn effective_target_override_wins_over_global() {
         // Per-item override wins over the global setting; None follows it.
         let mut item = super::QueueItem {
             input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(), rel_subpath: None,
