@@ -8,11 +8,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::thread;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use crate::closed_loop::{adaptive_retry_step, apply_warm_start_crf, compute_upward_probe_crf, crf_to_record, grain_warm_start_offset, warm_start_crf, warm_tolerance, would_accept, CrfHistory};
 
 use crate::config;
 use crate::embed;
@@ -695,142 +695,6 @@ fn normalize(vals: &[f64]) -> Vec<f64> {
     }
 }
 
-/// Thread-safe rolling window of winning CRFs, shared across encode workers so later
-/// chunks can warm-start near the recently-observed effective compression level.
-#[derive(Default)]
-pub struct CrfHistory {
-    inner: Mutex<VecDeque<f64>>,
-    /// Total records since creation: `len()` is capped at WINDOW, so the warm-up
-    /// gate needs the cumulative count to tell "first chunks of the job" from
-    /// "converged run".
-    total: Mutex<u64>,
-}
-
-impl CrfHistory {
-    /// Maximum number of recent winning CRFs retained.
-    pub const WINDOW: usize = 6;
-
-    pub fn new() -> Self {
-        Self { inner: Mutex::new(VecDeque::new()), total: Mutex::new(0) }
-    }
-
-    /// Record a winning CRF, evicting the oldest entry beyond the window size.
-    pub fn record(&self, crf: f64) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.push_back(crf);
-        while inner.len() > Self::WINDOW {
-            inner.pop_front();
-        }
-        *self.total.lock().unwrap() += 1;
-    }
-
-    /// Number of recorded winning CRFs.
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().len()
-    }
-
-    /// Total records since creation (never capped): distinguishes the job's warm-up
-    /// phase from a converged run even though the rolling window stays at WINDOW.
-    pub fn total(&self) -> u64 {
-        *self.total.lock().unwrap()
-    }
-
-    /// Mean of the last WINDOW winning CRFs (all stored entries when fewer are present).
-    pub fn rolling_mean(&self) -> Option<f64> {
-        let inner = self.inner.lock().unwrap();
-        if inner.is_empty() {
-            return None;
-        }
-        Some(inner.iter().sum::<f64>() / inner.len() as f64)
-    }
-}
-
-/// Warm-start starting CRF for a chunk: blend the rolling mean of recent winning CRFs with
-/// this chunk's relative scene-complexity offset vs. the base CRF, then clamp to range.
-fn warm_start_crf(rolling_avg: f64, r_crf: u32, base_crf: f64) -> f64 {
-    (rolling_avg + (r_crf as f64 - base_crf)).clamp(CRF_FLOOR, CRF_CEIL)
-}
-
-/// CRF offset (points to subtract from the starting CRF) for the grain warm-start, normalised
-/// against the active model's default target (92.0 for the v1.0.16/HDR family, 102.0 for the
-/// 2160p variants) instead of the old v0.6.1-era fixed 94.0 threshold: grained chunks start
-/// closer to lossless so the closed loop burns fewer retries on noisy scenes. One extra point
-/// when the requested target exceeds the model default. Returns 0 below the activation target
-/// or for light/no grain; the caller applies the clamp to the source's deep-sweep floor.
-pub fn grain_warm_start_offset(film_grain: u32, target_quality: f64, model_default: f64) -> f64 {
-    if target_quality < model_default - 2.0 {
-        return 0.0;
-    }
-    let base = match film_grain {
-        0..=7 => return 0.0,
-        8..=11 => 2.0,
-        12..=17 => 3.0,
-        _ => 4.0,
-    };
-    let high_target_bonus = if target_quality >= model_default + 1.0 { 1.0 } else { 0.0 };
-    base + high_target_bonus
-}
-
-/// Combine the warm-start offsets (grain `grain_off` points closer to lossless, dark scene
-/// `dark_off` negative) onto the starting CRF and clamp the result to the source's dynamic
-/// deep-sweep floor: the warm-start may start closer to lossless but never below the floor
-/// the closed loop itself respects.
-pub fn apply_warm_start_crf(base_crf: f64, grain_off: f64, dark_off: f64, floor: f64) -> f64 {
-    (base_crf - grain_off + dark_off).clamp(floor, CRF_CEIL)
-}
-
-/// Ceiling of the upward probe: beyond this CRF the chunk is already compressed enough
-/// for the target, so stepping further up only buys encode time.
-const UPWARD_PROBE_CEIL: f64 = 35.0;
-
-/// Compute the upward-probe CRF for a first attempt that overshoots the target: the step
-/// scales with the excess (>= +8 with p5 >= +5 -> +6, else +5 CRF) and requires margin on
-/// the mean (+3) and the p5 (+1.5, relaxed from +3.5 in the same experiment: the +3.5
-/// p5 guard kept 287 of the 387 chunks in the 3-6 overshoot band out of probing). The
-/// mean margin is +3 (trigger-3 experiment, 2026-12-19: the +6 trigger left the whole
-/// 3-6 overshoot band - 387 chunks / 2248 MB on Chuck 1x11 - uncompressed while the
-/// +6 band alone was already probed); the earlier +6 narrowing (2026-12-18) had kept
-/// small-overshoot chunks from spending an encode for ~0.2 MB each.
-/// Returns None when there is nothing to gain (start CRF above 28, insufficient margins,
-/// or probe at/below the ceiling).
-pub fn compute_upward_probe_crf(current_crf: f64, mean: f64, p5: f64, target: f64) -> Option<(f64, i32)> {
-    if current_crf > 28.0 {
-        return None;
-    }
-    let mean_excess = mean - target;
-    let p5_excess = p5 - target;
-    if mean_excess < 3.0 || p5_excess < 1.5 {
-        return None;
-    }
-    let step = if mean_excess >= 8.0 && p5_excess >= 5.0 {
-        6.0
-    } else {
-        5.0
-    };
-    let candidate = (current_crf + step).min(UPWARD_PROBE_CEIL);
-    if candidate > current_crf {
-        Some((candidate, (candidate - current_crf) as i32))
-    } else {
-        None
-    }
-}
-
-/// CRF value recorded into the shared history after an accepted chunk. When the very first
-/// attempt already overshoots the target by more than 1.5 VMAF points, the chunk needed less
-/// compression than requested: record a nudged-up CRF (clamped to [CRF_FLOOR, CRF_CEIL], not
-/// capped at base_crf) so the rolling average — and the next chunk's warm start — can naturally
-/// climb above the base CRF. The upward step scales with the VMAF overshoot so the rolling
-/// average reaches the optimal high CRF in a few chunks instead of ~25.
-fn crf_to_record(used_crf: f64, _base_crf: f64, attempt_zero: bool, mean: f64, target_quality: f64) -> f64 {
-    let overshoot = mean - target_quality;
-    if attempt_zero && overshoot > 1.5 {
-        let step = if overshoot > 4.0 { 4.0 } else if overshoot > 2.0 { 3.0 } else { 2.0 };
-        (used_crf + step).clamp(CRF_FLOOR, CRF_CEIL)
-    } else {
-        used_crf
-    }
-}
-
 /// Load the workdir state.json for `output` and return it when its fingerprint matches the
 /// current parameters (and source). The UI uses this to label the start button "Resume" and
 /// to report how many chunks a resume would skip.
@@ -840,77 +704,6 @@ pub fn matching_state(output: &str, input: &str, encoder: &str, preset_args: &[S
     let loaded: JobState = serde_json::from_str(&text).ok()?;
     let current = current_job_state(input, encoder, preset_args, target_quality, min_bitrate_fraction, film_grain_mode, ten_bit);
     if loaded.matches_job_params(&current) { Some(loaded) } else { None }
-}
-
-/// Map the measured VMAF deficit below `target_quality` to a discrete CRF reduction step for the
-/// closed-loop retry. A small deficit (quality already met, only the bitrate floor failed) gets a
-/// surgical single-CRF nudge; larger deficits jump far enough to cover complex/high-motion scenes in
-/// one retry instead of burning through the whole budget with tiny steps.
-fn adaptive_retry_step(mean: f64, p5: f64, target_quality: f64, met_bits: bool) -> f64 {
-    let mean_gap = (target_quality - mean).max(0.0);
-    let p5_gap = (target_quality - p5).max(0.0) * 0.5;
-    let deficit = mean_gap.max(p5_gap);
-    if deficit <= 0.6 {
-        if !met_bits { 4.0 } else { 2.0 }
-    } else if deficit <= 2.5 {
-        4.0
-    } else if deficit <= 4.5 {
-        6.0
-    } else {
-        // Cap lifted 2026-12-18 (measured on Chuck 1x12-2x04): chunks whose first retry
-        // sits 2.5-4 points below target needed 2.5-3.8 attempts under the uniform -4
-        // cap; the old reason for the cap (jumping 17 -> 12 -> 8 misses the sweet spot)
-        // no longer applies because the upward probe now pulls overshoot back down.
-        8.0
-    }
-}
-
-/// Decide whether an encoded attempt meets the quality/bitrate acceptance criteria. When the mean already
-/// overshoots the target by >= 2.0 points, the worst-case p5 margin is widened so a single end-credit or
-/// fade-to-black frame does not force endless retries down to near-lossless CRF; otherwise the strict
-/// per-attempt thresholds apply.
-fn would_accept(m: f64, p: f64, met_bits: bool, attempt: usize, target_quality: f64, tol: f64, grain: u32) -> bool {
-    let p_threshold = if m >= target_quality + 2.0 {
-        // Mean surplus buys the p5 deficit (user rule 2026-12-19); band was -3.5 before.
-        target_quality - 4.0
-    } else if attempt == 0 {
-        target_quality - 0.2
-    } else {
-        target_quality
-    };
-    // Synthesized grain oscillates the 5th percentile even at full visual quality: on grained
-    // chunks whose mean already reaches the target, widen the p5 margin instead of retrying
-    // down to near-lossless CRF over random-grain noise. The trigger is "mean at target"
-    // (not target + 0.5): the mean gate already proves the chunk cleared the target, so a
-    // p5 dip below it on grained content is grain noise, not quality loss (Chuck 1x10
-    // CHUNK 325: mean 91.27 vs target 91.0, p5 89.66 — accepted at grain 15).
-    let grain_relief = if grain >= 8 && m >= target_quality {
-        1.5
-    } else if grain >= 4 && m >= target_quality - 0.2 {
-        0.75
-    } else if m >= target_quality + 1.0 && m < target_quality + 2.0 {
-        // Grain-free relief (2026-12-18): 1508 retry lines across Chuck 1x12-2x04 had
-        // mean >= target but p5 < target, and only half were grained. A mean a full
-        // point above target proves the gate cleared, so a p5 dip below it is noise
-        // on clean content too; without this the loop re-encodes to chase p5.
-        // Bounded below target+2: above that the widened -3.5 band already owns the
-        // minor-dip case and the two reliefs must not stack.
-        1.5
-    } else {
-        0.0
-    };
-    let p_threshold = p_threshold - grain_relief;
-    if attempt == 0 {
-        m >= target_quality - tol && p >= p_threshold && met_bits
-    } else {
-        m >= target_quality && p >= p_threshold && met_bits
-    }
-}
-
-/// Adaptive tolerance for the first-attempt early-exit: the VMAF scale compresses near the
-/// top end, so high targets get a tighter mean tolerance.
-pub fn warm_tolerance(target_quality: f64) -> f64 {
-    if target_quality >= 96.0 { 0.25 } else { 0.40 }
 }
 
 /// Map a target quality score (0..100) to an initial CRF. Higher quality -> lower CRF.
