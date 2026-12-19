@@ -876,10 +876,12 @@ const UPWARD_PROBE_CEIL: f64 = 35.0;
 
 /// Compute the upward-probe CRF for a first attempt that overshoots the target: the step
 /// scales with the excess (>= +8 with p5 >= +5 -> +6, else +5 CRF) and requires margin on
-/// both the mean and the p5 (+3.5). The mean margin is +3 (trigger-3 experiment, 2026-12-19:
-/// the +6 trigger left the whole 3-6 overshoot band - 387 chunks / 2248 MB on Chuck 1x11 -
-/// uncompressed while the +6 band alone was already probed); the earlier +6 narrowing
-/// (2026-12-18) had kept small-overshoot chunks from spending an encode for ~0.2 MB each.
+/// the mean (+3) and the p5 (+1.5, relaxed from +3.5 in the same experiment: the +3.5
+/// p5 guard kept 287 of the 387 chunks in the 3-6 overshoot band out of probing). The
+/// mean margin is +3 (trigger-3 experiment, 2026-12-19: the +6 trigger left the whole
+/// 3-6 overshoot band - 387 chunks / 2248 MB on Chuck 1x11 - uncompressed while the
+/// +6 band alone was already probed); the earlier +6 narrowing (2026-12-18) had kept
+/// small-overshoot chunks from spending an encode for ~0.2 MB each.
 /// Returns None when there is nothing to gain (start CRF above 28, insufficient margins,
 /// or probe at/below the ceiling).
 pub fn compute_upward_probe_crf(current_crf: f64, mean: f64, p5: f64, target: f64) -> Option<(f64, i32)> {
@@ -888,7 +890,7 @@ pub fn compute_upward_probe_crf(current_crf: f64, mean: f64, p5: f64, target: f6
     }
     let mean_excess = mean - target;
     let p5_excess = p5 - target;
-    if mean_excess < 3.0 || p5_excess < 3.5 {
+    if mean_excess < 3.0 || p5_excess < 1.5 {
         return None;
     }
     let step = if mean_excess >= 8.0 && p5_excess >= 5.0 {
@@ -960,7 +962,8 @@ fn adaptive_retry_step(mean: f64, p5: f64, target_quality: f64, met_bits: bool) 
 /// per-attempt thresholds apply.
 fn would_accept(m: f64, p: f64, met_bits: bool, attempt: usize, target_quality: f64, tol: f64, grain: u32) -> bool {
     let p_threshold = if m >= target_quality + 2.0 {
-        target_quality - 3.5
+        // Mean surplus buys the p5 deficit (user rule 2026-12-19); band was -3.5 before.
+        target_quality - 4.0
     } else if attempt == 0 {
         target_quality - 0.2
     } else {
@@ -3070,14 +3073,17 @@ use std::sync::{Arc, Mutex};
 
     #[test]
     fn upward_probe_scales_with_overshoot_and_protects_p5() {
-        // Below the mean margin (+3.2): no probe.
-        assert_eq!(super::compute_upward_probe_crf(22.0, 94.2, 93.0, 91.0), None);
+        // Mean +3.2 with p5 +2.0: both margins cleared (trigger-3, p5 +1.5) -> probe.
+        assert_eq!(super::compute_upward_probe_crf(22.0, 94.2, 93.0, 91.0), Some((27.0, 5)));
         // High mean but p5 too close to the target (+1.0 < 1.5): no probe.
         assert_eq!(super::compute_upward_probe_crf(22.0, 96.0, 92.0, 91.0), None);
-        // Narrowed trigger: +3.8 mean is below the +6 margin -> no probe.
-        assert_eq!(super::compute_upward_probe_crf(22.0, 94.8, 93.0, 91.0), None);
-        // +5.1 mean still below the narrowed +6 margin -> no probe.
-        assert_eq!(super::compute_upward_probe_crf(21.0, 96.1, 93.8, 91.0), None);
+        // p5 margin boundary: +1.4 does not probe, +1.5 does.
+        assert_eq!(super::compute_upward_probe_crf(22.0, 94.0, 92.4, 91.0), None);
+        assert_eq!(super::compute_upward_probe_crf(22.0, 94.0, 92.5, 91.0), Some((27.0, 5)));
+        // Trigger-3: +3.8 mean with +2.0 p5 -> probe (+5 CRF).
+        assert_eq!(super::compute_upward_probe_crf(22.0, 94.8, 93.0, 91.0), Some((27.0, 5)));
+        // +5.1 mean with +2.8 p5 -> probe (+5 CRF).
+        assert_eq!(super::compute_upward_probe_crf(21.0, 96.1, 93.8, 91.0), Some((26.0, 5)));
         // Boundary: +6.0 mean, +3.5 p5 -> +5 CRF.
         assert_eq!(super::compute_upward_probe_crf(22.0, 97.0, 94.5, 91.0), Some((27.0, 5)));
         // Trigger-3 boundary: +3.0 mean with +3.5 p5 probes (+5 CRF).
@@ -3189,10 +3195,10 @@ use std::sync::{Arc, Mutex};
         // Mean well above the target with only a minor p5 dip: accepted on both attempt 0 and retries.
         assert!(super::would_accept(97.74, 90.90, true, 0, target, 1.0, 0));
         assert!(super::would_accept(97.74, 90.90, true, 3, target, 1.0, 0));
-        // A p5 dipping to exactly target - 3.5 is the widened acceptance boundary: still accepted.
-        assert!(super::would_accept(97.74, 90.5, true, 0, target, 1.0, 0));
-        // A p5 dipping below target - 3.5 is rejected even when the mean is high.
-        assert!(!super::would_accept(97.74, 90.0, true, 0, target, 1.0, 0));
+        // A p5 dipping to exactly target - 4 is the widened acceptance boundary: still accepted.
+        assert!(super::would_accept(97.74, 90.0, true, 0, target, 1.0, 0));
+        // A p5 dipping below target - 4 is rejected even when the mean is high.
+        assert!(!super::would_accept(97.74, 89.9, true, 0, target, 1.0, 0));
         // Low-mean chunks keep the strict thresholds (attempt 0: -0.2, retries: 0).
         assert!(!super::would_accept(93.5, 93.5, true, 0, target, 1.0, 0));
         assert!(!super::would_accept(93.5, 93.5, true, 3, target, 1.0, 0));
