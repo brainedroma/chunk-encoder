@@ -130,8 +130,10 @@ chunk-encoder --cli --dry-run -i ./movies                          # probe & pla
 chunk-encoder --cli --resume --no-skip-existing
 ```
 
-Run `chunk-encoder --cli -h` for the full option list (`--format`, `--metric`, `--floor`,
-`--workers`, `--film-grain`, `--10bit/--8bit`, `--stereo-3d`, `--bd-playlist`, `--audio`, …). Defaults are
+Run `chunk-encoder --cli -h` for the full option list (`--format`, `--encoder`, `--preset`,
+`--target`, `--metric`, `--floor`, `--seek-lookback`, `--workers`, `--film-grain`,
+`--10bit/--8bit`, `--stereo-3d`, `--bd-playlist`, `--langs`, `--audio`, `--no-chapters`,
+`--no-attachments`, `--no-av1-suffix`, `--no-skip-existing`, …). Defaults are
 read from `settings.json` next to the executable; the queue persists in `queue_state.json` for
 `--resume`. Exit codes: `0` = all successful, `1` = error or cancellation; panics append to
 `crash.log` next to the executable, so headless crashes stay diagnosable.

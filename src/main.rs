@@ -4530,7 +4530,8 @@ Options:
   --format <original|mp4|mkv|webm|m4v>  Output container (default: original = keep source extension)
   --encoder <libsvtav1|libaom-av1|av1_nvenc|av1_qsv>   Encoder (default: from settings.json)
    --preset <0..7|Slow|Quality|Balanced|Balanced+|Medium|Fast|Very Fast|Ultra Fast>  Encoder speed tier (default: Balanced+ = 3)
-  --target <FLOAT>         Target quality, 70.0-99.0 (default: from settings.json)
+  --target <FLOAT>         Target quality, 70.0-110.0 (default: from settings.json;
+                           the useful window follows the VMAF model family)
   --metric <auto|vmaf|xpsnr|ssim>  Quality metric (default: from settings.json)
    --floor <PCT>            Minimum bitrate floor percent (enables floor; default: from settings.json)
    --seek-lookback <S>      Seconds to look back before a chunk's start when extracting references (default: 10)
