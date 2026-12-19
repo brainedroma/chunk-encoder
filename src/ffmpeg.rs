@@ -151,16 +151,30 @@ pub fn save_job_log(log: &CmdLog, output_path: &str) {
 /// path as first token followed by arguments), as logged by `run_cmd_cancelled`. Status lines
 /// such as `[CHUNK ...]`, `[CONCAT]`, warnings and errors start with their tag instead.
 pub fn is_ffmpeg_command_line(msg: &str) -> bool {
-    match msg.split_whitespace().next() {
-        Some(first) => {
-            // First token must be the executable itself (basename), e.g.
-            // C:\...\chunk_encoder\ffmpeg.exe or /usr/bin/ffmpeg.
-            let base = first.rsplit(['/', '\\']).next().unwrap_or(first).to_lowercase();
-            let stem = base.strip_suffix(".exe").unwrap_or(&base);
-            stem == "ffmpeg" || stem == "ffprobe" || stem == "vmaf"
+    let toks: Vec<&str> = msg.split_whitespace().collect();
+    let is_exe = |t: &str| {
+        let base = t.rsplit(['/', '\\']).next().unwrap_or(t).to_lowercase();
+        let stem = base.strip_suffix(".exe").unwrap_or(&base);
+        stem == "ffmpeg" || stem == "ffprobe" || stem == "vmaf"
+    };
+    match toks.first() {
+        // Bare invocation: "ffmpeg -hide_banner ..." (executable basename, then an argument).
+        Some(first) if is_exe(first) && !first.contains('/') && !first.contains('\\') => {
+            return toks.get(1).map(|t| t.starts_with('-')).unwrap_or(false);
         }
-        None => false,
+        // Executable as first token with a path (no spaces in the path).
+        Some(first) if is_exe(first) => return true,
+        _ => {}
     }
+    // Paths WITH spaces: the executable basename lands on a later token
+    // (e.g. ".../chunk-encoder-v0.99.5-linux (copy 1)/bin/ffprobe ..."). Accept it when it
+    // is a path token and no argument dash precedes it, so status lines that merely mention
+    // ffmpeg in prose stay unhidden.
+    for (i, t) in toks.iter().enumerate().take(8) {
+        if i == 0 || !t.contains('/') { continue; }
+        if is_exe(t) && toks[..i].iter().all(|p| !p.starts_with('-')) { return true; }
+    }
+    false
 }
 
 /// Live progress state shared between the encode worker thread(s) and the GUI.

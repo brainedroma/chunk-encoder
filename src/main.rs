@@ -6523,6 +6523,18 @@ mod tests {
         assert!(!crate::ffmpeg::is_ffmpeg_command_line(
             "[PHASE] Pre-extracting 120 reference chunks in a single pass..."
         ));
+        // Executable paths WITH spaces: the basename lands on a later token (user folder
+        // "chunk-encoder-v0.99.5-linux (copy 1)"), and Hide cmds must still catch them.
+        assert!(crate::ffmpeg::is_ffmpeg_command_line(
+            "/home/u/Downloads/chunk-encoder-v0.99.5-linux (copy 1)/bin/ffprobe -v error -i in.mkv"
+        ));
+        assert!(crate::ffmpeg::is_ffmpeg_command_line(
+            "/home/u/My Downloads/ffprobe -v error -i in.mkv"
+        ));
+        // Prose that mentions a bare ffmpeg token (no path separator) stays visible.
+        assert!(!crate::ffmpeg::is_ffmpeg_command_line(
+            "[SETUP] fell back to ffmpeg -v info after the probe"
+        ));
     }
 
     #[test]
