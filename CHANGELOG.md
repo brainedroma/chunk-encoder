@@ -15,11 +15,15 @@ The quality-loop release: the closed loop now recovers its own overshoot instead
 ### Scene detection and analysis
 - Scene detection restored to a single full-source scdet pass: the segmented variant lost the cuts because with `-copyts` an output `-t` is an absolute pts cap (empty segments, 0 cuts). The fixed-interval fallback (12 s chunks) fires only when a long video shows 0 cuts even after the half-threshold retry.
 - Reference-clip pre-extraction parallelized up to 4 threads instead of one ffmpeg at a time.
+- The frame probe and the scdet pass now run as two concurrent processes instead of back-to-back: both are independent full-source decodes, so the pre-analysis of a full episode finishes noticeably sooner.
+- Resume is keyed by source and target: a restarted job reuses the persisted scene plan even when the encoder, preset, grain or 10-bit settings changed (the workers apply those per chunk anyway); only a source or target change re-runs the analysis.
 
 ### Console, queue and report
 - Every console line is prefixed with its local wall-clock time (HH:MM:SS.mmm) behind a persisted "Timestamps" checkbox; saved logs stay plain. "Hide cmds" now also recognizes ffmpeg/ffprobe executable paths containing spaces; "Hide procs" filters the process lifecycle lines.
 - Queue items accumulate their elapsed time across resumes; the report's "Elapsed time" shows the cumulative figure for stopped-and-restarted jobs.
 - Files re-added to the queue are deduplicated by name and size instead of silently doubling the list.
+- The report's first line carries the generating version (`=== ChunkEncoder <version> Report ===`), so numbers from different builds can be told apart at a glance.
+- The ETA uses a sliding window of the last 50 chunk durations: the median of the window blended with the overall mean, so one slow chunk no longer skews the remaining-time estimate. The queue ETA applies the same method to file durations.
 
 ### Robustness
 - The whole-file check is capped at 4 threads: the subsampled libvmaf filter graph OOMs at 8.
@@ -27,6 +31,7 @@ The quality-loop release: the closed loop now recovers its own overshoot instead
 - Headless GUI tests fixed (epui textures delta without a rendering integration).
 
 ### Cleanup
+- Internal reorganisation: the queue model and its persistence moved to `queue.rs`, the closed-loop quality rules (warm-start, probe, retry, acceptance) moved to `closed_loop.rs` — pure moves, no behaviour change.
 - Dead code left by the configuration experiments removed: `combine_warm_offset`, the unused `suggested_vmaf` field and the inert lavfi/segmented-probe helpers.
 
 ## v0.99.9 (2026-12-17)
