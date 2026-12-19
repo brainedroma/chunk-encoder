@@ -6,7 +6,7 @@ use crate::analyze::DistributionSummary;
 
 pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io::Result<()> {
     let mut s = String::new();
-    s.push_str("=== ChunkEncoder Report ===\n");
+    s.push_str(&format!("=== ChunkEncoder {} Report ===\n", env!("CARGO_PKG_VERSION")));
     s.push_str(&format!("Generated: {}\n", format_utc_timestamp()));
     s.push_str("--- Input ---\n");
     s.push_str(&format!("  Path: {}\n", result.input));
