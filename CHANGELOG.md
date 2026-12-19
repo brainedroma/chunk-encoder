@@ -25,6 +25,20 @@ The quality-loop release: the closed loop now recovers its own overshoot instead
 - The report's first line carries the generating version (`=== ChunkEncoder <version> Report ===`), so numbers from different builds can be told apart at a glance.
 - The ETA uses a sliding window of the last 50 chunk durations: the median of the window blended with the overall mean, so one slow chunk no longer skews the remaining-time estimate. The queue ETA applies the same method to file durations.
 
+### Target and per-file controls
+- The per-file VMAF override in the Options popup is a continuous slider with the same
+  model-dependent window as the global Target, replacing the fixed 11-step ladder: any value
+  is selectable per file, and dragging exactly onto the global value clears the override
+  (back to "follow global"). The ladder (`QUEUE_VMAF_LADDER` / `queue_vmaf_options`) is
+  removed.
+- The code default without `settings.json` is 92 — the v1.0.16 model default — instead of the
+  old 94: loading a source no longer silently moves the target for users who never touched
+  it.
+- Both target sliders follow the model family: 90-110 for the 2160p variants (their score
+  scale reaches ~110, default 102), 70-100 for the legacy v0.6.1 (saturates at 100), 80-100
+  otherwise (default 92 centred). A stored target outside the window is clamped when the
+  source changes.
+
 ### Robustness
 - The whole-file check is capped at 4 threads: the subsampled libvmaf filter graph OOMs at 8.
 - Stale `.av1_vmaftmp_*` scratch folders are swept at startup.
@@ -33,25 +47,6 @@ The quality-loop release: the closed loop now recovers its own overshoot instead
 ### Cleanup
 - Internal reorganisation: the queue model and its persistence moved to `queue.rs`, the closed-loop quality rules (warm-start, probe, retry, acceptance) moved to `closed_loop.rs` — pure moves, no behaviour change.
 - Dead code left by the configuration experiments removed: `combine_warm_offset`, the unused `suggested_vmaf` field and the inert lavfi/segmented-probe helpers.
-
-## v1.0.1 (unreleased)
-
-Post-release target and per-file control fixes from the same evening, verified on the
-Chuck queue batch.
-
-### Target and per-file VMAF controls
-- The per-file VMAF override in the Options popup is now a continuous slider with the same
-  model-dependent window as the global Target, instead of the fixed 11-step ladder: any
-  value is selectable per file, and dragging exactly onto the global value clears the
-  override (back to "follow global"). The ladder (`QUEUE_VMAF_LADDER` /
-  `queue_vmaf_options`) is removed.
-- The code default without `settings.json` is now 92 — the v1.0.16 model default — instead
-  of the old 94: loading a source no longer silently moves the target for users who never
-  touched it.
-- Both target sliders follow the model family: 90-110 for the 2160p variants (their score
-  scale reaches ~110, default 102), 70-100 for the legacy v0.6.1 (saturates at 100), 80-100
-  otherwise (default 92 centred). A stored target outside the window is clamped when the
-  source changes.
 
 ## v0.99.9 (2026-12-17)
 
