@@ -172,7 +172,7 @@ See `vendor/README.md` for decoder resolution order and licenses.
 
 | Path | Contents |
 |---|---|
-| `src/` | Rust sources: `main.rs` (GUI + CLI), `engine.rs` (workflow orchestration), `chunk_encode.rs` (closed-loop chunk pipeline), `tracks.rs` (stream &amp; sidecar probing), `bluray.rs` (BDMV/MPLS), `mvc.rs` / `stereo3d.rs` (3D), `ffmpeg.rs`, `quality.rs`, `analyze.rs`, `report.rs`, … |
+| `src/` | Rust sources: `main.rs` (GUI + CLI), `engine.rs` (workflow orchestration), `chunk_encode.rs` (chunk pipeline: probe, encode, join), `closed_loop.rs` (warm-start, upward probe, retry and acceptance rules), `queue.rs` (queue model + `queue_state.json` persistence), `tracks.rs` (stream &amp; sidecar probing), `bluray.rs` (BDMV/MPLS), `mvc.rs` / `stereo3d.rs` (3D), `external_audio.rs`, `subtitles.rs`, `disk.rs`, `ffmpeg.rs`, `quality.rs`, `analyze.rs`, `report.rs`, … |
 | `assets/` | Images and generated docs: icon, screenshots (regenerate with `CHUNKENCODER_SHOT=main` / `CHUNKENCODER_SHOT=queue`), manual charts (`bench_charts.py`) and manual PDFs (`make_manual.py`) |
 | `vendor/` | Bundled runtime binaries (FFmpeg, Netflix VMAF CLI + model JSONs), the JM decoder builder and the bundled licenses (see `vendor/README.md`) |
 | `make_manual.py` | Generates the versioned PDF manuals (IT + EN) |
