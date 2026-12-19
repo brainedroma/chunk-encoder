@@ -859,6 +859,22 @@ pub fn apply_warm_start_crf(base_crf: f64, grain_off: f64, dark_off: f64, floor:
     (base_crf - grain_off + dark_off).clamp(floor, CRF_CEIL)
 }
 
+/// Combine the grain and dark warm-start offsets (user rule 2026-12-19):
+/// a single active factor keeps its full value; both active combine as the
+/// LARGER one (max, not the sum), then the result is clamped to 4 CRF so the
+/// start never drops more than 4 below the pre-offset CRF. The clamp bounds
+/// the double-count against the rolling average that caused the old always-on
+/// sum to collapse (Chuck 1x10: CRF 20-22 where 26-27 was enough).
+pub fn combine_warm_offset(grain_off: f64, dark_off: f64) -> f64 {
+    let dark_mag = dark_off.abs();
+    let off = if grain_off > 0.0 && dark_mag > 0.0 {
+        grain_off.max(dark_mag)
+    } else {
+        grain_off + dark_mag
+    };
+    off.min(4.0)
+}
+
 /// Ceiling of the upward probe: beyond this CRF the chunk is already compressed enough
 /// for the target, so stepping further up only buys encode time.
 const UPWARD_PROBE_CEIL: f64 = 35.0;
@@ -2070,13 +2086,14 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         // history has converged the average already carries grained and dark
                         // chunks' winning CRFs, so re-subtracting the offsets double-counts and
                         // collapses the start (Chuck 1x10: CRF 20-22 where 26-27 was enough).
-                        // Apply the offsets during warm-up only.
-                        let warm = crf_history.total() < 10;
-                        let grain_off = if warm { grain_warm_start_offset(grain, target_quality, model_default) } else { 0.0 };
-                        let dark_off_eff = if warm { dark_off } else { 0.0 };
-                        // Both offsets go through one clamp to the source's deep-sweep floor.
+                        // Max-always-on (user rule 2026-12-19): the offset is always applied but
+                        // combined as MAX(grain, dark) instead of the sum, and clamped to 4 CRF so
+                        // the start never falls below (pre-offset crf - 4). The double-count that
+                        // made the old always-on sum collapse (Chuck 1x10: CRF 20-22 where 26-27
+                        // was enough) is bounded twice, by the max and by the clamp.
+                        let grain_off = grain_warm_start_offset(grain, target_quality, model_default);
                         let pre_warm_crf = cur_crf;
-                        cur_crf = apply_warm_start_crf(cur_crf, grain_off, dark_off_eff, source_deep_floor());
+                        cur_crf = apply_warm_start_crf(cur_crf, combine_warm_offset(grain_off, dark_off), 0.0, source_deep_floor());
                         if cur_crf != pre_warm_crf {
                             crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] warm-start crf={pre_warm_crf:.1} -> {cur_crf:.1} (grain={grain}, dark={dark_off}, target={target_quality:.0})"));
                         }
@@ -2998,6 +3015,19 @@ use std::sync::{Arc, Mutex};
         // The 2160p family defaults to 102.0: same bands, shifted.
         assert_eq!(super::grain_warm_start_offset(15, 102.0, 102.0), 3.0);
         assert_eq!(super::grain_warm_start_offset(20, 103.0, 102.0), 5.0);
+    }
+
+    #[test]
+    fn combine_warm_offset_max_and_clamp() {
+        // Single active factor keeps its full value.
+        assert_eq!(super::combine_warm_offset(2.0, 0.0), 2.0);
+        assert_eq!(super::combine_warm_offset(0.0, -4.0), 4.0);
+        assert_eq!(super::combine_warm_offset(0.0, 0.0), 0.0);
+        // Both active: the larger one, NOT the sum (sum would be 5).
+        assert_eq!(super::combine_warm_offset(2.0, -3.0), 3.0);
+        // Clamp: never more than 4 CRF below the pre-offset start.
+        assert_eq!(super::combine_warm_offset(3.0, -5.0), 4.0);
+        assert_eq!(super::combine_warm_offset(2.0, -4.0), 4.0);
     }
 
     #[test]
