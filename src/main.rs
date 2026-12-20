@@ -4957,10 +4957,21 @@ fn run_cli(args: &[String]) -> i32 {
         *app.queue.lock().unwrap() = Vec::new();
         app.persist_queue();
     }
+    // A relative -o breaks the VMAF verify step: the measurement subprocess runs with the
+    // scratch directory as cwd, so a relative chunk path no longer resolves. Anchor the
+    // output (single file or batch dir) to the current directory up front.
+    let abs_output = |p: &str| -> PathBuf {
+        let pb = PathBuf::from(p);
+        if pb.is_absolute() {
+            pb
+        } else {
+            std::env::current_dir().map(|c| c.join(pb.clone())).unwrap_or(pb)
+        }
+    };
     if expanded.len() == 1 && opts.output.is_some() {
         // Single file + explicit output → encode to exactly that path.
         let (input, _) = &expanded[0];
-        let output = PathBuf::from(opts.output.as_ref().unwrap());
+        let output = abs_output(opts.output.as_ref().unwrap());
         if let Some(parent) = output.parent() {
             std::fs::create_dir_all(parent).ok();
         }
@@ -4977,7 +4988,7 @@ fn run_cli(args: &[String]) -> i32 {
         app.persist_queue();
     } else {
         if let Some(out) = &opts.output {
-            app.batch_output_dir = Some(PathBuf::from(out));
+            app.batch_output_dir = Some(abs_output(out));
         }
         app.append_to_queue(&expanded.iter().map(|(p, r)| (p.clone(), r.clone())).collect::<Vec<_>>());
     }

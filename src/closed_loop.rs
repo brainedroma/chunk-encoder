@@ -148,7 +148,13 @@ pub(crate) fn crf_to_record(used_crf: f64, _base_crf: f64, attempt_zero: bool, m
 /// one retry instead of burning through the whole budget with tiny steps.
 pub(crate) fn adaptive_retry_step(mean: f64, p5: f64, target_quality: f64, met_bits: bool) -> f64 {
     let mean_gap = (target_quality - mean).max(0.0);
-    let p5_gap = (target_quality - p5).max(0.0) * 0.5;
+    // p5-only failure (mean already at target): the p5 gap IS the whole deficit, so weight
+    // it fully. Halving it kept the step at 4-6 and made stubborn grained chunks burn
+    // 3-6 attempts each (Chuck 2x12 overnight: 1408 extra attempts, p5 81-88 vs target 91
+    // with mean >= 91; each chunk only converged once the mean surplus opened the wider
+    // p5 band several CRF steps later).
+    let p5_weight = if mean >= target_quality { 1.0 } else { 0.5 };
+    let p5_gap = (target_quality - p5).max(0.0) * p5_weight;
     let deficit = mean_gap.max(p5_gap);
     if deficit <= 0.6 {
         if !met_bits { 4.0 } else { 2.0 }

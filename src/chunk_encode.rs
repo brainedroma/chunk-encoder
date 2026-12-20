@@ -2881,6 +2881,11 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::adaptive_retry_step(91.0, 91.0, 96.0, true), 8.0);
         // Boundary: deficit 2.5 -> 4.0.
         assert_eq!(super::adaptive_retry_step(93.5, 93.5, 96.0, true), 4.0);
+        // p5-only failure with mean at target: the full p5 gap drives the step
+        // (2026-12-20, Chuck 2x12 soak): p5 85 vs target 91 with mean 93 -> deficit 6 -> 8.0.
+        assert_eq!(super::adaptive_retry_step(93.0, 85.0, 91.0, true), 8.0);
+        // Small p5-only gap stays surgical.
+        assert_eq!(super::adaptive_retry_step(92.0, 90.0, 91.0, true), 4.0);
     }
 
     #[test]
