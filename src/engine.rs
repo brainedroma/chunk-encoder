@@ -59,6 +59,9 @@ pub struct EngineResult {
     pub final_denoised: Option<(f64, f64)>,
     /// Explanatory note when the whole-file check reads far below the per-chunk ledger.
     pub final_note: Option<String>,
+    /// Reason the final whole-file check failed at process level (glibc/ENOMEM fatal,
+    /// kill): rendered in the report as FAILED so a dead check never passes unnoticed.
+    pub final_check_err: Option<String>,
     /// Plain (no denoise) score measured on the same windows as the grain-matched check.
     pub final_win_plain: Option<(f64, f64)>,
     /// Human-readable description of the windows the grain-matched check measured.
@@ -141,6 +144,7 @@ pub fn run_workflow(
                     final_drops: None,
                     final_denoised: None,
                     final_note: None,
+                    final_check_err: None,
                     final_win_plain: None,
                     final_win_desc: None,
                     chunks: vec![],
@@ -347,6 +351,7 @@ pub fn run_workflow(
             final_drops: None,
             final_denoised: None,
             final_note: None,
+            final_check_err: None,
             final_win_plain: None,
             final_win_desc: None,
             chunks: vec![],
@@ -567,6 +572,7 @@ pub fn run_workflow(
     let mut final_drops: Option<crate::quality::DropStats> = None;
     let mut final_denoised: Option<(f64, f64)> = None;
     let mut final_note: Option<String> = None;
+    let mut final_check_err: Option<String> = None;
     let mut final_win_plain: Option<(f64, f64)> = None;
     let mut final_win_desc: Option<String> = None;
     if success && matches!(backend, crate::quality::MetricBackend::VmaF) {
@@ -601,7 +607,7 @@ pub fn run_workflow(
         }
         let _ = std::fs::create_dir_all(&vmaftmp);
         crate::ffmpeg::log_push(log, "[CHECK] Whole-file sanity on every 2nd frame (join alignment; the per-chunk ledger remains the quality gate)".to_string());
-        match crate::quality::verify_chunk_with_drops(
+        let mut check_res = crate::quality::verify_chunk_with_drops(
             output,
             &video_input,
             backend,
@@ -622,7 +628,19 @@ pub fn run_workflow(
             // already measured every frame of every chunk — halving the frames halves
             // the decode+libvmaf cost of the phase the user waits on longest.
             2,
-        ) {
+        );
+        // A process-level failure (glibc/ENOMEM fatal, kill) must not vanish:
+        // retry once at 2 threads (the 4-thread cap was an ENOMEM experiment), and if
+        // it still fails record the reason so the report shows FAILED instead of silence.
+        if check_res.is_err() && !cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            crate::ffmpeg::log_push(log,
+                "[VMAF] whole-file check failed; retrying once with 2 threads".to_string());
+            check_res = crate::quality::verify_chunk_with_drops(
+                output, &video_input, backend, ten_bit, log, cancelled, registry,
+                vmaftmp.as_path(), 2, vmaf_model, &hdr.vmaf_color_flags(), fps, true, 2,
+            );
+        }
+        match check_res {
             Ok((s, drops)) => {
                 let (low_frac, run_count) = (drops.low_frac, drops.runs.len());
                 final_check = Some((s.mean, s.p5));
@@ -650,7 +668,10 @@ pub fn run_workflow(
                     final_note = Some(note);
                 }
             }
-            Err(e) => crate::ffmpeg::log_warning(log, format!("[VMAF] final whole-file check failed: {e}")),
+            Err(e) => {
+                final_check_err = Some(e.to_string());
+                crate::ffmpeg::log_warning(log, format!("[VMAF] final whole-file check failed: {e}"));
+            }
         }
         // Grain-matched diagnostic: when the plain p5 looks bad, measure ONLY the drop
         // regions (or a centered slice when none were recorded) with a light denoise on
@@ -816,6 +837,7 @@ pub fn run_workflow(
         final_drops,
         final_denoised,
         final_note,
+        final_check_err,
         final_win_plain,
         final_win_desc,
         chunks,

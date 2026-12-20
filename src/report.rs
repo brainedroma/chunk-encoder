@@ -146,6 +146,10 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
                 "  Final whole-file check: mean={:.2} p5={:.2} (same model as the chunks)\n",
                 mean, p5
             ));
+        } else if let Some(err) = &result.final_check_err {
+            // A process-level failure (glibc/ENOMEM fatal, kill) of the whole-file check
+            // must be visible in the report, not only in the log (Chuck 2x19, 20/12).
+            s.push_str(&format!("  Final whole-file check: FAILED ({err})\n"));
         }
         if let Some(d) = &result.final_drops
             && !d.runs.is_empty()
@@ -300,6 +304,7 @@ mod tests {
                 "whole-file p5 36.19 reads well below the per-chunk ledger p5 93.76: isolated dark frames where the synthesized film grain mismatches the source dominate the whole-file percentiles; the per-chunk ledger stays the quality gate"
                     .into(),
             ),
+            final_check_err: None,
             chunks: vec![
                 crate::chunk_encode::ChunkOutcome {
                     file_size: 5_000_000,
@@ -387,5 +392,24 @@ mod tests {
     #[test]
     fn report_utc_timestamp_formats_real_year() {
         assert_eq!(format_utc_timestamp_from_secs(1796590000), "2026-12-06 20:46:40 UTC");
+    }
+
+    #[test]
+    fn report_marks_failed_whole_file_check() {
+        let mut result = sample_result();
+        result.final_check = None;
+        result.final_drops = None;
+        result.final_note = None;
+        result.final_check_err = Some("Fatal glibc error: pthread_mutex_lock".into());
+        let dir = std::env::temp_dir().join(format!("kilo_av1_report_fail_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample_report_fail.txt");
+        generate_report(&result, &path).expect("generate_report failed");
+        let content = std::fs::read_to_string(&path).expect("could not read report");
+        assert!(
+            content.contains("Final whole-file check: FAILED (Fatal glibc error: pthread_mutex_lock)"),
+            "missing FAILED whole-file check line"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
