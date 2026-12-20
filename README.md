@@ -55,7 +55,7 @@ With the **Auto** metric the model is picked from the probed source:
 
 | Source type | Metric | model | Default target |
 |---|---|---|---|
-| SD — 480p and below (< 576 lines) | XPSNR | — (dB scale) | intent 94 → 36.1 dB (converted) |
+| SD — 480p and below (< 576 lines) | XPSNR | — (dB scale) | intent 92 → 35.7 dB (converted) |
 | HD — 720p/1080p, ≤ 55 fps | VMAF | `vmaf_v1.0.16_3d0h` | 92 (scale to 100) |
 | HD — 720p/1080p, > 55 fps | VMAF | `vmaf_v1.0.16_hfr_3d0h` | 92 (scale to 100) |
 | UHD — 2160p, ≤ 55 fps | VMAF | `vmaf_v1.0.16_3d0h_2160` | 102 (scale to 110) |
