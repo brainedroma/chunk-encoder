@@ -146,7 +146,7 @@ jobs:
           set -euo pipefail
           url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${FFMPEG_RELEASE_TAG}/${FFMPEG_ASSET_LINUX}"
           case "$url" in https://*) ;; *) echo "non-https ffmpeg url: $url" >&2; exit 1 ;; esac
-          curl -sSL -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$url"
+          curl -sSL --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$url"
           mkdir -p "$RUNNER_TEMP/ff"
           tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ff"
           cp "$(find "$RUNNER_TEMP/ff" -maxdepth 3 -type f -name ffmpeg | head -1)" vendor/ffmpeg
@@ -276,7 +276,7 @@ jobs:
           url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${FFMPEG_RELEASE_TAG}/${FFMPEG_ASSET_LINUX}"
           case "$url" in https://*) ;; *) echo "non-https ffmpeg url: $url" >&2; exit 1 ;; esac
           echo "Downloading $url"
-          curl -sSL -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$url"
+          curl -sSL --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$url"
           mkdir -p "$RUNNER_TEMP/ff"
           tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ff"
           ff=$(find "$RUNNER_TEMP/ff" -maxdepth 3 -type f -name ffmpeg | head -1)
