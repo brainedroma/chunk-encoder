@@ -1641,9 +1641,9 @@ fn percentile_25(vals: &[f64]) -> f64 {
     }.max(1);
     // The worker pool is NOT capped by memory any more: WORKER_GIB (3 GiB per worker)
     // proved over-conservative — on an 8 GB VM it shrank the pool from 3 to 2 workers
-    // while the encode phase used well under that. The job-level [MEM] sampler
-    // (engine.rs, Linux, validation build) reports real RAM/swap so this can be
-    // re-decided with data instead of a constant.
+    // while the encode phase used well under that. The job-level [MEM] sampler that
+    // collected RAM/swap in the validation build (engine.rs, Linux) is removed for the
+    // release; the decision can be re-taken from log data if a machine needs it.
     let threads = cpu_workers.max(1);
     // Per-worker thread budget: never oversubscribe physical cores across the parallel workers.
     let phys_cores = physical_core_count();
