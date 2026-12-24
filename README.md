@@ -46,6 +46,29 @@ the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.
 | 🖥️ **GUI + headless CLI** | Same engine everywhere: batch queue with resume &amp; instant restart, `--dry-run` planning, per-item quality overrides, full automation via flags. |
 | 📦 **Self-contained** | Every release ships a custom static FFmpeg (SVT-AV1, libvmaf, libbluray…) and the JM MVC reference decoder. One zip — nothing to install. |
 
+## Real-World benchmarks (v1.1.0)
+
+| Content | Length | Source → output | Ratio | VMAF mean / p5 (chunks) | Whole-file mean / p5 | Wall time |
+|---|---|---|---|---|---|---|
+| TV episode, broadcast slot | 41.5 min | 1378 → 650 MB | 0.47x | 93.6 / 91.1 | 93.6 / 89.4 | 93 min |
+| TV episode, broadcast slot | 41.3 min | 1442 → 639 MB | 0.44x | 93.1 / 90.9 | 93.1 / 89.4 | 106 min |
+| TV episode, broadcast slot | 41.3 min | 1265 → 659 MB | 0.52x | 92.7 / 90.9 | 92.7 / 89.2 | 116 min |
+| Feature film, dark + grain-heavy | 109.2 min | 6419 → 2271 MB | 0.35x | 93.8 / 90.8 | 93.7 / 88.3 | ~240 min |
+
+Sources are pre-encoded HEVC rips (~8 Mbps average); target 91, libsvtav1 Balanced+ 10-bit, film grain auto; all runs on an 8 GB VM with 11 threads (3 workers).
+Whole-file p5 reading below 91 on dark content is expected: the per-chunk gate holds p5 ≥ 90.9 and the whole-file check is a safety net, not a gate.
+
+Loop behaviour on the same runs (retry pressure and the size-recovery ledgers):
+
+| Content | Length | Ratio | Retried chunks (extra attempts) | Earlier attempt kept (saved) | Wall clock |
+|---|---|---|---|---|---|
+| TV episode, broadcast slot | 41.5 min | 0.47x | 378 (700) | 318 (77.3 MB) | 93 min |
+| TV episode, broadcast slot | 41.3 min | 0.44x | 537 (970) | 464 (90.2 MB) | 106 min |
+| TV episode, broadcast slot | 41.3 min | 0.52x | 508 (982) | 453 (108.3 MB) | 116 min |
+| Feature film, dark + grain-heavy | 109.2 min | 0.35x | 101 (247) | 94 (55.9 MB) | ~240 min |
+
+Upward probes fired 3, 4, 13 and 3 times across these runs and were promoted 3/3, 4/4, 11/13 and 3/3: the lighter-replacement path rarely triggers but almost always pays.
+
 ## Which VMAF model is used?
 
 Chunk verification measures every chunk against the source **in memory** with the
