@@ -38,6 +38,7 @@ the **GLOBAL ENGINE** and **FILE DEFAULTS** cards, batch queue and live console.
 | Feature | What it does |
 |---|---|
 | 🎯 **Quality you can name** | Scene-aware chunking plus binary-search encoding against VMAF, XPSNR or SSIM: every chunk converges to your target (70–110) instead of guessing one global CRF. |
+| ♻️ **Recovers its own waste** | The loop keeps the size it recovers: when the last attempt buys only a little p5 at a much higher byte cost, the marginal-gain rule keeps the cheaper earlier attempt — preferring the ones whose mean already cleared the target — and long multi-minute spans get interpolated CRF steps plus a p5 floor tuned for dark, grainy content instead of explosive -6/-8 jumps. Every keep is written to the report ledger ("Best earlier attempt kept: N chunks, X.X MB saved"). |
 | 🎞️ **Auto film grain** | Noise, luma and inter-frame motion are measured per chunk in a **single decode** (scratch in `/dev/shm` on Linux, never the system temp) and feed both the synthesized grain level and a dark-scene CRF warm-start — grain-true output without the bitrate tax of raw grain. |
 | 💬 **Tracks just work** | External `.srt`/`.ass` subtitles and extra audio tracks found next to the source are auto-discovered and muxed in, with graceful per-container fallback. The **Tracks** menu picks the exact streams to keep (index, language, codec, channels, title), filters by language across the whole queue, and preserves chapters &amp; MKV attachments (fonts, cover art). |
 | 🕶️ **3D &amp; Blu-ray** | SBS / TAB stereo packing with correct `stereo_mode` metadata and SAR/DAR. Blu-ray folder (BDMV) sources — 2D and 3D MVC rips decoded through the bundled JM pipeline into Full-SBS / Full-TAB; the richest playlist (most audio + subtitle tracks) is auto-selected (override with `--bd-playlist`), chapters &amp; audio preserved. |
@@ -167,8 +168,8 @@ See `vendor/README.md` for decoder resolution order and licenses.
 
 ## Documentation
 
-- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v1.0_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v1.0_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
-- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v1.0.0
+- 📖 **Manual** — [English](assets/ChunkEncoder_Manual_v1.1_EN.pdf) · [Italiano](assets/ChunkEncoder_Manual_v1.1_IT.pdf) (shipped in every release zip; regenerate with `python make_manual.py`)
+- 📜 **[CHANGELOG.md](CHANGELOG.md)** — full version history, v0.54 → v1.1.0
 - ⚖️ **[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)** — bundled FFmpeg (GPL v3, separate program), JM MVC decoder, Netflix VMAF (BSD-2-Clause-Patent), Rust crates
 
 ## Repository layout

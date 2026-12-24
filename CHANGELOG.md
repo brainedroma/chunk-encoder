@@ -2,6 +2,63 @@
 
 All entries below are reconstructed from git history (one release per commit, tags `v0.54`–`v1.0.0`).
 
+## v1.1.0 (2026-12-24) — "Recycle It!"
+
+The size-recovery release: the retry loop stops paying for marginal p5 gains and the overshoot probe reaches the warm-started high-CRF band, recovering the size the loop used to keep by habit — a measured ~17% less size on the Chuck re-runs at the same working point.
+
+### Quality loop
+- Marginal-gain discard: an attempt that buys at most 3.0 p5 points at a cost of 1.25x or more bytes is rejected in favour of the smallest earlier attempt that still passes acceptance. The comparison runs against every earlier attempt of the chunk, not just the previous one, so a cheap mid-retry winner is kept even when the last attempt only looks marginally worse than it. The report carries the ledger line "Best earlier attempt kept: N chunks, X MB saved". Measured on analog-origin, heavy-grain re-runs — the worst case for the encoder: 268-382 chunks discarded per episode, 102-204 MB saved each (~1-2% of total size). A later refinement (the mean guard, described under "Long spans" below) changes which earlier attempt is preferred when one of them already cleared the target.
+- Upward-probe gate lifted from CRF 28 to 31: chunks whose warm start lands at 29-31 (attempt 0, at least 4000 kbps) now receive the overshoot probe as well. About 15 MB per episode for ~2 extra minutes.
+
+### Target defaults
+- Default target lowered to 91 (101 for the 2160p model variants): 92 was the model's nominal default, not the working point. At target 91 the loop behaves as a floor — the re-runs converge to mean 93.1-94.4 and p5 90.6-91.9 while aggregate size drops ~17% against the previous builds on the same sources.
+
+### Final whole-file check: fixed 2-thread pool, decoder cap 1, native subsampling
+- The check pool is **fixed at 2 threads** (`check_threads_for_mem` = min(cores, 2)): the memory-scaling experiment (3 GiB per thread, 16 GiB threshold) was measured end to end on the 16 GB VM and rejected — above 2 threads libvmaf's own internal memory dominates (peak 15.0 GiB at 4 threads against 0.9 GiB at 2), and the framesync queue between the two decoded streams only matters at 2 threads.
+- The per-input decoder cap is **1 thread on both sides**: at cap 1 neither decoder outruns libvmaf's consumption, so the framesync queue of unpaired frames (raw 1080p10 YUV, ~6.2 MB per frame) stays at ~0 for any source codec (measured on h264, hevc 8- and 10-bit); at cap 2 the same queue added 6-10 GiB. `-filter_complex_threads` is 2.
+- Subsampling happens inside libvmaf with `n_subsample=2` instead of a `select=` stage in front of the two-input filter: `select=` ahead of framesync lost backpressure on the fast side; `n_subsample` keeps the queue bounded. A bundled libvmaf that rejects `n_subsample` falls back to `select=`.
+- The filter branches carry `setpts=N/TB` only (no scale/format stage): both sides already carry the target pixel format and even dimensions, and the extra scale copied every frame through an extra pool.
+- Measured peak RSS of the check process (16 GB VM): cap 1/1 + 2t = 0.86-0.95 GiB in ~6-6.7 min with swap flat; cap 2/2 + 2t = 7.3-11.2 GiB; cap 2/2 + 4t = 15.0 GiB; matched-rate cap 4/3 + 4t = 14.99-15.07 GiB across three episodes; 6 threads OOMed on 12 GB.
+- The diagnostic lines added during the investigation (`[CHECK] mem sample` every 20 s, the available/swap-free suffix on the `[CHECK]` line, `[PROC] ... peak RSS` from VmHWM) were removed before the release; `available_mem_gib` remains for the worker-pool memory cap.
+
+### Logs: aligned columns and complete saved logs
+- Per-chunk log lines go through a macro that right-aligns the chunk index in a 4-char field and zero-pads grain values to two digits: message columns line up vertically in the GUI console, the saved `.log` and the Copy buffer, where the column used to shift with the index digit count.
+- The saved job log is flushed at setup and every 50 reference extractions: the 500-entry console ring no longer evicts the early lines before the first write, so the `.log` starts at the job's first line instead of mid-extraction.
+
+### Reference extraction: lookback 10 s → 2 s
+- The two-stage fast seek decoded `lookback + keyframe misalignment` seconds per chunk on top of the chunk itself; with a 10 s lookback against typical ~2 s chunks that was 5-7× redundant decode (and ~6× source re-reads). `DEFAULT_SEEK_LOOKBACK_S` is now 2.0: measured per-chunk extraction median 1.4 s → 0.8 s (−45%) over the 600 chunks common to both configurations, with zero exact-seek fallbacks — the safety net for containers whose keyframes/PTS misalign is unchanged.
+
+### Workers and threads
+- The resolution-aware auto resolution of the worker count is unchanged; what was tried and **removed** is a memory cap on the pool (`mem_limited` at a fixed GiB per worker): on the 8 GB validation VM the uncapped pool held through a full episode batch and a 109-minute dark, grain-heavy film with swap peaking at 2.0 GiB and no OOM, so the over-conservative cap was dropped instead of shipping it.
+- The per-worker thread budget is raised (threads_per_worker clamped 1..8 instead of 1..3, vmaf_threads 1..8 instead of 1..4) and the auto ceiling moves from 6 to 8 (the `WORKER_OPTIONS` max): on big servers the extra cores are used by raising `threads_per_worker` rather than by spawning more workers. The existing `[SETUP] phys_cores=… workers=… threads_per_worker=… vmaf_threads=…` line reports the resolved values.
+
+### Long spans: retry steps, p5 relief and the mean guard
+- Spans over 60 s get their own retry mechanics: the adaptive table steps (up to -8) make a single attempt explode in size on multi-minute scenes (measured 58 → 89 MB in one step), so the step is interpolated from the measured mean deficit (~1.5 mean points per CRF point) and clamped to [2, 3] — the -2 floor because -1 buys too little mean per attempt on long spans — and p5-only failures (mean already at target) keep the adaptive step under the same bounds. On the validation film the long scenes that retried closed with the smaller steps, and the hardest scene finished at 74.9 MB with mean 91.14 where the previous rules kept 92 MB at mean 92.32.
+- On spans over 60 s, once the mean has cleared the target the p5 floor relaxes to target - 6: a p5 that low on a multi-minute scene is distributed dark/grain content, not an isolated spike, and chasing it with deeper CRF steps costs more size than the frames it saves.
+- The marginal-gain decision now prefers, among the earlier attempts, those whose mean already cleared the target (and that are cheaper than the rejected last attempt while staying within 3 p5 of it); only when no such attempt exists does the cheapest attempt satisfying the plain marginality test win. On the validation film this kept the mean-acceptable attempt (91.14 / 84.45) instead of letting the last attempt's +1.4 p5 for +23% bytes settle the chunk.
+
+### Robustness and CLI
+- The whole-file check retries once after a process-level failure (one episode lost its check to a glibc pthread fatal and the report silently omitted the line); with the pool now fixed at 2 threads the retry is a second attempt, not a downgrade. A check that fails both attempts is rendered as "Final whole-file check: FAILED (<reason>)" instead of vanishing.
+- A relative `--output` no longer breaks the VMAF verify step: the measurement subprocess runs with the scratch directory as cwd, so both the single-file and batch branches now anchor the output to the launch directory up front.
+- Adaptive retry weights the p5 gap at full value when the mean already sits at or above the target: the p5 gap IS the deficit when the mean is there (it stays halved only while the mean still lags). A p5-only failure previously undershot with the halved gap and burned 3-6 attempts per chunk (1408 extra attempts on the worst overnight episode). The 4-point step cap and the deep-CRF sweep this builds on are described in earlier releases.
+
+### Console and queue
+- Drag-reorder of queue rows requires a real drag: it activates only after the pointer moves 6 px or more from the press, and reorders only on a primary-button release over another row. A plain click — jitter included, e.g. over RDP — no longer moves rows.
+- Queue adds of a single file no longer mirror the source's parent folder under the batch output directory: the output lands directly under the destination, while folder/batch adds keep the mirrored subfolder so series collections stay grouped. The placement is per item and persisted in `queue_state.json`, so entries already in a queue keep theirs.
+
+### CI and tooling
+- All GitHub Actions pinned to full commit SHAs (checkout v7, rust-toolchain at rust 1.100.0, rust-cache v2, cache v6, upload/download-artifact v7/v8); an HTTPS scheme guard runs before the bundled-ffmpeg downloads; `pip install` uses `--only-binary=:all:`.
+- `make_manual.py` validates its output-directory argument (realpath + isdir) and a dead conditional was removed; `vendor/build_mvc_decoder.sh` uses `[[ ]]` tests.
+
+### Validation on the 8 GB batch VM
+- Test bench: Proxmox VM, AMD Ryzen with AVX-512, 11 threads visible to the app (`phys_cores=11`), 8 GB RAM, Debian 13 with XFCE desktop; sources and outputs over CIFS from TrueNAS; encoder libsvtav1 Balanced+ 10-bit, 3 workers, film grain auto.
+- Validation scope on the sources: both test sources are already-encoded HEVC (H.265) rips at moderate-to-high bitrate — the film averages 8214 kbps (`Source avg bitrate` in the report) — not original-Blu-ray remuxes at tens of Mbps. The 8 GB result therefore does not claim coverage of very high bitrate sources; nothing in the memory curve is expected to change with source bitrate (the pressure comes from decoded frames and filter queues), but no run was made above ~10 Mbps.
+- A full TV episode and a 109-minute film with dark scenes, heavy grain and 5-6 minute scene spans completed with the uncapped worker pool: swap peaked at 2.0 GiB and MemAvailable bottomed at 0.1 GiB during the final whole-file check, with no OOM, no crash and no stall — the only log gaps over 60 s in the whole film log are the three run boundaries.
+- The job-level `[MEM] ram/swap` sampler that collected these numbers (every 20 s for the whole job) is temporary instrumentation and is removed before the release, like the check diagnostics above.
+
+### Documentation
+- Manuals, README excerpt and screenshots regenerated on the post-v1.0.0 fixes and the app's VMAF model.
+
 ## v1.0.0 (2026-12-19) — "Intersect"
 
 The quality-loop release: the closed loop now recovers its own overshoot instead of keeping the extra bits, the warm-start offsets stop double-counting once the rolling average converges, and the console/queue/report gained the observability needed to run unattended batches.

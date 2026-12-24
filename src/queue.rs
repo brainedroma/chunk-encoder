@@ -204,6 +204,11 @@ pub(crate) struct QueueItem {
     /// The source file's position relative to the dropped root (for preserving subfolder
     /// structure when writing to the batch output directory).
     pub(crate) rel_subpath: Option<std::path::PathBuf>,
+    /// Single-file queue add: the output lands directly under the batch directory instead of
+    /// in a subfolder named after the source's parent folder. Folder/batch adds keep the
+    /// mirrored subfolder so series collections stay grouped (2026-12-24, user rule: recreate
+    /// the parent folder for TV series, not for movies or single files).
+    pub(crate) flat_output: bool,
     pub(crate) status: QueueStatus,
     /// Quality metrics recorded when the item finished (persisted in queue_state.json).
     pub(crate) quality_mean: Option<f64>,
@@ -280,7 +285,7 @@ pub(crate) fn effective_grain(item: &QueueItem, global_mode: &FilmGrainMode, glo
 /// defensively inside the queue worker.
 pub(crate) fn item_output_path(item: &QueueItem, fmt_idx: usize, add_suffix: bool, batch_dir: &Option<PathBuf>) -> PathBuf {
     let fmt = CONTAINERS[item.format_override.unwrap_or(fmt_idx).min(CONTAINERS.len() - 1)];
-    queued_output_path(&item.input_path, &item.rel_subpath, fmt, add_suffix, batch_dir)
+    queued_output_path(&item.input_path, &item.rel_subpath, fmt, add_suffix, batch_dir, item.flat_output)
 }
 
 /// True when any per-file override (including the target override and the track selection)
@@ -366,7 +371,9 @@ pub(crate) struct FolderSyncReport {
 }
 
 /// Compute the output path for a queued item: under the batch output directory in a subfolder
-/// named after the source's own folder when one is set, otherwise next to the source file. The name is
+/// named after the source's own folder when one is set, otherwise next to the source file. With
+/// `flat` (single-file add) the subfolder is skipped: the output lands directly under the batch
+/// directory. The name is
 /// `<stem>.av1.<fmt>` when the ".av1" suffix is enabled or the plain name would equal the input
 /// file itself, else `<stem>.<fmt>`; parent directories are created as needed.
 pub(crate) fn queued_output_path(
@@ -375,6 +382,7 @@ pub(crate) fn queued_output_path(
     fmt: &str,
     add_suffix: bool,
     batch_dir: &Option<std::path::PathBuf>,
+    flat: bool,
 ) -> std::path::PathBuf {
     let stem = input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".to_string());
     let ext = effective_container(fmt, input);
@@ -382,10 +390,12 @@ pub(crate) fn queued_output_path(
     // its parent (the relative subfolder) may be recreated under the batch directory, so the
     // output never lands inside a folder named after the source file itself.
     // With a batch output directory, each source folder group writes into its own subfolder
-    // named after the source's parent directory (base/<folder>/<file>).
+    // named after the source's parent directory (base/<folder>/<file>) — unless the item was
+    // added as a single file (flat), which lands directly under the batch directory: a movie
+    // or lone file should not gain a parent-folder level, a series folder should (2026-12-24).
     let dir = match (batch_dir, input.parent().and_then(|p| p.file_name())) {
-        (Some(bd), Some(name)) => bd.join(name),
-        (Some(bd), None) => bd.clone(),
+        (Some(bd), Some(name)) if !flat => bd.join(name),
+        (Some(bd), _) => bd.clone(),
         (None, _) => match input.parent() {
             Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
             _ => PathBuf::from("."),
@@ -480,6 +490,8 @@ pub(crate) fn save_queue_state(items: &[QueueItem]) {
         if let Some(t) = &it.track_selection { m.insert("track_selection".into(), serde_json::to_value(t).unwrap_or(serde_json::Value::Null)); }
         // "Apply to folder" flags: only written when on, so old queue_state.json files stay clean.
         if it.folder_sync { m.insert("folder_sync".into(), serde_json::json!(true)); }
+        // Flat (single-file) output placement: only written when on, old files stay clean.
+        if it.flat_output { m.insert("flat_output".into(), serde_json::json!(true)); }
         if let Some(v) = it.bd_playlist { m.insert("bd_playlist".into(), serde_json::json!(v)); }
         // Cumulative across-sessions time: only written when non-zero, old files stay clean.
         if it.cum_secs > 0.0 { m.insert("cum_secs".into(), serde_json::json!(it.cum_secs)); }
@@ -538,8 +550,9 @@ pub(crate) fn load_queue_state() -> Vec<QueueItem> {
             || item.get("folder_sync_streams").and_then(|x| x.as_bool()).unwrap_or(false);
         let bd_playlist = item.get("bd_playlist").and_then(|x| x.as_u64()).map(|n| n as u32);
         let cum_secs = item.get("cum_secs").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let flat_output = item.get("flat_output").and_then(|x| x.as_bool()).unwrap_or(false);
         if let (Some(ip), Some(op)) = (input_path, output_path) {
-            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5, target_override, format_override, preset_override, film_grain_override, ten_bit_override, audio_codec_override, stereo_3d_override, track_selection, folder_sync, bd_playlist, cum_secs });
+            out.push(QueueItem { input_path: ip, output_path: op, rel_subpath, status, quality_mean, quality_p5, target_override, format_override, preset_override, film_grain_override, ten_bit_override, audio_codec_override, stereo_3d_override, track_selection, folder_sync, bd_playlist, cum_secs, flat_output });
         }
     }
     out

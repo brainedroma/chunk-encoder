@@ -85,14 +85,14 @@ pub fn xpsnr_to_vmaf_target(db: f64) -> f64 {
 /// VMAF/SSIM stay on the 0..100 intent scale. Comparisons must use this, not
 /// the raw intent target, or an XPSNR run can never accept (37 dB < 94).
 /// True when the resolved VMAF model is a v1.0.16-class model.
-/// Default target for the auto-resolved model while the user never set one: 92 for the
-/// v1.0.16 family, 102 for its 2160p variants (their score scale reaches ~110 at the
+/// Default target for the auto-resolved model while the user never set one: 91 for the
+/// v1.0.16 family, 101 for its 2160p variants (their score scale reaches ~110 at the
 /// 2160p viewing class), None for everything else (the saved target applies as-is).
 pub fn default_target_for_model(m: Option<&str>) -> Option<f64> {
     let name = m?;
     if name.contains("v1.0.16") || name.contains("hdr_vmaf_v1.1.8") {
         // The 2160p variants (both families) score on a scale reaching ~110.
-        if name.contains("_2160") { Some(102.0) } else { Some(92.0) }
+        if name.contains("_2160") { Some(101.0) } else { Some(91.0) }
     } else {
         None
     }
@@ -425,6 +425,34 @@ pub fn verify_scored(
     })
 }
 
+/// Decoder thread cap for the whole-file check inputs (also used for
+/// `-filter_complex_threads`). The check pairs two decoded streams through framesync:
+/// the freshly encoded AV1 decodes 2-3x faster than the HEVC source over SMB, and
+/// while the fast side outruns the slow one framesync queues the unpaired frames as
+/// raw YUV (~6.2 MB/frame at 1080p10). Measured check-process peak RSS: 0.55 GiB with
+/// the old select= subsampling at 2 threads; 7.29 GiB at 2t and 11.18 GiB at 2t with
+/// n_subsample (two runs — the RSS tracks the free memory at check time); 14.9 GiB at
+/// 4t and 20.8 GiB at 6t. Cap lowered from 2 to 1 on 2026-12-23: at one thread
+/// neither decoder can outrun libvmaf's consumption, so the framesync queue stays
+/// near-empty; libvmaf keeps its own parallelism via the policy-chosen n_threads
+/// inside the filter chain. CONFIRMED by the overnight runs on a 16 GB VM:
+/// peak RSS 0.84-0.93 GiB with swap untouched, ~6.5 min each, vs 7.3-11.2 GiB at
+/// cap 2. The x2 proportion test (2026-12-23: cap 2 + libvmaf 4t) peaked at
+/// 15.00 GiB RSS in 6 min 00 s — at cap 2 the framesync queue grows again regardless
+/// of libvmaf threads, so cap 1 stays: with libvmaf 2t the working point is peak RSS
+/// 0.86-0.95 GiB and ~6-6.7 min (five runs). TEMPORARY test 2026-12-23 (user): cap 2
+/// + libvmaf 6t, to see whether a faster libvmaf drains the queue or the RSS is
+/// libvmaf-internal and scales with threads instead.
+// Per-input decoder caps, final 2026-12-23 after the matched-rate test: cap 1 on
+// both inputs keeps the framesync queue at ~0 for any source codec, and libvmaf at
+// 2t keeps its internal memory at ~0.9 GiB. Measured peak RSS: 1/1+2t = 0.86-0.95
+// GiB; 2/2+2t = 7.3-11.2; 2/2+4t = 15.0; 4/3+4t (matched-rate) = 14.99 — from 4t up
+// libvmaf-internal memory dominates and the caps stop mattering. CHECK_GRAPH_THREADS
+// caps the light filtergraph stages.
+const CHECK_HEVC_THREADS: usize = 1;
+const CHECK_AV1_THREADS: usize = 1;
+const CHECK_GRAPH_THREADS: usize = 2;
+
 fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::ffmpeg::CmdLog, cancelled: Option<&std::sync::atomic::AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, cwd: &std::path::Path, vmaf_threads: usize, vmaf_model: Option<&str>, color_flags: &[String], window: Option<(f64, f64)>, denoise: bool, force_filter: bool, fps: f64, sample_every: usize) -> Result<(ChunkScore, DropStats), String> {
     if !fs::exists(encoded).unwrap_or(false) || !fs::exists(ref_path).unwrap_or(false) {
         return Err(format!("reference/encoded chunk missing ({encoded}/{ref_path})"));
@@ -456,38 +484,62 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
             let json_rel = format!("vmaf_{}.json", seq);
             let json_abs = cwd.join(&json_rel);
             let ff: String = embed::ffmpeg_path().to_string_lossy().into();
-            // Normalize both inputs to even dimensions + yuv420p so VMAF never sees a
-            // mismatched pixfmt/dim pair; omit the output label [a] (this build leaves
-            // libvmaf's default output unconnected when a label is used).
-            let pix = if ten_bit { "yuv420p10le" } else { "yuv420p" };
+            // Omit the output label [a] (this build leaves libvmaf's default output
+            // unconnected when a label is used).
             let vmaf_t = vmaf_threads.max(1);
             // Build the measurement command for one model choice: HDR models demand explicit
             // colorimetry on both inputs (the flags precede each -i); omit the output label [a]
             // (this build leaves libvmaf's default output unconnected when a label is used).
-            let build = |model: Option<&str>| -> Vec<String> {
+            let build = |model: Option<&str>, use_select: bool| -> Vec<String> {
                 let model_seg = match model { Some(m) => format!(":model={m}"), None => String::new() };
                 // Light denoise on both sides for the grain-matched diagnostic: separates
                 // "grain mismatch" from "quality loss" in the whole-file number.
                 let dn = if denoise { ",hqdn3d=2:1:3:2" } else { "" };
-                // Whole-file sanity checks may subsample: measuring every K-th frame on
-                // BOTH sides keeps the index pairing intact (setpts re-indexes the sampled
-                // streams identically) at a fraction of the decode+libvmaf cost. The mean is
-                // subsampling-robust; short single-frame dips are the per-chunk ledger's job.
-                let sel = if sample_every > 1 { format!("select=not(mod(n\\,{})),", sample_every) } else { String::new() };
+                // Whole-file sanity checks may subsample. Prefer libvmaf's native
+                // n_subsample: the model's motion feature keeps working on adjacent frames
+                // and the subsampling happens inside libvmaf, so the dual-input filter keeps
+                // its backpressure. select= in front of the dual-input filter loses it on the
+                // faster branch (the AV1 side keeps feeding frames into the queue — measured
+                // +3.2 GiB per 20 s of check). Kept as a fallback for builds whose libvmaf
+                // wrapper rejects n_subsample.
+                let (sel, sub) = if sample_every > 1 {
+                    if use_select {
+                        (format!("select=not(mod(n\\,{})),", sample_every), String::new())
+                    } else {
+                        (String::new(), format!(":n_subsample={sample_every}"))
+                    }
+                } else {
+                    (String::new(), String::new())
+                };
                 // setpts=N/TB on both sides: pair frames by index, not by pts. The pts grid
                 // of a decoded/joined MKV can be shifted or quantized (concat millisecond
                 // grid, 24000/1001 sources), and pts-based framesync then pairs wrong
-                // neighbours — measured on Chuck 1x05: mean 61.2 by pts vs 97.7 by index,
+                // neighbours — measured on one episode: mean 61.2 by pts vs 97.7 by index,
                 // the index number matching the per-chunk ledger.
+                // No scale/format stage: both branches already carry the encode's pixel
+                // format and even dimensions (the per-chunk verify path runs libvmaf on the
+                // same pair without them); swscale would otherwise copy every 10-bit frame
+                // through an extra frame pool before libvmaf sees it.
                 let fc = format!(
-                    "[0:v]{sel}setpts=N/TB,scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}{dn}[vref];[1:v]{sel}setpts=N/TB,scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix}{dn}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={json_rel}:n_threads={vmaf_t}",
-                    sel = sel, pix = pix, dn = dn, seg = model_seg, json_rel = json_rel, vmaf_t = vmaf_t
+                    "[0:v]{sel}setpts=N/TB{dn}[vref];[1:v]{sel}setpts=N/TB{dn}[vdist];[vref][vdist]libvmaf=log_fmt=json{seg}:log_path={json_rel}:n_threads={vmaf_t}{sub}",
+                    sel = sel, dn = dn, seg = model_seg, json_rel = json_rel, vmaf_t = vmaf_t, sub = sub
                 );
                 let mut cmd: Vec<String> = vec![
                     ff.clone(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
-                    "-threads".into(), vmaf_t.to_string(), "-filter_complex_threads".into(), vmaf_t.to_string(),
+                    // Graph-level thread cap: the filtergraph stages are light; libvmaf
+                    // keeps its own parallelism via n_threads inside the filter chain.
+                    "-filter_complex_threads".into(), CHECK_GRAPH_THREADS.to_string(),
                 ];
-                for p in [ref_path, encoded] {
+                for (i, p) in [ref_path, encoded].into_iter().enumerate() {
+                    // Per-input decoder cap, matched-rate pair (see CHECK_HEVC_THREADS):
+                    // input 0 is the HEVC source, input 1 the encoded AV1. The check pairs
+                    // two decoded streams through framesync: when the fast side outruns the
+                    // slow one framesync queues the unpaired frames as raw YUV (1080p10
+                    // ~6.2 MB/frame). Capping both to matched production rates bounds the
+                    // queue; libvmaf parallelism stays at the policy-chosen n_threads.
+                    let cap = if i == 0 { CHECK_HEVC_THREADS } else { CHECK_AV1_THREADS };
+                    cmd.push("-threads".into());
+                    cmd.push(cap.to_string());
                     cmd.extend(color_flags.iter().cloned());
                     // Time-window seek (input option before -i): the grain-matched
                     // diagnostic measures only the drop regions, not the whole episode.
@@ -505,7 +557,7 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
             };
             if let Some(c) = cancelled && c.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
             crate::ffmpeg::set_proc_label(if denoise { "grain-matched VMAF check".to_string() } else { "measuring VMAF".to_string() });
-            let (mut ok, _, mut err) = crate::ffmpeg::run_cmd_cancelled(&build(vmaf_model), log, cancelled, registry, Some(cwd));
+            let (mut ok, _, mut err) = crate::ffmpeg::run_cmd_cancelled(&build(vmaf_model, false), log, cancelled, registry, Some(cwd));
             // The bundled libvmaf only loads built-in or parseable model configs: external CLI
             // model names fail with "could not parse model config" and zimg-dependent HDR models
             // fail with a zimg error. Fall back to the default model; the denoise diagnostic
@@ -525,7 +577,21 @@ fn run_vmaf_compare(encoded: &str, ref_path: &str, ten_bit: bool, log: &crate::f
                 // back to the default SDR model (scores stay on the SDR scale) instead of failing
                 // every chunk verification on HDR sources.
                 crate::ffmpeg::set_proc_label("measuring VMAF (default model)");
-                let (ok2, _, err2) = crate::ffmpeg::run_cmd_cancelled(&build(None), log, cancelled, registry, Some(cwd));
+                let (ok2, _, err2) = crate::ffmpeg::run_cmd_cancelled(&build(None, false), log, cancelled, registry, Some(cwd));
+                ok = ok2;
+                err = err2;
+            }
+            // Builds whose libvmaf wrapper predates n_subsample reject the option at filter
+            // init: retry once with the select= based subsampling (loses in-filter
+            // backpressure but still measures).
+            if !ok && fs::read_to_string(&json_abs).is_err()
+                && (err.contains("n_subsample") || err.contains("Unknown option") || err.contains("Option not found"))
+            {
+                crate::ffmpeg::log_push(
+                    log,
+                    "[VMAF] libvmaf rejects n_subsample, retrying with select= subsampling".into(),
+                );
+                let (ok2, _, err2) = crate::ffmpeg::run_cmd_cancelled(&build(vmaf_model, true), log, cancelled, registry, Some(cwd));
                 ok = ok2;
                 err = err2;
             }
@@ -723,13 +789,13 @@ mod tests {
     }
 
     #[test]
-    fn default_target_is_92_except_for_2160p_variants() {
-        assert_eq!(default_target_for_model(Some("version=vmaf_v1.0.16_3d0h")), Some(92.0));
-        assert_eq!(default_target_for_model(Some("version=vmaf_v1.0.16_hfr_3d0h")), Some(92.0));
-        assert_eq!(default_target_for_model(Some("version=vmaf_v1.0.16_3d0h_2160")), Some(102.0));
-        assert_eq!(default_target_for_model(Some("version=vmaf_v1.0.16_hfr_3d0h_2160")), Some(102.0));
-        assert_eq!(default_target_for_model(Some("version=hdr_vmaf_v1.1.8_3d0h")), Some(92.0));
-        assert_eq!(default_target_for_model(Some("version=hdr_vmaf_v1.1.8_3d0h_2160")), Some(102.0));
+    fn default_target_is_91_except_for_2160p_variants() {
+        assert_eq!(default_target_for_model(Some("version=vmaf_v1.0.16_3d0h")), Some(91.0));
+        assert_eq!(default_target_for_model(Some("version=vmaf_v1.0.16_hfr_3d0h")), Some(91.0));
+        assert_eq!(default_target_for_model(Some("version=vmaf_v1.0.16_3d0h_2160")), Some(101.0));
+        assert_eq!(default_target_for_model(Some("version=vmaf_v1.0.16_hfr_3d0h_2160")), Some(101.0));
+        assert_eq!(default_target_for_model(Some("version=hdr_vmaf_v1.1.8_3d0h")), Some(91.0));
+        assert_eq!(default_target_for_model(Some("version=hdr_vmaf_v1.1.8_3d0h_2160")), Some(101.0));
         // Legacy and unknown models keep the user-saved target.
         assert_eq!(default_target_for_model(Some("version=vmaf_v0.6.1")), None);
         assert_eq!(default_target_for_model(None), None);

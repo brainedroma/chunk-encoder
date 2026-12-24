@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::thread;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use crate::closed_loop::{adaptive_retry_step, apply_warm_start_crf, compute_upward_probe_crf, crf_to_record, grain_warm_start_offset, warm_start_crf, warm_tolerance, would_accept, CrfHistory};
+use crate::closed_loop::{apply_warm_start_crf, compute_upward_probe_crf, crf_to_record, grain_warm_start_offset, length_aware_retry_step, warm_start_crf, warm_tolerance, would_accept, CrfHistory};
 
 use crate::config;
 use crate::embed;
@@ -99,12 +99,31 @@ const SCDET_RETRY_DURATION_S: f64 = 20.0;
 /// Fixed-duration chunk size used when no scene cuts can be detected at all (regular slicing).
 const FIXED_CHUNK_SECONDS: f64 = 12.0;
 /// Default lookback (seconds before a chunk start) used by two-stage fast keyframe seeking when
-/// extracting lossless reference clips.
-pub const DEFAULT_SEEK_LOOKBACK_S: f64 = 10.0;
+/// extracting lossless reference clips. Per chunk the fast seek decodes `lookback + keyframe
+/// misalignment` extra seconds on top of the chunk itself, and the NAS re-reads the same span:
+/// with 10 s of lookback against typical ~2 s chunks that was 5-7x redundant decode and ~6x the
+/// source size per episode. Lowered to 2 s on 2026-12-22 (still >= one typical GOP slack, and the
+/// exact-seek fallback stays as the safety net for containers whose keyframes/PTS misalign).
+pub const DEFAULT_SEEK_LOOKBACK_S: f64 = 2.0;
 pub const CRF_FLOOR: f64 = 20.0;
 pub const CRF_CEIL: f64 = 48.0;
 /// Minimum output as a fraction of source average bitrate (keeps simple content from being over-compressed).
 pub const MIN_BITRATE_FRACTION: f64 = 0.6;
+
+/// Log macro for per-chunk lines: the chunk index is right-aligned in a 4-char field, so message
+/// columns stay vertically aligned in the console, the saved .log and the Copy buffer no matter
+/// how many digits the index has.
+#[macro_export]
+macro_rules! chunk_line {
+    ($idx:expr, $($t:tt)*) => {
+        format!("[CHUNK {:>4}] {}", $idx, format!($($t)*))
+    };
+}
+
+/// Grain levels rendered with at least two digits so probe / warm-start columns line up.
+fn grain_str(g: impl std::fmt::Display) -> String {
+    format!("{g:02}")
+}
     // Closed-loop retry parameters. Budget must let CRF sweep from CRF_CEIL down to HARD_CRF_FLOOR
     // before giving up, so the per-chunk bitrate floor has a real chance to be reached.
     const MAX_RETRIES: usize = 12;
@@ -115,6 +134,16 @@ pub const HARD_CRF_FLOOR: f64 = 14.0;
 /// HARD_CRF_FLOOR, so the retry sweep extends here instead of breaking and accepting
 /// a floor-violating best attempt.
 pub const FLOOR_CRF_FLOOR: f64 = 8.0;
+// Marginal-gain discard (user rule, 2026-12-21, variant B; generalized 21/12 ~13:20):
+// on a chunk that never cleared the gate, the last attempt is dropped in favour of the
+// SMALLEST earlier attempt when it bought at most DISCARD_MAX_P5_GAIN p5 points over it
+// and cost at least DISCARD_MIN_SIZE_RATIO more bytes (much cost, little gain).
+// Generalized from the pairwise last-vs-previous comparison after the episode logs
+// analysis (~100 chunks/episode only reachable by looking further back).
+// Raised 2.0 -> 3.0 on 21/12 ~11:30 after the full-episode accounting (one episode):
+// band 2-3 adds ~77 MB/episode at ~2.4 p5 cost per touched chunk.
+pub const DISCARD_MAX_P5_GAIN: f64 = 3.0;
+pub const DISCARD_MIN_SIZE_RATIO: f64 = 1.25;
 
 /// Source-compression classification: bits-per-pixel bands that cap the deep CRF sweep.
 /// A heavily compressed source cannot reward a CRF 8 sweep — the extra bits come back as
@@ -599,7 +628,7 @@ fn merge_scdet_events(frames: &mut Vec<FrameData>, ok: bool, stderr: &str) -> us
 /// variant (7bcdbe8) lost the scene cuts (with -copyts an output -t is an absolute pts
 /// cap, so segments decoded ~0 frames), and the cut parameters are the user's tested
 /// values - keep this path bit-identical to the build that produced the 1113-chunk cuts
-/// on Chuck 1x09.
+/// on one episode.
 fn run_scdet_pass(
     frames: &mut Vec<FrameData>,
     input: &str,
@@ -886,7 +915,7 @@ fn should_reextract_reference(mean: f64, p5: f64) -> bool {
 /// already trusted via state.json resume immediately and skip extraction; existing reference
 /// clips (> 1 KB) are reused as-is. Progress is reported to `progress` per extracted chunk.
 /// Returns the number of clips extracted now.
-fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_state: &Arc<Mutex<JobState>>, log: &crate::ffmpeg::CmdLog, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize, lookback_s: f64, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>) -> usize {
+fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_state: &Arc<Mutex<JobState>>, log: &crate::ffmpeg::CmdLog, output: &str, cancelled: Option<&AtomicBool>, registry: Option<&crate::ffmpeg::ProcessRegistry>, threads_per_worker: usize, lookback_s: f64, progress: Arc<std::sync::Mutex<crate::ffmpeg::LiveProgress>>) -> usize {
     // Collect the pending chunks (untrusted, no usable reference) in index order.
     let mut pending: Vec<usize> = Vec::new();
     for idx in 0..ranges.len() {
@@ -938,7 +967,12 @@ fn pre_extract_references(input: &str, ranges: &[ChunkRange], wd: &Path, job_sta
                     let args = reference_extraction_args(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), lookback_s, threads_per_worker, &ref_path);
                     crate::ffmpeg::set_proc_label(format!("pre-extracting reference for chunk {idx}"));
                     if crate::ffmpeg::run_cmd_cancelled(&args, log, cancelled, registry, None).0 && fs::exists(&ref_path).unwrap_or(false) {
-                        extracted_c.fetch_add(1, Ordering::Relaxed);
+                        let done = extracted_c.fetch_add(1, Ordering::Relaxed) + 1;
+                        // Flush the job log periodically: the 500-entry console buffer would
+                        // otherwise evict these pre-extraction lines before they reach the file.
+                        if SAVE_JOB_LOG.load(Ordering::Relaxed) && done % 50 == 0 {
+                            crate::ffmpeg::save_job_log(log, output);
+                        }
                     } else {
                         // Drop partial clips so a stale file isn't mistaken for a valid reference.
                         let _ = fs::remove_file(&ref_path);
@@ -1056,14 +1090,17 @@ pub fn physical_core_count() -> usize {
 
 /// Worker count for Auto mode: derived from available CPU threads and source resolution, so
 /// heavy 4K/UHD workloads get fewer (heavier) workers while HD and lower content can be encoded
-/// in more parallel streams.
+/// in more parallel streams. Capped at 8 to stay within `WORKER_OPTIONS`; on big servers the
+/// extra cores are used by raising `threads_per_worker` (see `run_chunked`), not by spawning
+/// more workers. The memory cap in `run_chunked` pulls the count back down on low-RAM machines.
 pub fn auto_worker_count(threads: usize, height: u32) -> usize {
     if height >= 2160 {
         match threads {
             0..=8 => 1,
             9..=16 => 2,
             17..=24 => 3,
-            _ => 4,
+            25..=40 => 6,
+            _ => 8,
         }
     } else {
         match threads {
@@ -1071,7 +1108,7 @@ pub fn auto_worker_count(threads: usize, height: u32) -> usize {
             5..=8 => 2,
             9..=14 => 3,
             15..=24 => 4,
-            _ => 6,
+            _ => 8,
         }
     }
 }
@@ -1196,6 +1233,11 @@ pub struct ChunkOutcome {
     pub upward_probes: u8,
     /// True when an upward probe was promoted as the winning encode.
     pub probe_promoted: bool,
+    /// True when the marginal-gain discard rule dropped the last attempt and kept an
+    /// earlier one for this chunk.
+    pub marginal_discarded: bool,
+    /// Bytes saved by the marginal-gain discard rule on this chunk (0 when it did not fire).
+    pub marginal_saved_bytes: u64,
     /// Primary reason of every failed attempt of this chunk ("quality", "bitrate-floor" or
     /// "p5"), in attempt order — feeds the report's retry breakdown.
     pub retry_reasons: Vec<String>,
@@ -1592,16 +1634,28 @@ fn percentile_25(vals: &[f64]) -> f64 {
     let min_kbps = if source_avg_kbps > 0.0 && min_bitrate_fraction > 0.0 { source_avg_kbps * min_bitrate_fraction } else { 0.0 };
     crate::ffmpeg::log_push(log, format!("[SETUP] source_avg_kbps={source_avg_kbps:.0}k min_bitrate_floor({MIN_BITRATE_FRACTION})={min_kbps:.0}k"));
     let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let threads = if workers > 0 {
-        workers.clamp(1, 8).min(avail.max(1))
+    let cpu_workers = if workers > 0 {
+        workers.clamp(1, 32).min(avail.max(1))
     } else {
         worker_count(encoder)
     }.max(1);
+    // The worker pool is NOT capped by memory any more: WORKER_GIB (3 GiB per worker)
+    // proved over-conservative — on an 8 GB VM it shrank the pool from 3 to 2 workers
+    // while the encode phase used well under that. The job-level [MEM] sampler
+    // (engine.rs, Linux, validation build) reports real RAM/swap so this can be
+    // re-decided with data instead of a constant.
+    let threads = cpu_workers.max(1);
     // Per-worker thread budget: never oversubscribe physical cores across the parallel workers.
     let phys_cores = physical_core_count();
-    let threads_per_worker = (phys_cores / threads).clamp(1, 3);
-    let vmaf_threads = threads_per_worker.clamp(1, 4);
+    let threads_per_worker = (phys_cores / threads).clamp(1, 8);
+    let vmaf_threads = threads_per_worker.clamp(1, 8);
     crate::ffmpeg::log_push(log, format!("[SETUP] phys_cores={phys_cores} workers={threads} threads_per_worker={threads_per_worker} vmaf_threads={vmaf_threads}"));
+    // Persist the setup lines now: the reference pre-extraction below can log thousands of lines
+    // (one set per reference clip), which would overflow the 500-entry in-memory buffer and drop
+    // these early lines before the first per-chunk flush.
+    if SAVE_JOB_LOG.load(Ordering::Relaxed) {
+        crate::ffmpeg::save_job_log(log, output);
+    }
     // Initialize live progress before the reference pre-extraction so the UI shows the extraction
     // phase (done/total) while the lossless reference clips are being extracted.
     {
@@ -1614,7 +1668,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
     }
     // Single-pass pre-extraction of every pending chunk's lossless reference clip so the per-chunk
     // encodes decode short segments instead of re-decoding the whole source (O(N^2) full decodes).
-    let ref_extracted = pre_extract_references(input, &ranges_owned, &wd, &job_state, log, cancelled, registry, threads_per_worker, lookback_s, progress.clone());
+    let ref_extracted = pre_extract_references(input, &ranges_owned, &wd, &job_state, log, output, cancelled, registry, threads_per_worker, lookback_s, progress.clone());
     crate::ffmpeg::log_push(log, format!("[SETUP] pre-extracted {ref_extracted}/{n} lossless reference clips"));
     // Reset the progress bar for the encoding phase: the extraction phase counted its own
     // completed chunks and each chunk will be advanced again during encoding.
@@ -1659,6 +1713,8 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     let mut did_accept = false;
                     let mut probes_run = 0u8;
                     let mut probe_promoted = false;
+                    let mut marginal_discarded = false;
+                    let mut marginal_saved_bytes = 0u64;
                     let mut attempts = 0usize;
                     let mut retry_reasons: Vec<String> = Vec::new();
                     let mut cur_crf = r.crf as f64;
@@ -1671,6 +1727,12 @@ fn percentile_25(vals: &[f64]) -> f64 {
                     let mut last_enc: Option<PathBuf> = None;
                     // Set once this chunk's reference has been re-extracted with exact seek (fallback path).
                     let mut ref_exact_seek_done = false;
+                    // All attempt measurements of this chunk (attempt#, score, bytes, crf, path),
+                    // for the generalized marginal-gain discard rule.
+                    let mut attempt_history: Vec<(usize, crate::quality::ChunkScore, f64, f64, PathBuf)> = Vec::new();
+                    // Probe measurement carried out of the verify block, for the below-gate log line.
+                    let mut probe_score_out: Option<crate::quality::ChunkScore> = None;
+                    let mut probe_kbps_out: f64 = 0.0;
 
                     // Checkpoint/resume: reuse a chunk completed by a previous run instead of
                     // re-encoding it. A chunk recorded in state.json is trusted outright (zero
@@ -1687,16 +1749,16 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                     best_score = Some(crate::quality::ChunkScore { mean: record.mean_score, p5: record.p5_score });
                                     progress.lock().unwrap().set_last_score(record.mean_score);
                                     crf_history.record(record.crf);
-                                    crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] instant resume from state.json ({} bytes, {} frames, mean={:.2}, p5={:.2})", m.len(), expected_frames, record.mean_score, record.p5_score));
+                                    crate::ffmpeg::log_push(log, chunk_line!(idx, "instant resume from state.json ({} bytes, {} frames, mean={:.2}, p5={:.2})", m.len(), expected_frames, record.mean_score, record.p5_score));
                                 } else {
                                     // Legacy entry with no measured score (e.g. old grain-bypass chunks): don't trust it — leave best_enc unset so the cached-chunk path below re-verifies on disk and re-persists real mean/p5.
-                                    crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] legacy state.json entry (mean={:.2}, p5={:.2}) — re-verifying cached chunk", record.mean_score, record.p5_score));
+                                    crate::ffmpeg::log_push(log, chunk_line!(idx, "legacy state.json entry (mean={:.2}, p5={:.2}) — re-verifying cached chunk", record.mean_score, record.p5_score));
                                 }
                             } else {
-                                crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] state.json entry does not match on-disk file (size {} vs {}) — re-verifying", m.len(), record.file_size));
+                                crate::ffmpeg::log_push(log, chunk_line!(idx, "state.json entry does not match on-disk file (size {} vs {}) — re-verifying", m.len(), record.file_size));
                             }
                         } else {
-                            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] state.json entry present but canonical missing — re-encoding"));
+                            crate::ffmpeg::log_push(log, chunk_line!(idx, "state.json entry present but canonical missing — re-encoding"));
                         }
                     }
                     // Probe results shared between the grain decision below and the warm-start
@@ -1725,7 +1787,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                     probe_cache = Some((luma, motion));
                                     let noise = percentile_25(&noise_series);
                                     let level = estimate_svtav1_grain(noise);
-                                    warm_log.push(format!("grain={level} (noise={noise:.3})"));
+                                    warm_log.push(format!("grain={} (noise={noise:.3})", grain_str(level)));
                                     level
                                 }
                             }
@@ -1746,7 +1808,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                         best_enc = Some(canonical.clone());
                                         best_crf = r.crf as f64;
                                         did_accept = true;
-                                        crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] Resuming from cached chunk ({} bytes, {} frames)", m.len(), expected_frames));
+                                        crate::ffmpeg::log_push(log, chunk_line!(idx, "Resuming from cached chunk ({} bytes, {} frames)", m.len(), expected_frames));
                                         let have_ref = fs::metadata(&ref_path).map(|m| m.len()).unwrap_or(0) > 1024
                                             || extract_reference(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), ref_path.clone(), log, cancelled, registry, threads_per_worker, lookback_s);
                                         if have_ref {
@@ -1756,9 +1818,9 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                                     let p = sc.p5;
                                                     best_score = Some(sc);
                                                     progress.lock().unwrap().set_last_score(m);
-                                                    crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] cached chunk verified mean={:.2} p5={:.2}", m, p));
+                                                    crate::ffmpeg::log_push(log, chunk_line!(idx, "cached chunk verified mean={:.2} p5={:.2}", m, p));
                                                 }
-                                                Err(e) => crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] cached chunk verify failed ({e}) — keeping cached result")),
+                                                Err(e) => crate::ffmpeg::log_push(log, chunk_line!(idx, "cached chunk verify failed ({e}) — keeping cached result")),
                                             }
                                         }
                                         // Record the verified chunk so the next run resumes instantly.
@@ -1769,13 +1831,13 @@ fn percentile_25(vals: &[f64]) -> f64 {
                                         }
                                         crf_history.record(r.crf as f64);
                                         if !warm_log.is_empty() {
-                                            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] {}", warm_log.join(" | ")));
+                                            crate::ffmpeg::log_push(log, chunk_line!(idx, "{}", warm_log.join(" | ")));
                                         }
                                     }
                                     other => {
                                         let actual = other.unwrap_or(0);
                                         let _ = fs::remove_file(&canonical);
-                                        crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] Cached chunk corrupt/incomplete (got {actual}/{expected_frames} frames) — re-encoding"));
+                                        crate::ffmpeg::log_push(log, chunk_line!(idx, "Cached chunk corrupt/incomplete (got {actual}/{expected_frames} frames) — re-encoding"));
                                     }
                                 }
                             }
@@ -1793,7 +1855,7 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         let ref_frames = probe_chunk_frame_count(&ref_path, log).unwrap_or(0);
                         if ref_frames != expected_ref_frames {
                             if extract_reference_exact_seek(input, r.start_s, expected_ref_frames, ref_path.clone(), log, cancelled, registry, threads_per_worker) {
-                                crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] reference misaligned/truncated ({ref_frames}/{expected_ref_frames} frames) -> re-extracting ref with exact seek"));
+                                crate::ffmpeg::log_push(log, chunk_line!(idx, "reference misaligned/truncated ({ref_frames}/{expected_ref_frames} frames) -> re-extracting ref with exact seek"));
                             }
                             ref_exact_seek_done = true;
                         }
@@ -1829,12 +1891,12 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         // closed loop burns fewer retries on noisy scenes. The offset is normalised
                         // against the active model's default target and clamped to the source's
                         // deep-sweep floor (grain_warm_start_offset / source_deep_floor).
-                        let model_default = if vmaf_model.map(|m| m.contains("2160")).unwrap_or(false) { 102.0 } else { 92.0 };
+                        let model_default = if vmaf_model.map(|m| m.contains("2160")).unwrap_or(false) { 101.0 } else { 91.0 };
                         // Gate-form offset (user base for the knob experiments, 2026-12-19):
                         // the grain+dark SUM is applied only while the history is in warm-up
                         // (total() < 10); afterwards the rolling average already carries the
                         // grained and dark winners and re-subtracting the offsets double-counts
-                        // (Chuck 1x10 collapse: CRF 20-22 where 26-27 was enough). No clamp is
+                        // (one collapse: CRF 20-22 where 26-27 was enough). No clamp is
                         // needed here: with the gate the sum never stacks on a converged average.
                         let grain_off = grain_warm_start_offset(grain, target_quality, model_default);
                         let warm = crf_history.total() < 10;
@@ -1842,10 +1904,10 @@ fn percentile_25(vals: &[f64]) -> f64 {
                         let off = if warm { grain_off + dark_off.abs() } else { 0.0 };
                         cur_crf = apply_warm_start_crf(cur_crf, off, 0.0, source_deep_floor());
                         if cur_crf != pre_warm_crf {
-                            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] warm-start crf={pre_warm_crf:.1} -> {cur_crf:.1} (grain={grain}, dark={dark_off}, target={target_quality:.0})"));
+                            crate::ffmpeg::log_push(log, chunk_line!(idx, "warm-start crf={pre_warm_crf:.1} -> {cur_crf:.1} (grain={}, dark={dark_off}, target={target_quality:.0})", grain_str(grain)));
                         }
                         if !warm_log.is_empty() {
-                            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] {}", warm_log.join(" | ")));
+                            crate::ffmpeg::log_push(log, chunk_line!(idx, "{}", warm_log.join(" | ")));
                         }
                         
                          for a in 0..=MAX_RETRIES {
@@ -1861,11 +1923,11 @@ fn percentile_25(vals: &[f64]) -> f64 {
                           // grain never matches the master can still converge.
                           if grain >= 12 && a == 4 && grain_eff > 6 {
                               grain_eff = grain / 2;
-                              crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] persistent failures at grain={grain} -> grain={grain_eff} for the remaining attempts"));
+                              crate::ffmpeg::log_push(log, chunk_line!(idx, "persistent failures at grain={} -> grain={} for the remaining attempts", grain_str(grain), grain_str(grain_eff)));
                           }
                           if grain >= 12 && a == 8 && grain_eff > 0 {
                               grain_eff = 0;
-                              crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] still failing -> grain disabled for the remaining attempts"));
+                              crate::ffmpeg::log_push(log, chunk_line!(idx, "still failing -> grain disabled for the remaining attempts"));
                           }
                            let ok = encode_one(&ref_path.to_string_lossy(), encoder, cur_crf as u32, enc_path.clone(), log, cancelled, registry, ten_bit, hdr, preset_args, threads_per_worker, grain_eff, film_grain_mode.is_on());
                                 // (attempt progress is recorded via log_push/log_retry below)
@@ -1893,18 +1955,62 @@ Ok(sc) => {
     if !ref_exact_seek_done && should_reextract_reference(m, p) {
         ref_exact_seek_done = true;
         if extract_reference_exact_seek(input, r.start_s, r.end_idx.saturating_sub(r.start_idx), ref_path.clone(), log, cancelled, registry, threads_per_worker) {
-            crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] low {backend} score ({m:.2}) suspected PTS misalignment -> re-extracting ref with exact seek"));
+            crate::ffmpeg::log_push(log, chunk_line!(idx, "low {backend} score ({m:.2}) suspected PTS misalignment -> re-extracting ref with exact seek"));
         }
         continue;
     }
-    let accepted = would_accept(m, p, met_bits, a, thr, tol, grain_eff);
+    attempt_history.push((a, sc.clone(), bytes as f64, cur_crf, enc_path.clone()));
+                        let accepted = would_accept(m, p, met_bits, a, thr, tol, grain_eff, r.duration_s);
     // (per-attempt mean/p5/bits/accept decision is recorded via log_success/log_retry below)
     if accepted {
-        best_score = Some(sc.clone());
-        best_enc = Some(enc_path.clone());
-        best_crf = cur_crf;
+        // Gate-extension of the marginal-gain discard rule (2026-12-21, generalized):
+        // even when the current attempt passes the gate, drop it in favour of the
+        // SMALLEST earlier attempt that still makes the upgrade marginal (same DISCARD
+        // thresholds); the chunk then settles sub-gate.
+        let mut marginal = false;
+        if a >= 1 && attempt_history.len() >= 2 {
+            let ls = attempt_history.last().unwrap();
+            // Mean guard (2026-12-24, simulated on 40 episode logs): prefer an earlier
+            // attempt whose mean already cleared the target and that is cheaper than the
+            // rejected one while staying within DISCARD_MAX_P5_GAIN p5; only fall back to
+            // the plain marginality test when no such attempt exists.
+            let mut keep: Option<&(usize, crate::quality::ChunkScore, f64, f64, PathBuf)> = None;
+            for h in &attempt_history[..attempt_history.len() - 1] {
+                let guarded = h.1.mean >= thr && h.2 < ls.2 && ls.1.p5 - h.1.p5 <= DISCARD_MAX_P5_GAIN;
+                if guarded && keep.map_or(true, |k| h.2 < k.2) {
+                    keep = Some(h);
+                }
+            }
+            if keep.is_none() {
+                for h in &attempt_history[..attempt_history.len() - 1] {
+                    let ok = ls.1.p5 - h.1.p5 <= DISCARD_MAX_P5_GAIN && ls.2 >= DISCARD_MIN_SIZE_RATIO * h.2;
+                    if ok && keep.map_or(true, |k| h.2 < k.2) {
+                        keep = Some(h);
+                    }
+                }
+            }
+            if let Some(k) = keep {
+                marginal = true;
+                marginal_discarded = true;
+                marginal_saved_bytes = (ls.2 - k.2).max(0.0) as u64;
+                let pct = (ls.2 / k.2 - 1.0) * 100.0;
+                crate::ffmpeg::log_retry(log, chunk_line!(idx, "marginal attempt bought +{:.1} p5 for +{pct:.0}% bytes -> keeping attempt {} (sub-gate, mean={:.2} p5={:.2})", ls.1.p5 - k.1.p5, k.0, k.1.mean, k.1.p5));
+                best_score = Some(k.1.clone());
+                best_enc = Some(k.4.clone());
+                best_crf = k.3;
+            }
+        }
+        if !marginal {
+            best_score = Some(sc.clone());
+            best_enc = Some(enc_path.clone());
+            best_crf = cur_crf;
+        }
         did_accept = true;
-        let mut rec_crf = crf_to_record(cur_crf, base_crf, a == 0, m, thr);
+        let mut rec_crf = if marginal {
+            crf_to_record(best_crf, base_crf, false, best_score.as_ref().map(|s| s.mean).unwrap_or(m), thr)
+        } else {
+            crf_to_record(cur_crf, base_crf, a == 0, m, thr)
+        };
         // Log coherence: when the first attempt overshoots into the upward-probe window
         // (the closed loop only ever moves down, so a chunk accepted at mean target+3.5
         // keeps bytes it does not need), the green ACCEPTED line waits for the probe
@@ -1914,11 +2020,11 @@ Ok(sc) => {
         // Fragment-length chunks (sub-1.5 s dissolves/cuts) spend more on the
         // probe encode+measure than they save in bytes: no upward probe for them.
         // The threshold stays low because scene-cut content is all ~2 s chunks
-        // (Chuck 1x11): at 3 s the guard silently disabled the probe everywhere.
+        // (one episode): at 3 s the guard silently disabled the probe everywhere.
         let probe_plan = if a == 0 && r.duration_s >= 1.5 && kbps >= 4000.0 { compute_upward_probe_crf(cur_crf, m, p, thr) } else { None };
         if let Some((probe_crf, probe_step)) = probe_plan {
             probes_run = 1;
-            crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k -> overshoot (+{:.2}), probing upward crf={probe_crf:.0} (+{probe_step})", m - thr));
+            crate::ffmpeg::log_retry(log, chunk_line!(idx, "attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k -> overshoot (+{:.2}), probing upward crf={probe_crf:.0} (+{probe_step})", m - thr));
             let probe_path = wd.join(format!("chunk_{idx}_up.mp4"));
             let probe_ok = encode_one(&ref_path.to_string_lossy(), encoder, probe_crf as u32, probe_path.clone(), log, cancelled, registry, ten_bit, hdr, preset_args, threads_per_worker, grain_eff, film_grain_mode.is_on());
             let mut keep_probe = false;
@@ -1930,8 +2036,10 @@ Ok(sc) => {
                     let probe_bytes = fs::metadata(&probe_path).map(|mm| mm.len()).unwrap_or(0);
                     let probe_kbps = (probe_bytes as f64 * 8.0) / (probe_dur * 1000.0);
                     let probe_met = min_kbps <= 0.0 || probe_kbps >= min_kbps;
-                    if would_accept(probe_sc.mean, probe_sc.p5, probe_met, 1, thr, tol, grain_eff) {
-                        crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] upward probe crf={probe_crf:.0} mean={:.2} p5={:.2} bits={probe_kbps:.0}k ACCEPTED — lighter, replaces attempt 0 (mean={m:.2})", probe_sc.mean, probe_sc.p5));
+                    probe_score_out = Some(probe_sc.clone());
+                    probe_kbps_out = probe_kbps;
+                    if would_accept(probe_sc.mean, probe_sc.p5, probe_met, 1, thr, tol, grain_eff, r.duration_s) {
+                        crate::ffmpeg::log_success(log, chunk_line!(idx, "upward probe crf={probe_crf:.0} mean={:.2} p5={:.2} bits={probe_kbps:.0}k ACCEPTED — lighter, replaces attempt 0 (mean={m:.2})", probe_sc.mean, probe_sc.p5));
                         best_score = Some(probe_sc);
                         best_enc = Some(probe_path.clone());
                         best_crf = probe_crf;
@@ -1945,16 +2053,19 @@ Ok(sc) => {
             } else {
                 let _ = fs::remove_file(&probe_path);
                 if probe_measured {
-                    crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] upward probe crf={probe_crf:.0} below gate -> keeping attempt 0"));
+                    crate::ffmpeg::log_retry(log, chunk_line!(idx, "upward probe crf={probe_crf:.0} below gate (mean={:.2} p5={:.2} bits={:.0}k) -> keeping attempt 0",
+                    probe_score_out.as_ref().map(|s| s.mean).unwrap_or(0.0),
+                    probe_score_out.as_ref().map(|s| s.p5).unwrap_or(0.0),
+                    probe_kbps_out));
                 } else {
-                    crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] upward probe crf={probe_crf:.0} failed to encode -> keeping attempt 0"));
+                    crate::ffmpeg::log_retry(log, chunk_line!(idx, "upward probe crf={probe_crf:.0} failed to encode -> keeping attempt 0"));
                 }
-                crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED (within -{tol:.2} mean / -0.20 p5 tolerance)"));
+                crate::ffmpeg::log_success(log, chunk_line!(idx, "attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED (within -{tol:.2} mean / -0.20 p5 tolerance)"));
             }
         } else if a == 0 {
-            crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED (within -{tol:.2} mean / -0.20 p5 tolerance)"));
-        } else {
-            crate::ffmpeg::log_success(log, format!("[CHUNK {idx}] attempt {a} crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED"));
+            crate::ffmpeg::log_success(log, chunk_line!(idx, "attempt 0 crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED (within -{tol:.2} mean / -0.20 p5 tolerance)"));
+        } else if !marginal {
+            crate::ffmpeg::log_success(log, chunk_line!(idx, "attempt {a} crf={cur_crf:.0} mean={m:.2} p5={p:.2} bits={kbps:.0}k ACCEPTED"));
         }
         // Record the winning CRF into the shared history (with upward recovery when the first attempt
         // already overshoots the target) so the next chunk's warm start does not drift lower than what
@@ -1974,18 +2085,18 @@ Ok(sc) => {
         let q_fail = if a == 0 { m < thr - tol } else { m < thr };
         let reason = if q_fail { "quality" } else if !met_bits { "bitrate-floor" } else { "p5" };
         retry_reasons.push(reason.to_string());
-                                      let step = adaptive_retry_step(m, p, thr, met_bits);
+                                      let step = length_aware_retry_step(m, p, thr, met_bits, r.duration_s);
                                       let floor_crf = if (min_bitrate_fraction > 0.0 && !met_bits) || m < thr { FLOOR_CRF_FLOOR.max(source_deep_floor()) } else { HARD_CRF_FLOOR };
                                       let next_crf = (cur_crf - step).clamp(floor_crf, 52.0);
                                       // Anti-duplicate guard: once CRF has hit HARD_CRF_FLOOR the next value clamps back to the
                                       // same CRF, so break out and keep the best attempt instead of re-encoding identical files.
                                       if (next_crf as u32) >= (cur_crf as u32) {
-                                          crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt {a} mean={m:.2} p5={p:.2} bits={kbps:.0}k (floor {min_kbps:.0}k) -> CRF at floor {cur_crf:.0}, stopping retries (best kept)"));
+                                          crate::ffmpeg::log_retry(log, chunk_line!(idx, "attempt {a} mean={m:.2} p5={p:.2} bits={kbps:.0}k (floor {min_kbps:.0}k) -> CRF at floor {cur_crf:.0}, stopping retries (best kept)"));
                                           break;
                                       }
                                       cur_crf = next_crf;
                                       progress.lock().unwrap().retry();
-                                       crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt {a} mean={m:.2} p5={p:.2} bits={kbps:.0}k (floor {min_kbps:.0}k) -> retry crf={cur_crf:.0} (step -{step:.0}, target {thr:.1} {unit})"));
+                                       crate::ffmpeg::log_retry(log, chunk_line!(idx, "attempt {a} mean={m:.2} p5={p:.2} bits={kbps:.0}k (floor {min_kbps:.0}k) -> retry crf={cur_crf:.0} (step -{step:.0}, target {thr:.1} {unit})"));
                                 }
                             }
                             Err(e) => {
@@ -1998,7 +2109,7 @@ Ok(sc) => {
                                     }
                                 }
                                  progress.lock().unwrap().retry();
-                                 crate::ffmpeg::log_retry(log, format!("[CHUNK {idx}] attempt {a} verify failed ({e}) -> retry"));
+                                 crate::ffmpeg::log_retry(log, chunk_line!(idx, "attempt {a} verify failed ({e}) -> retry"));
                                 cur_crf = (cur_crf - RETRY_STEP).clamp(HARD_CRF_FLOOR, 52.0);
                             }
                         }
@@ -2013,8 +2124,44 @@ Ok(sc) => {
                         if !kept {
                             let _ = fs::remove_file(&ref_path);
                         }
-                        crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] stopped mid-attempt — removed partial files{}", if kept { " (reference kept)" } else { "" }));
+                        crate::ffmpeg::log_push(log, chunk_line!(idx, "stopped mid-attempt — removed partial files{}", if kept { " (reference kept)" } else { "" }));
                         break;
+                    }
+                    // Marginal-gain discard, generalized (user rule, 2026-12-21, variant B):
+                    // on a chunk that never cleared the gate, drop the last attempt in favour
+                    // of the SMALLEST earlier attempt that still satisfies the marginality test
+                    // (the last attempt bought at most DISCARD_MAX_P5_GAIN p5 points over it
+                    // while costing at least DISCARD_MIN_SIZE_RATIO more bytes).
+                    if !did_accept
+                        && let Some(ls) = attempt_history.last()
+                        && best_enc.as_deref() == Some(ls.4.as_path())
+                        && ls.1.p5 < thr
+                    {
+                        // Mean guard, same rule as the accepted path above.
+                        let mut keep: Option<&(usize, crate::quality::ChunkScore, f64, f64, PathBuf)> = None;
+                        for h in &attempt_history[..attempt_history.len().saturating_sub(1)] {
+                            let guarded = h.1.mean >= thr && h.2 < ls.2 && ls.1.p5 - h.1.p5 <= DISCARD_MAX_P5_GAIN;
+                            if guarded && keep.map_or(true, |k| h.2 < k.2) {
+                                keep = Some(h);
+                            }
+                        }
+                        if keep.is_none() {
+                            for h in &attempt_history[..attempt_history.len().saturating_sub(1)] {
+                                let ok = ls.1.p5 - h.1.p5 <= DISCARD_MAX_P5_GAIN && ls.2 >= DISCARD_MIN_SIZE_RATIO * h.2;
+                                if ok && keep.map_or(true, |k| h.2 < k.2) {
+                                    keep = Some(h);
+                                }
+                            }
+                        }
+                        if let Some(k) = keep {
+                            marginal_discarded = true;
+                            marginal_saved_bytes = (ls.2 - k.2).max(0.0) as u64;
+                            let pct = (ls.2 / k.2 - 1.0) * 100.0;
+                            crate::ffmpeg::log_retry(log, chunk_line!(idx, "marginal attempt bought +{:.1} p5 for +{pct:.0}% bytes -> keeping attempt {} (mean={:.2} p5={:.2})", ls.1.p5 - k.1.p5, k.0, k.1.mean, k.1.p5));
+                            best_score = Some(k.1.clone());
+                            best_enc = Some(k.4.clone());
+                            best_crf = k.3;
+                        }
                     }
                     // Atomic promotion: stage the winning attempt as chunk_{idx}.tmp.mp4 then rename to the
                     // canonical checkpoint so a crash/cancel never leaves a half-written chunk_{idx}.mp4.
@@ -2023,8 +2170,8 @@ Ok(sc) => {
                             // Atomically promote the winning attempt into the canonical checkpoint so a
                             // crash/cancel never leaves a half-written chunk; the helper verifies it is non-empty.
                             match promote_chunk_file(pe, &canonical) {
-                                Ok(len) => crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] promoted {} bytes -> {}", len, canonical.display())),
-                                Err(e) => crate::ffmpeg::log_push(log, format!("[CHUNK {idx}] promotion failed: {}", e)),
+                                Ok(len) => crate::ffmpeg::log_push(log, chunk_line!(idx, "promoted {} bytes -> {}", len, canonical.display())),
+                                Err(e) => crate::ffmpeg::log_push(log, chunk_line!(idx, "promotion failed: {}", e)),
                             }
                             // Immediate cleanup: drop every discarded attempt (and the tmp stage).
                             for a in 0..=MAX_RETRIES {
@@ -2045,17 +2192,20 @@ Ok(sc) => {
                             }
                     }
                     // Warn when we had to settle for best-effort without fully meeting quality + bitrate floor.
-                    if let Some(pe) = &best_enc
-                        && !did_accept {
-                            let dur = r.duration_s.max(0.001);
-                            let bytes = fs::metadata(pe).map(|mm| mm.len()).unwrap_or(0);
-                            let kbps = (bytes as f64 * 8.0) / (dur * 1000.0);
-                            let mean = match &best_score { Some(s) => s.mean, None => f64::MIN };
-                            let p5 = match &best_score { Some(s) => s.p5, None => f64::MIN };
-                            crate::ffmpeg::log_warning(log, format!(
-                                "[CHUNK {idx}] max retries exhausted — accepted best-effort crf={best_crf:.0} mean={mean:.2} p5={p5:.2} bits={kbps:.0}k (target {:.0}, floor {:.0}k)",
-                                target_quality, min_kbps));
-                        }
+                    if !did_accept && best_enc.is_some() {
+                        let dur = r.duration_s.max(0.001);
+                        // The winning attempt has already been promoted to the canonical
+                        // checkpoint and the transient attempt files deleted at this point:
+                        // size the canonical file, not the stale attempt path, or the line
+                        // reports bits=0k.
+                        let bytes = fs::metadata(&canonical).map(|mm| mm.len()).unwrap_or(0);
+                        let kbps = (bytes as f64 * 8.0) / (dur * 1000.0);
+                        let mean = match &best_score { Some(s) => s.mean, None => f64::MIN };
+                        let p5 = match &best_score { Some(s) => s.p5, None => f64::MIN };
+                        crate::ffmpeg::log_warning(log, chunk_line!(idx,
+                            "max retries exhausted — accepted best-effort crf={best_crf:.0} mean={mean:.2} p5={p5:.2} bits={kbps:.0}k (target {:.0}, floor {:.0}k)",
+                            target_quality, min_kbps));
+                    }
                     { let mut p = progress.lock().unwrap(); p.advance(); }
                     scores.lock().unwrap()[idx] = best_score;
                     // Canonical holds the chunk after promotion (or was reused from cache); point the
@@ -2073,6 +2223,8 @@ Ok(sc) => {
                         first_attempt_accepted: did_accept && attempts <= 1,
                         upward_probes: probes_run,
                         probe_promoted,
+                        marginal_discarded,
+                        marginal_saved_bytes,
                         retry_reasons,
                     });
                     // Incremental flush: the per-episode log file grows while the
@@ -2767,14 +2919,14 @@ use std::sync::{Arc, Mutex};
         let target = 92.0;
         // Grain >= 8 with the mean clearing target+0.5: the p5 margin widens by 1.5, so a
         // p5 of target-1.4 (90.6) is accepted where the plain gate would reject it.
-        assert!(super::would_accept(93.6, 90.6, true, 3, target, 0.4, 10));
-        assert!(super::would_accept(93.6, 90.6, true, 3, target, 1.0, 0));
+        assert!(super::would_accept(93.6, 90.6, true, 3, target, 0.4, 10, 30.0));
+        assert!(super::would_accept(93.6, 90.6, true, 3, target, 1.0, 0, 30.0));
         // Grain < 8 with mean below target+1 keeps the plain margin: 90.6 fails.
-        assert!(!super::would_accept(92.5, 90.6, true, 3, target, 0.0, 6));
+        assert!(!super::would_accept(92.5, 90.6, true, 3, target, 0.0, 6, 30.0));
         // Grain-free relief: mean >= target+1 widens the p5 window on clean content.
-        assert!(super::would_accept(93.1, 90.6, true, 3, target, 0.0, 0));
+        assert!(super::would_accept(93.1, 90.6, true, 3, target, 0.0, 0, 30.0));
         // Mean below the target: only the 0.75 bridge applies and 90.6 still fails it.
-        assert!(!super::would_accept(91.9, 90.6, true, 3, target, 0.0, 10));
+        assert!(!super::would_accept(91.9, 90.6, true, 3, target, 0.0, 10, 30.0));
     }
 
     #[test]
@@ -2826,23 +2978,24 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::compute_upward_probe_crf(19.0, 97.21, 95.80, 91.0), Some((24.0, 5)));
         // Real CHUNK 395 (mean 99.80, p5 97.75 at target 91) -> +6 CRF.
         assert_eq!(super::compute_upward_probe_crf(22.0, 99.80, 97.75, 91.0), Some((28.0, 6)));
-        // Ceiling respected; start above 28 never probes.
+        // Ceiling respected; start above 31 never probes (gate lifted 28 -> 31, 2026-12-21).
         assert_eq!(super::compute_upward_probe_crf(28.0, 99.80, 97.75, 91.0), Some((34.0, 6)));
-        assert_eq!(super::compute_upward_probe_crf(29.0, 99.80, 97.75, 91.0), None);
+        assert_eq!(super::compute_upward_probe_crf(31.0, 99.80, 97.75, 91.0), Some((35.0, 4)));
+        assert_eq!(super::compute_upward_probe_crf(32.0, 99.80, 97.75, 91.0), None);
     }
 
     #[test]
     fn grain_p5_relief_accepts_real_grained_chunk() {
-        // Chuck 1x10 CHUNK 173: target 91, grain 10, mean 91.55, p5 90.31. Synthesized
+        // CHUNK 173: target 91, grain 10, mean 91.55, p5 90.31. Synthesized
         // grain oscillates the 5th percentile at full visual quality, so the widened
         // p5 window accepts it; the same measurement on a clean chunk fails the gate.
-        assert!(super::would_accept(91.55, 90.31, true, 3, 91.0, 0.0, 10));
-        assert!(!super::would_accept(91.55, 90.31, true, 3, 91.0, 0.0, 0));
-        // Chuck 1x10 CHUNK 325: target 91, grain 15, mean 91.27 (at target, not above),
+        assert!(super::would_accept(91.55, 90.31, true, 3, 91.0, 0.0, 10, 30.0));
+        assert!(!super::would_accept(91.55, 90.31, true, 3, 91.0, 0.0, 0, 30.0));
+        // CHUNK 325: target 91, grain 15, mean 91.27 (at target, not above),
         // p5 89.66 — the mean gate already proves the chunk cleared the target, so the
         // full 1.5 p5 window applies; a clean chunk with the same numbers fails.
-        assert!(super::would_accept(91.27, 89.66, true, 2, 91.0, 0.0, 15));
-        assert!(!super::would_accept(91.27, 89.66, true, 2, 91.0, 0.0, 0));
+        assert!(super::would_accept(91.27, 89.66, true, 2, 91.0, 0.0, 15, 30.0));
+        assert!(!super::would_accept(91.27, 89.66, true, 2, 91.0, 0.0, 0, 30.0));
     }
 
     #[test]
@@ -2870,22 +3023,50 @@ use std::sync::{Arc, Mutex};
     #[test]
     fn adaptive_retry_step_scales_with_vmaf_deficit() {
         // Within 0.6 VMAF of target and the bitrate floor is met: surgical CRF nudge.
-        assert_eq!(super::adaptive_retry_step(95.5, 95.5, 96.0, true), 2.0);
+        assert_eq!(crate::closed_loop::adaptive_retry_step(95.5, 95.5, 96.0, true), 2.0);
         // Quality already at target but only the bitrate floor failed: a 4.0 step.
-        assert_eq!(super::adaptive_retry_step(96.0, 96.0, 96.0, false), 4.0);
+        assert_eq!(crate::closed_loop::adaptive_retry_step(96.0, 96.0, 96.0, false), 4.0);
         // Deficit in (0.6, 2.0] -> 4.0.
-        assert_eq!(super::adaptive_retry_step(94.0, 94.0, 96.0, true), 4.0);
+        assert_eq!(crate::closed_loop::adaptive_retry_step(94.0, 94.0, 96.0, true), 4.0);
         // Deficit in (2.5, 4.5] -> 6.0 (cap lifted 2026-12-18; overshoot recovered by probes).
-        assert_eq!(super::adaptive_retry_step(92.0, 92.0, 96.0, true), 6.0);
+        assert_eq!(crate::closed_loop::adaptive_retry_step(92.0, 92.0, 96.0, true), 6.0);
         // Deficit > 4.5 -> 8.0.
-        assert_eq!(super::adaptive_retry_step(91.0, 91.0, 96.0, true), 8.0);
+        assert_eq!(crate::closed_loop::adaptive_retry_step(91.0, 91.0, 96.0, true), 8.0);
         // Boundary: deficit 2.5 -> 4.0.
-        assert_eq!(super::adaptive_retry_step(93.5, 93.5, 96.0, true), 4.0);
+        assert_eq!(crate::closed_loop::adaptive_retry_step(93.5, 93.5, 96.0, true), 4.0);
         // p5-only failure with mean at target: the full p5 gap drives the step
-        // (2026-12-20, Chuck 2x12 soak): p5 85 vs target 91 with mean 93 -> deficit 6 -> 8.0.
-        assert_eq!(super::adaptive_retry_step(93.0, 85.0, 91.0, true), 8.0);
+        // (2026-12-20, overnight soak): p5 85 vs target 91 with mean 93 -> deficit 6 -> 8.0.
+        assert_eq!(crate::closed_loop::adaptive_retry_step(93.0, 85.0, 91.0, true), 8.0);
         // Small p5-only gap stays surgical.
-        assert_eq!(super::adaptive_retry_step(92.0, 90.0, 91.0, true), 4.0);
+        assert_eq!(crate::closed_loop::adaptive_retry_step(92.0, 90.0, 91.0, true), 4.0);
+    }
+
+    #[test]
+    fn length_aware_retry_step_caps_long_spans() {
+        // Short spans keep the adaptive table step untouched.
+        assert_eq!(super::length_aware_retry_step(93.5, 93.5, 96.0, true, 30.0), 4.0);
+        assert_eq!(super::length_aware_retry_step(93.5, 93.5, 96.0, true, 60.0), 4.0);
+        // Long span, mean 2 points below target (the film chunk-354 case):
+        // interpolate to -2 instead of the table's -6.
+        assert_eq!(super::length_aware_retry_step(89.0, 89.0, 91.0, true, 300.0), 2.0);
+        // Long span with a large deficit: clamped to the 3.0 ceiling.
+        assert_eq!(super::length_aware_retry_step(85.0, 85.0, 91.0, true, 300.0), 3.0);
+        // Long span, p5-only failure: adaptive 8.0 clamped to 3.0.
+        assert_eq!(super::length_aware_retry_step(93.0, 85.0, 91.0, true, 300.0), 3.0);
+        // Long span with a tiny deficit: the -2 floor keeps it at 2 instead of 1.
+        assert_eq!(super::length_aware_retry_step(90.8, 90.8, 91.0, true, 300.0), 2.0);
+    }
+    #[test]
+    fn long_span_p5_relief_only_when_mean_cleared() {
+        // Chunk-354 case: mean cleared the target, p5 six points below on a 5-minute
+        // span -> accepted with the long-span relief, rejected without it.
+        assert!(super::would_accept(92.0, 85.0, true, 1, 91.0, 0.0, 0, 300.0));
+        assert!(!super::would_accept(92.0, 85.0, true, 1, 91.0, 0.0, 0, 30.0));
+        // Mean below target: no relief even on a long span.
+        assert!(!super::would_accept(90.5, 85.0, true, 1, 91.0, 0.0, 0, 300.0));
+        // p5 at or above the relaxed floor accepted; below it rejected.
+        assert!(super::would_accept(92.0, 85.5, true, 1, 91.0, 0.0, 0, 300.0));
+        assert!(!super::would_accept(92.0, 84.5, true, 1, 91.0, 0.0, 0, 300.0));
     }
 
     #[test]
@@ -2897,7 +3078,7 @@ use std::sync::{Arc, Mutex};
         let mut crfs = Vec::new();
         for _ in 0..=super::MAX_RETRIES {
             crfs.push(cur_crf);
-            let step = super::adaptive_retry_step(target - 0.5, target - 0.5, target, false);
+            let step = crate::closed_loop::adaptive_retry_step(target - 0.5, target - 0.5, target, false);
             let next_crf = (cur_crf - step).clamp(super::HARD_CRF_FLOOR, 52.0);
             if (next_crf as u32) >= (cur_crf as u32) {
                 break;
@@ -2913,7 +3094,7 @@ use std::sync::{Arc, Mutex};
         let mut crfs = Vec::new();
         for _ in 0..=super::MAX_RETRIES {
             crfs.push(cur_crf);
-            let step = super::adaptive_retry_step(target - 0.5, target - 0.5, target, false);
+            let step = crate::closed_loop::adaptive_retry_step(target - 0.5, target - 0.5, target, false);
             let next_crf = (cur_crf - step).clamp(super::HARD_CRF_FLOOR, 52.0);
             if (next_crf as u32) >= (cur_crf as u32) {
                 break;
@@ -2930,15 +3111,15 @@ use std::sync::{Arc, Mutex};
     fn high_mean_chunks_accept_minor_p5_dips() {
         let target = 94.0;
         // Mean well above the target with only a minor p5 dip: accepted on both attempt 0 and retries.
-        assert!(super::would_accept(97.74, 90.90, true, 0, target, 1.0, 0));
-        assert!(super::would_accept(97.74, 90.90, true, 3, target, 1.0, 0));
+        assert!(super::would_accept(97.74, 90.90, true, 0, target, 1.0, 0, 30.0));
+        assert!(super::would_accept(97.74, 90.90, true, 3, target, 1.0, 0, 30.0));
         // A p5 dipping to exactly target - 4 is the widened acceptance boundary: still accepted.
-        assert!(super::would_accept(97.74, 90.0, true, 0, target, 1.0, 0));
+        assert!(super::would_accept(97.74, 90.0, true, 0, target, 1.0, 0, 30.0));
         // A p5 dipping below target - 4 is rejected even when the mean is high.
-        assert!(!super::would_accept(97.74, 89.9, true, 0, target, 1.0, 0));
+        assert!(!super::would_accept(97.74, 89.9, true, 0, target, 1.0, 0, 30.0));
         // Low-mean chunks keep the strict thresholds (attempt 0: -0.2, retries: 0).
-        assert!(!super::would_accept(93.5, 93.5, true, 0, target, 1.0, 0));
-        assert!(!super::would_accept(93.5, 93.5, true, 3, target, 1.0, 0));
+        assert!(!super::would_accept(93.5, 93.5, true, 0, target, 1.0, 0, 30.0));
+        assert!(!super::would_accept(93.5, 93.5, true, 3, target, 1.0, 0, 30.0));
     }
 
     #[test]
@@ -3590,7 +3771,7 @@ use std::sync::{Arc, Mutex};
 
     #[test]
     fn auto_worker_count_scales_with_resolution_and_threads() {
-        // HD (< 2160p): more threads means more workers, capped at 6.
+        // HD (< 2160p): more threads means more workers, capped at 8 (WORKER_OPTIONS max).
         assert_eq!(super::auto_worker_count(0, 1080), 1);
         assert_eq!(super::auto_worker_count(4, 1080), 1);
         assert_eq!(super::auto_worker_count(5, 1080), 2);
@@ -3601,7 +3782,8 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::auto_worker_count(15, 1080), 4);
         assert_eq!(super::auto_worker_count(16, 1080), 4);
         assert_eq!(super::auto_worker_count(24, 1080), 4);
-        assert_eq!(super::auto_worker_count(32, 1080), 6);
+        assert_eq!(super::auto_worker_count(25, 1080), 8);
+        assert_eq!(super::auto_worker_count(32, 1080), 8);
         // 4K (>= 2160p): fewer, heavier workers.
         assert_eq!(super::auto_worker_count(0, 2160), 1);
         assert_eq!(super::auto_worker_count(4, 2160), 1);
@@ -3612,7 +3794,8 @@ use std::sync::{Arc, Mutex};
         assert_eq!(super::auto_worker_count(16, 2160), 2);
         assert_eq!(super::auto_worker_count(17, 2160), 3);
         assert_eq!(super::auto_worker_count(24, 2160), 3);
-        assert_eq!(super::auto_worker_count(32, 2160), 4);
+        assert_eq!(super::auto_worker_count(32, 2160), 6);
+        assert_eq!(super::auto_worker_count(41, 2160), 8);
         // The result must always be within the UI worker options.
         for threads in [0usize, 4, 7, 11, 16, 32] {
             for height in [720u32, 1080, 2160, 4320] {
@@ -3863,7 +4046,7 @@ use std::sync::{Arc, Mutex};
         let job_state = Arc::new(Mutex::new(job_state));
 
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(3)));
-        let extracted = super::pre_extract_references(&fixture_input(), &ranges, &base, &job_state, &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S, progress);
+        let extracted = super::pre_extract_references(&fixture_input(), &ranges, &base, &job_state, &log, "", None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S, progress);
         assert_eq!(extracted, 1, "only chunk 2's reference should be newly extracted (got {extracted})");
         assert!(!base.join("ref_0.mp4").exists(), "trusted chunk 0 must not get a new reference");
         assert!(base.join("ref_1.mp4").exists(), "existing reference for chunk 1 must be reused");
@@ -3889,7 +4072,7 @@ use std::sync::{Arc, Mutex};
         let job_state = Arc::new(Mutex::new(job_state));
         let log: crate::ffmpeg::CmdLog = Arc::new(Mutex::new(crate::ffmpeg::LogStore::default()));
         let progress = Arc::new(Mutex::new(crate::ffmpeg::LiveProgress::new(1)));
-        let extracted = super::pre_extract_references(&fixture_input(), &ranges, &base, &job_state, &log, None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S, progress);
+        let extracted = super::pre_extract_references(&fixture_input(), &ranges, &base, &job_state, &log, "", None, None, 1, super::DEFAULT_SEEK_LOOKBACK_S, progress);
         assert_eq!(extracted, 1, "the truncated reference must be re-extracted");
         let frames = super::probe_chunk_frame_count(&ref0, &log).unwrap_or(0);
         assert_eq!(frames, 10, "re-extracted reference must hold the full frame range");

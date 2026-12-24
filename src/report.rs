@@ -105,6 +105,9 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
         let probes: usize = result.chunks.iter().map(|o| o.upward_probes as usize).sum();
         let promoted = result.chunks.iter().filter(|o| o.probe_promoted).count();
         s.push_str(&format!("  Upward probes: {probes} run, {promoted} promoted (lighter replacements)\n"));
+        let marg = result.chunks.iter().filter(|o| o.marginal_discarded).count();
+        let marg_mb: f64 = result.chunks.iter().map(|o| o.marginal_saved_bytes as f64).sum::<f64>() / 1048576.0;
+        s.push_str(&format!("  Best earlier attempt kept: {marg} chunks, {marg_mb:.1} MB saved\n"));
         let total_chunks = result.chunks.len();
         let grain_chunks = result.chunks.iter().filter(|o| o.grain_level > 0).count();
         s.push_str(&format!("  Chunks with film grain: {}/{}\n", grain_chunks, total_chunks));
@@ -148,7 +151,7 @@ pub fn generate_report(result: &EngineResult, path: &std::path::Path) -> std::io
             ));
         } else if let Some(err) = &result.final_check_err {
             // A process-level failure (glibc/ENOMEM fatal, kill) of the whole-file check
-            // must be visible in the report, not only in the log (Chuck 2x19, 20/12).
+            // must be visible in the report, not only in the log (one episode, 20/12).
             s.push_str(&format!("  Final whole-file check: FAILED ({err})\n"));
         }
         if let Some(d) = &result.final_drops
@@ -315,6 +318,8 @@ mod tests {
                     first_attempt_accepted: true,
                     upward_probes: 1,
                     probe_promoted: true,
+                    marginal_discarded: false,
+                    marginal_saved_bytes: 0,
                     retry_reasons: Vec::new(),
                 },
                 crate::chunk_encode::ChunkOutcome {
@@ -326,6 +331,8 @@ mod tests {
                     first_attempt_accepted: false,
                     upward_probes: 0,
                     probe_promoted: false,
+                    marginal_discarded: false,
+                    marginal_saved_bytes: 0,
                     retry_reasons: vec!["quality".to_string()],
                 },
             ],

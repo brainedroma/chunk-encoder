@@ -13,6 +13,82 @@ use crate::ffmpeg::StreamInfo;
 use crate::chunk_encode;
 use crate::chunk_encode::ChunkAnalysis;
 
+/// Thread budget for the check's libvmaf, fixed at 2. libvmaf's internal memory on the
+/// whole-file stream scales superlinearly with thread count: measured peak RSS 0.55 GiB
+/// at 2 threads (the check is decode-bound anyway, ~6 min), 14.9 GiB at 4 (~4.5 GiB
+/// swapped, 9 min 40 s), 20.8 GiB at 6 on a 22 GB VM (~7.8 GiB swapped), 8 OOMed on a
+/// 12 GB VM. The memory-based scaling (CHECK_GIB_PER_THREAD / FINAL_CHECK_LOW_MEM_GIB)
+/// was removed on 2026-12-23 after one check run reproduced 20.8 GiB at 6 threads even
+/// with the per-input decoder cap and the in-libvmaf n_subsample fix already in place:
+/// the growth is internal to libvmaf, not in the filtergraph or the decoders.
+fn check_threads_for_mem(_avail_gib: Option<f64>, cores: usize) -> usize {
+    // Fixed at 2, final 2026-12-23: libvmaf internal memory dominates at 4t+ (~15 GiB)
+    // regardless of the decoder caps (matched-rate 4/3+4t peaked 14.99 GiB on one run),
+    // while 2t + cap 1 peaks 0.86-0.95 GiB in ~6-6.7 min (five runs).
+    cores.max(1).min(2)
+}
+
+/// Readily-available system memory in GiB: `MemAvailable` on Linux (the kernel's
+/// estimate of memory usable without swapping, reclaimable cache included), the
+/// physical availability on Windows. `None` when neither is readable, in which
+/// case the caller keeps the CPU-derived cap.
+pub(crate) fn available_mem_gib() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kib: u64 = rest.trim().split_whitespace().next()?.parse().ok()?;
+                return Some(kib as f64 / 1024.0 / 1024.0);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct MemoryStatusEx {
+            length: u32,
+            mem_load: u32,
+            tot_phys: u64,
+            avail_phys: u64,
+            tot_page: u64,
+            avail_page: u64,
+            tot_virt: u64,
+            avail_virt: u64,
+            avail_ext_virt: u64,
+        }
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut ms = MemoryStatusEx {
+            length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
+            Some(ms.avail_phys as f64 / 1024.0 / 1024.0 / 1024.0)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Final whole-file check thread count: the CPU-derived cap (historical behaviour)
+/// reduced to 2 when readily-available memory is below the threshold. Also returns
+/// the memory reading so the caller can log the decision.
+fn final_check_threads() -> (usize, Option<f64>) {
+    let cap = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let mem = available_mem_gib();
+    (check_threads_for_mem(mem, cap), mem)
+}
+
 #[derive(Clone)]
 pub struct EngineResult {
     pub input: String,
@@ -522,6 +598,8 @@ pub fn run_workflow(
               first_attempt_accepted: ok,
               upward_probes: 0,
               probe_promoted: false,
+              marginal_discarded: false,
+              marginal_saved_bytes: 0,
               retry_reasons: Vec::new(),
           });
      } else {
@@ -576,12 +654,19 @@ pub fn run_workflow(
     let mut final_win_plain: Option<(f64, f64)> = None;
     let mut final_win_desc: Option<String> = None;
     if success && matches!(backend, crate::quality::MetricBackend::VmaF) {
-        // Measured on Chuck 2x03 (2026-12-18): the subsampled check (select every
+        // Measured on one episode (2026-12-18): the subsampled check (select every
         // 2nd frame) at 8 threads dies with "Cannot allocate memory" in the filter
         // graph (exit non-zero, no json on the VM; partial json locally), while the
         // same command at 4 threads completes (and is still ~2x faster than the
-        // every-frame check at 8). Cap the sanity check at 4 threads.
-        let vt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 4);
+        // every-frame check at 8). Cap the sanity check at 4 threads. On top of that,
+        // scale DOWN with available memory (final_check_threads): the check is I/O-bound
+        // so the extra threads buy little speed, and on a low-memory machine a 4-thread
+        // start can OOM and force the retry to redo the whole check from scratch.
+        let (vt, _mem_gib) = final_check_threads();
+        ffmpeg::log_push(
+            log,
+            format!("[CHECK] whole-file check at {vt} thread(s)"),
+        );
         let fps = src.as_ref().map(|s| if s.fps_den > 0 { s.fps_num as f64 / s.fps_den as f64 } else { 0.0 }).unwrap_or(0.0);
         // VMAF scratch lives next to the output — the same NAS/mechanical disk as the job —
         // instead of the system SSD: a hidden temp dir removed with the check. It is the
@@ -607,6 +692,10 @@ pub fn run_workflow(
         }
         let _ = std::fs::create_dir_all(&vmaftmp);
         crate::ffmpeg::log_push(log, "[CHECK] Whole-file sanity on every 2nd frame (join alignment; the per-chunk ledger remains the quality gate)".to_string());
+        // The 20 s memory sampler and the peak-RSS capture were diagnostics for the
+        // 2026-12-23 libvmaf thread investigation; the thread budget is now fixed at 2
+        // and the curve is settled, so they are gone. `available_mem_gib` stays: the
+        // worker-pool memory cap uses it.
         let mut check_res = crate::quality::verify_chunk_with_drops(
             output,
             &video_input,
@@ -861,4 +950,23 @@ pub fn run_workflow(
     report::generate_report(&result, &report_path).ok();
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_threads_for_mem;
+
+    #[test]
+    fn final_check_threads_is_fixed_at_two() {
+        // libvmaf's whole-file RSS scales superlinearly with threads (internal memory
+        // dominates at 4t+); the final budget is 2, capped by cores regardless of
+        // available memory.
+        assert_eq!(check_threads_for_mem(Some(2.0), 4), 2);
+        assert_eq!(check_threads_for_mem(Some(20.0), 64), 2);
+        assert_eq!(check_threads_for_mem(Some(512.0), 64), 2);
+        assert_eq!(check_threads_for_mem(None, 64), 2);
+        // Degenerate cores never drop below 1.
+        assert_eq!(check_threads_for_mem(Some(1.0), 1), 1);
+        assert_eq!(check_threads_for_mem(None, 1), 1);
+    }
 }

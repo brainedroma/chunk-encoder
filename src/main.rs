@@ -329,7 +329,7 @@ fn load_settings() -> Option<SavedPrefs> {
             let migrated = if raw <= 2 && v.get("metric_scheme").is_none() { if raw == 0 { 0 } else { raw + 1 } } else { raw };
             migrated.min(METRIC_LABELS.len() - 1)
         },
-        target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(92.0).clamp(70.0, 110.0),
+        target_quality: v.get("target_quality").and_then(|x| x.as_f64()).map(|n| n as f32).unwrap_or(91.0).clamp(70.0, 110.0),
         target_custom: v.get("target_custom").and_then(|x| x.as_bool()).unwrap_or(false),
         film_grain_mode: match v.get("film_grain_mode") {
             Some(m) => serde_json::from_value::<FilmGrainMode>(m.clone()).ok().unwrap_or(FilmGrainMode::Auto),
@@ -882,6 +882,12 @@ pub struct ChunkEncoderApp {
     // fragile here): the row dragged last, the row currently hovered as drop target, and the
     // painted rects used to hit-test press/release positions.
     drag_from: Option<PathBuf>,
+    // Press position of an armed drag and whether the pointer has moved past the activation
+    // threshold: a plain click (press+release within the threshold, jitter included — e.g.
+    // over RDP) never reorders; only a real drag (movement > threshold, primary-button
+    // release over another row) commits.
+    drag_press_pos: Option<egui::Pos2>,
+    drag_active: bool,
     // Last user interaction with the queue card (press/wheel inside it): the keep-center
     // follows the running row only while the queue stays idle for 60 s.
     queue_last_user_action: Option<std::time::Instant>,
@@ -999,14 +1005,14 @@ impl ChunkEncoderApp {
                     )
                 }
                 None => (
-                    0, 0, 92.0, false, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, false, true, None, String::new(), (Vec::new(), Vec::new()), 0, stereo3d::Stereo3dSetting::Auto,
+                    0, 0, 91.0, false, FilmGrainMode::Auto, 8, true, false, 60.0, ThemeMode::Auto, crate::config::DEFAULT_PRESET_IDX, 0, None, false, true, false, false, false, true, None, String::new(), (Vec::new(), Vec::new()), 0, stereo3d::Stereo3dSetting::Auto,
                     SavedPrefs {
                         format_idx: 0,
                         encoder_idx: 0,
                         preset_idx: crate::config::DEFAULT_PRESET_IDX,
                         workers: 0,
                         metric_idx,
-                        target_quality: 92.0,
+                        target_quality: 91.0,
                         target_custom: false,
                         film_grain_mode: FilmGrainMode::Auto,
                         film_grain_level: 8,
@@ -1122,6 +1128,8 @@ impl ChunkEncoderApp {
             queue_run_active: false,
             title_notice: false,
             drag_from: None,
+            drag_press_pos: None,
+            drag_active: false,
             queue_last_user_action: None,
             queue_card_rect: None,
             row_rects: std::collections::HashMap::new(),
@@ -1357,7 +1365,7 @@ impl ChunkEncoderApp {
     /// Delegates to the same helper used by the batch queue so both stay in sync.
     fn resolved_output(&self, src: &str, fmt: &str, typed_out: &str) -> String {
         if !typed_out.trim().is_empty() { return typed_out.trim().into(); }
-        queued_output_path(&PathBuf::from(src), &None, fmt, self.add_av1_suffix, &None).display().to_string()
+        queued_output_path(&PathBuf::from(src), &None, fmt, self.add_av1_suffix, &None, false).display().to_string()
     }
 
     /// The single-file encode can start only when a source video is set AND exists on disk.
@@ -1497,11 +1505,15 @@ impl ChunkEncoderApp {
             // The queued output extension follows the Format selection so the batch output
             // container is explicit (or, for "Original", equals each source file's own container).
             let fmt = CONTAINERS[self.format_idx];
-            let out = queued_output_path(&p, rel_subpath, fmt, self.add_av1_suffix, &self.batch_output_dir);
+            // Single-file add: no parent-folder subfolder under the batch directory (a movie or
+            // a lone file should not gain a level); folder/batch adds keep the mirrored subfolder.
+            let flat = items.len() == 1;
+            let out = queued_output_path(&p, rel_subpath, fmt, self.add_av1_suffix, &self.batch_output_dir, flat);
             self.queue.lock().unwrap().push(QueueItem {
                 input_path: p,
                 output_path: out,
                 rel_subpath: rel_subpath.clone(),
+                flat_output: flat,
                 status: QueueStatus::Pending,
                 quality_mean: None,
                 quality_p5: None,
@@ -1897,8 +1909,8 @@ impl ChunkEncoderApp {
                     // completion summary, so the screenshots show the real log format.
                     crate::ffmpeg::log_push(&self.shared_log, "[PHASE] Encoding entire file".to_string());
                     crate::ffmpeg::log_push(&self.shared_log, "[VMAF] using model version=vmaf_v1.0.16_3d0h".to_string());
-                    crate::ffmpeg::log_success(&self.shared_log, "[CHUNK 0] attempt 0 crf=34 mean=98.41 p5=97.88 bits=4102k ACCEPTED (within -0.00 mean / -0.20 p5 tolerance)".to_string());
-                    crate::ffmpeg::log_success(&self.shared_log, "[CHUNK 1] attempt 0 crf=33 mean=98.62 p5=97.10 bits=5231k ACCEPTED (within -0.00 mean / -0.20 p5 tolerance)".to_string());
+                    crate::ffmpeg::log_success(&self.shared_log, crate::chunk_line!(0, "attempt 0 crf=34 mean=98.41 p5=97.88 bits=4102k ACCEPTED (within -0.00 mean / -0.20 p5 tolerance)"));
+                    crate::ffmpeg::log_success(&self.shared_log, crate::chunk_line!(1, "attempt 0 crf=33 mean=98.62 p5=97.10 bits=5231k ACCEPTED (within -0.00 mean / -0.20 p5 tolerance)"));
                     crate::ffmpeg::log_push(&self.shared_log, "[VMAF] final whole-file check vs source: mean=98.20 p5=96.51 (model version=vmaf_v1.0.16_3d0h)".to_string());
                     crate::ffmpeg::log_success(&self.shared_log, "[DONE] 28.87 MB -> 17.34 MB (60.1% of source) | vmaf_v1.0.16_3d0h mean=98.20 | Total: 00:53".to_string());
                     // Debug line (stderr) proving the demo state at capture time.
@@ -2970,7 +2982,7 @@ impl ChunkEncoderApp {
                 // painted on the previous frame.
                 if let Some(p) = c.ctx().input(|i| i.pointer.latest_pos()) {
                     let pressed = c.ctx().input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
-                    let released = c.ctx().input(|i| i.pointer.any_released());
+                    let released = c.ctx().input(|i| i.pointer.button_released(egui::PointerButton::Primary));
                     if pressed {
                         let over = self.row_rects.iter().find(|(_, r)| r.contains(p)).map(|(k, _)| k.clone());
                         let on_button = self
@@ -2978,22 +2990,42 @@ impl ChunkEncoderApp {
                             .iter()
                             .any(|(rp, r)| Some(rp) == over.as_ref() && r.contains(p));
                         if let Some(path) = over {
-                            if !on_button { self.drag_from = Some(path); }
+                            if !on_button {
+                                self.drag_from = Some(path);
+                                self.drag_press_pos = Some(p);
+                                self.drag_active = false;
+                            }
                         }
                     } else if released {
+                        // Commit only a real drag: the pointer must have moved past the
+                        // activation threshold since the press. A plain click — jitter
+                        // included, e.g. over RDP — never reorders.
+                        let active = self.drag_active;
+                        self.drag_active = false;
+                        self.drag_press_pos = None;
                         if let Some(from) = self.drag_from.take() {
-                            let to = self.row_rects.iter().find(|(_, r)| r.contains(p)).map(|(k, _)| k.clone());
-                            if let Some(to) = to {
-                                if to != from {
-                                    let mut q = self.queue.lock().unwrap();
-                                    if let Some(si) = q.iter().position(|it| it.input_path == from) {
-                                        if let Some(ti) = q.iter().position(|it| it.input_path == to) {
-                                            let item = q.remove(si);
-                                            q.insert(ti, item);
-                                            save_queue_state(&q);
+                            if active {
+                                let to = self.row_rects.iter().find(|(_, r)| r.contains(p)).map(|(k, _)| k.clone());
+                                if let Some(to) = to {
+                                    if to != from {
+                                        let mut q = self.queue.lock().unwrap();
+                                        if let Some(si) = q.iter().position(|it| it.input_path == from) {
+                                            if let Some(ti) = q.iter().position(|it| it.input_path == to) {
+                                                let item = q.remove(si);
+                                                q.insert(ti, item);
+                                                save_queue_state(&q);
+                                            }
                                         }
                                     }
                                 }
+                            }
+                        }
+                    } else if self.drag_from.is_some() {
+                        // Armed and no press/release this frame: the pointer is moving —
+                        // activate the drag once it passed the threshold from the press.
+                        if let Some(pp) = self.drag_press_pos {
+                            if (p.x - pp.x).abs().max((p.y - pp.y).abs()) > 6.0 {
+                                self.drag_active = true;
                             }
                         }
                     }
@@ -3005,7 +3037,7 @@ impl ChunkEncoderApp {
                 // Insertion indicator: while dragging, the first row whose vertical center
                 // is below the pointer is where the dragged row would land.
                 let mut insert_at: Option<usize> = None;
-                if self.drag_from.is_some() {
+                if self.drag_active {
                     if let Some(p) = c.ctx().input(|i| i.pointer.latest_pos()) {
                         for (i, it) in items.iter().enumerate() {
                             if self.row_rects.get(&it.input_path).is_some_and(|r| p.y < r.center().y) {
@@ -3031,7 +3063,7 @@ impl ChunkEncoderApp {
                             }
                             // The dragged row itself carries the orange highlight; the drop
                             // point is shown by the insertion line instead.
-                            let is_source = self.drag_from.as_ref() == Some(&it.input_path);
+                            let is_source = self.drag_active && self.drag_from.as_ref() == Some(&it.input_path);
                             let frame = egui::Frame::NONE
                                 .fill(if is_source {
                                     Color32::from_rgba_unmultiplied(255, 170, 60, 56)
@@ -3135,7 +3167,10 @@ impl ChunkEncoderApp {
             h.ctx().request_repaint();
         }
         h.add_space(4.0);
-        Self::row_label(h, RichText::new(badge).color(color));
+        // Fixed-width status column: the badge is drawn in the row's monospace font and
+        // space-padded to the longest status ("Cancelled"), so the filename column starts
+        // at the same x on every row instead of shifting with the status length.
+        Self::row_label(h, RichText::new(format!("{:<9}", badge)).color(color).monospace());
         h.add_space(8.0);
         Self::row_label(
             h,
@@ -3220,6 +3255,8 @@ impl ChunkEncoderApp {
                 }
                 save_queue_state(&q);
                 self_.drag_from = None;
+                self_.drag_press_pos = None;
+                self_.drag_active = false;
             }
         }
         if let Some(msg) = match &it.status {
@@ -4088,6 +4125,10 @@ fn run_queue_worker(
         );
         // Persist this job's complete log next to its output file when the option is enabled.
         if save_log { crate::ffmpeg::save_job_log(&log, &output); }
+        // Episode boundary: wipe the shared console buffer so the next item's .log and the
+        // GUI console start clean. The 500-entry ring used to carry the finished episode's
+        // tail (e.g. its whole-file check lines) into the next job's log at first flush.
+        crate::ffmpeg::clear_log(&log);
         // Mark the item: cancel (if requested while in flight) wins over a failed result. A
         // mid-flight cancel returns the item to Pending so its partial chunk progress (kept in
         // the .av1_work_<stem> directory) carries over to the next Start Queue.
@@ -4534,7 +4575,7 @@ Options:
                            the useful window follows the VMAF model family)
   --metric <auto|vmaf|xpsnr|ssim>  Quality metric (default: from settings.json)
    --floor <PCT>            Minimum bitrate floor percent (enables floor; default: from settings.json)
-   --seek-lookback <S>      Seconds to look back before a chunk's start when extracting references (default: 10)
+   --seek-lookback <S>      Seconds to look back before a chunk's start when extracting references (default: 2)
    --workers <auto|N>       Parallel workers: auto = resolution-aware default, or a fixed 1-8 (default: from settings.json)
    --film-grain <N>         Use a fixed film-grain level of N (0 disables, range 1..=35)
    --10bit / --8bit         Force 10-bit (yuv420p10le) or 8-bit (yuv420p) encoding
@@ -4947,7 +4988,7 @@ fn run_cli(args: &[String]) -> i32 {
     // external tracks, disk pre-flight) without encoding, then exit 0.
     if opts.dry_run {
         for (p, rel) in &expanded {
-            let out = queued_output_path(p, rel, CONTAINERS[app.format_idx], app.add_av1_suffix, &app.batch_output_dir);
+            let out = queued_output_path(p, rel, CONTAINERS[app.format_idx], app.add_av1_suffix, &app.batch_output_dir, expanded.len() == 1);
             println!("{}", dry_run_plan(&app, p, &out));
         }
         return 0;
@@ -6319,34 +6360,54 @@ mod tests {
         // batch output directory.
         // Batch dir set: output goes under it, preserving the source's relative subfolder.
         assert_eq!(
-            queued_output_path(&input, &Some(PathBuf::from("sub/video.mp4")), "mp4", true, &Some(base.clone())),
+            queued_output_path(&input, &Some(PathBuf::from("sub/video.mp4")), "mp4", true, &Some(base.clone()), false),
             base.join("sub").join("video.av1.mp4")
         );
         // Batch dir set: the output lands in a subfolder named after the source folder, even
         // when the file sat at the root of the dropped folder or was dropped directly.
         assert_eq!(
-            queued_output_path(&input, &Some(PathBuf::from("video.mp4")), "mp4", true, &Some(base.clone())),
+            queued_output_path(&input, &Some(PathBuf::from("video.mp4")), "mp4", true, &Some(base.clone()), false),
             base.join("sub").join("video.av1.mp4")
         );
         assert_eq!(
-            queued_output_path(&input, &None, "mkv", true, &Some(base.clone())),
+            queued_output_path(&input, &None, "mkv", true, &Some(base.clone()), false),
             base.join("sub").join("video.av1.mkv")
         );
         // No batch dir, suffix off, same extension as source: the plain name would equal the
         // input path, so the ".av1" marker is used to avoid overwriting the source.
         assert_eq!(
-            queued_output_path(&input, &None, "mp4", false, &None),
+            queued_output_path(&input, &None, "mp4", false, &None, false),
             base.join("sub").join("video.av1.mp4")
         );
         // No batch dir, suffix off, different extension: the plain name is kept as-is.
         assert_eq!(
-            queued_output_path(&input, &None, "mkv", false, &None),
+            queued_output_path(&input, &None, "mkv", false, &None, false),
             base.join("sub").join("video.mkv")
         );
         // "Original" keeps the source file's own extension.
         assert_eq!(
-            queued_output_path(&input, &None, "Original", false, &None),
+            queued_output_path(&input, &None, "Original", false, &None, false),
             base.join("sub").join("video.av1.mp4")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn queued_output_path_flat_single_file_skips_parent_folder() {
+        // 2026-12-24 user rule: a single-file add must not gain a parent-folder subfolder under
+        // the batch directory (movies/lone files), while folder/batch adds keep the mirrored
+        // subfolder so series collections stay grouped.
+        let base = std::env::temp_dir().join(format!("chunk_encoder_qflat_{}", std::process::id()));
+        if base.exists() { let _ = std::fs::remove_dir_all(&base); }
+        std::fs::create_dir_all(base.join("H265-FILM")).unwrap();
+        let input = base.join("H265-FILM").join("Movie (2006).mkv");
+        assert_eq!(
+            queued_output_path(&input, &None, "mkv", true, &Some(base.clone()), true),
+            base.join("Movie (2006).av1.mkv")
+        );
+        assert_eq!(
+            queued_output_path(&input, &None, "mkv", true, &Some(base.clone()), false),
+            base.join("H265-FILM").join("Movie (2006).av1.mkv")
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -6360,11 +6421,11 @@ mod tests {
         std::fs::create_dir_all(base.join("sub")).unwrap();
         let input = base.join("sub").join("video.mp4");
         // No batch dir: output next to the source; parent exists, output is a file slot.
-        let out = queued_output_path(&input, &None, "mkv", false, &None);
+        let out = queued_output_path(&input, &None, "mkv", false, &None, false);
         assert!(out.parent().map(|p| p.is_dir()).unwrap_or(false), "output parent missing");
         assert!(!out.is_dir(), "output path turned into a directory: {}", out.display());
         // Batch dir, no relative path: output under the batch root; parent must be created.
-        let out2 = queued_output_path(&input, &None, "mp4", true, &Some(base.clone()));
+        let out2 = queued_output_path(&input, &None, "mp4", true, &Some(base.clone()), false);
         assert!(out2.parent().map(|p| p.is_dir()).unwrap_or(false), "batch dir missing");
         assert!(!out2.is_dir(), "output path turned into a directory: {}", out2.display());
         let _ = std::fs::remove_dir_all(&base);
@@ -6380,11 +6441,11 @@ mod tests {
         std::fs::create_dir_all(base.join("Movie_Name")).unwrap();
         let bd_root = base.join("Movie_Name");
         assert_eq!(
-            queued_output_path(&bd_root, &None, "mkv", false, &None),
+            queued_output_path(&bd_root, &None, "mkv", false, &None, false),
             base.join("Movie_Name.mkv")
         );
         assert_eq!(
-            queued_output_path(&bd_root, &None, "Original", false, &None),
+            queued_output_path(&bd_root, &None, "Original", false, &None, false),
             base.join("Movie_Name.mkv")
         );
         let _ = std::fs::remove_dir_all(&base);

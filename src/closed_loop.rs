@@ -64,7 +64,7 @@ pub(crate) fn warm_start_crf(rolling_avg: f64, r_crf: u32, base_crf: f64) -> f64
 }
 
 /// CRF offset (points to subtract from the starting CRF) for the grain warm-start, normalised
-/// against the active model's default target (92.0 for the v1.0.16/HDR family, 102.0 for the
+/// against the active model's default target (91.0 for the v1.0.16/HDR family, 101.0 for the
 /// 2160p variants) instead of the old v0.6.1-era fixed 94.0 threshold: grained chunks start
 /// closer to lossless so the closed loop burns fewer retries on noisy scenes. One extra point
 /// when the requested target exceeds the model default. Returns 0 below the activation target
@@ -100,13 +100,13 @@ const UPWARD_PROBE_CEIL: f64 = 35.0;
 /// the mean (+3) and the p5 (+1.5, relaxed from +3.5 in the same experiment: the +3.5
 /// p5 guard kept 287 of the 387 chunks in the 3-6 overshoot band out of probing). The
 /// mean margin is +3 (trigger-3 experiment, 2026-12-19: the +6 trigger left the whole
-/// 3-6 overshoot band - 387 chunks / 2248 MB on Chuck 1x11 - uncompressed while the
+/// 3-6 overshoot band - 387 chunks / 2248 MB on one episode - uncompressed while the
 /// +6 band alone was already probed); the earlier +6 narrowing (2026-12-18) had kept
 /// small-overshoot chunks from spending an encode for ~0.2 MB each.
-/// Returns None when there is nothing to gain (start CRF above 28, insufficient margins,
+/// Returns None when there is nothing to gain (start CRF above 31, insufficient margins,
 /// or probe at/below the ceiling).
 pub fn compute_upward_probe_crf(current_crf: f64, mean: f64, p5: f64, target: f64) -> Option<(f64, i32)> {
-    if current_crf > 28.0 {
+    if current_crf > 31.0 {
         return None;
     }
     let mean_excess = mean - target;
@@ -150,7 +150,7 @@ pub(crate) fn adaptive_retry_step(mean: f64, p5: f64, target_quality: f64, met_b
     let mean_gap = (target_quality - mean).max(0.0);
     // p5-only failure (mean already at target): the p5 gap IS the whole deficit, so weight
     // it fully. Halving it kept the step at 4-6 and made stubborn grained chunks burn
-    // 3-6 attempts each (Chuck 2x12 overnight: 1408 extra attempts, p5 81-88 vs target 91
+    // 3-6 attempts each (overnight soak: 1408 extra attempts, p5 81-88 vs target 91
     // with mean >= 91; each chunk only converged once the mean surplus opened the wider
     // p5 band several CRF steps later).
     let p5_weight = if mean >= target_quality { 1.0 } else { 0.5 };
@@ -163,7 +163,7 @@ pub(crate) fn adaptive_retry_step(mean: f64, p5: f64, target_quality: f64, met_b
     } else if deficit <= 4.5 {
         6.0
     } else {
-        // Cap lifted 2026-12-18 (measured on Chuck 1x12-2x04): chunks whose first retry
+        // Cap lifted 2026-12-18 (measured on two episode runs): chunks whose first retry
         // sits 2.5-4 points below target needed 2.5-3.8 attempts under the uniform -4
         // cap; the old reason for the cap (jumping 17 -> 12 -> 8 misses the sweet spot)
         // no longer applies because the upward probe now pulls overshoot back down.
@@ -171,11 +171,44 @@ pub(crate) fn adaptive_retry_step(mean: f64, p5: f64, target_quality: f64, met_b
     }
 }
 
+/// Length-aware retry step for long spans (2026-12-24, film validation): above
+/// `LONG_SPAN_RETRY_S` the table steps (up to -8) make a single attempt explode in size —
+/// measured on a 5-minute scene (mean 89 vs target 91, step -6 → 58 → 89 MB). Interpolate from
+/// the measured mean deficit instead (~`LONG_SPAN_CRF_SLOPE` mean points per CRF point), clamped
+/// to [`LONG_SPAN_MIN_STEP`, `LONG_SPAN_MAX_STEP`]; p5-only failures (mean already at target)
+/// keep the adaptive step under the same bounds. The floor is 2 (2026-12-24, user rule): on
+/// long, heavy spans a -1 step buys too little mean per attempt (~0.3-0.5 points) and burns
+/// whole encodes for nothing. Short spans are untouched.
+pub(crate) const LONG_SPAN_RETRY_S: f64 = 60.0;
+pub(crate) const LONG_SPAN_CRF_SLOPE: f64 = 1.5;
+pub(crate) const LONG_SPAN_MIN_STEP: f64 = 2.0;
+pub(crate) const LONG_SPAN_MAX_STEP: f64 = 3.0;
+
+pub(crate) fn length_aware_retry_step(
+    mean: f64,
+    p5: f64,
+    target_quality: f64,
+    met_bits: bool,
+    dur_s: f64,
+) -> f64 {
+    let base = adaptive_retry_step(mean, p5, target_quality, met_bits);
+    if dur_s <= LONG_SPAN_RETRY_S {
+        return base;
+    }
+    if mean >= target_quality {
+        // p5-only (or bitrate-floor) failure: adaptive step under the long-span bounds.
+        base.clamp(LONG_SPAN_MIN_STEP, LONG_SPAN_MAX_STEP)
+    } else {
+        let aim = (target_quality - mean).max(0.0);
+        (aim / LONG_SPAN_CRF_SLOPE).ceil().clamp(LONG_SPAN_MIN_STEP, LONG_SPAN_MAX_STEP)
+    }
+}
+
 /// Decide whether an encoded attempt meets the quality/bitrate acceptance criteria. When the mean already
 /// overshoots the target by >= 2.0 points, the worst-case p5 margin is widened so a single end-credit or
 /// fade-to-black frame does not force endless retries down to near-lossless CRF; otherwise the strict
 /// per-attempt thresholds apply.
-pub(crate) fn would_accept(m: f64, p: f64, met_bits: bool, attempt: usize, target_quality: f64, tol: f64, grain: u32) -> bool {
+pub(crate) fn would_accept(m: f64, p: f64, met_bits: bool, attempt: usize, target_quality: f64, tol: f64, grain: u32, dur_s: f64) -> bool {
     let p_threshold = if m >= target_quality + 2.0 {
         // Mean surplus buys the p5 deficit (user rule 2026-12-19); band was -3.5 before.
         target_quality - 4.0
@@ -188,14 +221,14 @@ pub(crate) fn would_accept(m: f64, p: f64, met_bits: bool, attempt: usize, targe
     // chunks whose mean already reaches the target, widen the p5 margin instead of retrying
     // down to near-lossless CRF over random-grain noise. The trigger is "mean at target"
     // (not target + 0.5): the mean gate already proves the chunk cleared the target, so a
-    // p5 dip below it on grained content is grain noise, not quality loss (Chuck 1x10
+    // p5 dip below it on grained content is grain noise, not quality loss (one episode,
     // CHUNK 325: mean 91.27 vs target 91.0, p5 89.66 — accepted at grain 15).
     let grain_relief = if grain >= 8 && m >= target_quality {
         1.5
     } else if grain >= 4 && m >= target_quality - 0.2 {
         0.75
     } else if m >= target_quality + 1.0 && m < target_quality + 2.0 {
-        // Grain-free relief (2026-12-18): 1508 retry lines across Chuck 1x12-2x04 had
+        // Grain-free relief (2026-12-18): 1508 retry lines across two episode runs had
         // mean >= target but p5 < target, and only half were grained. A mean a full
         // point above target proves the gate cleared, so a p5 dip below it is noise
         // on clean content too; without this the loop re-encodes to chase p5.
@@ -206,6 +239,8 @@ pub(crate) fn would_accept(m: f64, p: f64, met_bits: bool, attempt: usize, targe
         0.0
     };
     let p_threshold = p_threshold - grain_relief;
+    // Long-span p5 relief (2026-12-24, film validation): above LONG_SPAN_RETRY_S a mean that cleared the target proves the gate; a p5 six points below it on a multi-minute scene is distributed dark/grain content, not a spike. Chunk 354 attempt1 (mean 92, p5 85) failed the strict gate and cost a crf-18 re-encode that marginal-gain then discarded. Only relax when the mean cleared the target.
+    let p_threshold = if dur_s > LONG_SPAN_RETRY_S && m >= target_quality { p_threshold.min(target_quality - 6.0) } else { p_threshold };
     if attempt == 0 {
         m >= target_quality - tol && p >= p_threshold && met_bits
     } else {

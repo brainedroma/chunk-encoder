@@ -10,7 +10,7 @@ mkdir -p "$SRC" "$HOME/jm-build"
 unzip -q "$REPO/vendor/jm-src.zip" -d "$HOME/jm-build" || exit 1
 JM=$(find "$HOME/jm-build" -maxdepth 2 -type d -name ldecod | head -1)
 JM=${JM%/*}
-[ -z "$JM" ] && { echo "NO_LDECOD_SRC"; exit 1; }
+[[ -z "$JM" ]] && { echo "NO_LDECOD_SRC"; exit 1; }
 echo "JM dir: $JM"
 cd "$JM/ldecod" || exit 1
 # JM predates GCC 10's -fno-common default: two objects define ColorComponent, so link with -fcommon.
@@ -28,7 +28,7 @@ make -j4 CC=gcc CFLAGS="$BASE" > /tmp/ldecod_linux.log 2>&1
 rc=$?
 echo "LINUX_BUILD_RC=$rc"
 tail -5 /tmp/ldecod_linux.log
-[ $rc -ne 0 ] && exit 1
+[[ $rc -ne 0 ]] && exit 1
 cp -f ../bin/ldecod.exe "$REPO/vendor/ldecod" || exit 1   # Makefile always appends .exe
 
 # --- Windows cross build (mingw-w64) ---
@@ -44,7 +44,7 @@ if [ $rc -ne 0 ]; then
   rc=$?
   echo "WIN_BUILD2_RC=$rc"
   tail -15 /tmp/ldecod_win2.log
-  [ $rc -ne 0 ] && exit 1
+  [[ $rc -ne 0 ]] && exit 1
   cp -f ldecod.exe "$REPO/vendor/ldecod.exe" || exit 1
 else
   cp -f ../bin/ldecod.exe "$REPO/vendor/ldecod.exe" || exit 1

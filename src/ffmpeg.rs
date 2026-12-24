@@ -140,7 +140,10 @@ pub fn save_job_log(log: &CmdLog, output_path: &str) {
     let mut max_written = s.written_to.get(&path).copied().unwrap_or(0);
     for e in &s.entries {
         if e.id > max_written {
-            let _ = writeln!(file, "{}", e.msg);
+            // Timestamp every saved line (local wall clock, same format as the console
+            // prefixes): the job log is the forensic artifact, and phase timing (analysis
+            // vs encode vs check) is only reconstructable from it when lines carry a clock.
+            let _ = writeln!(file, "{} {}", fmt_log_ts(e.ts_ms), e.msg);
             max_written = e.id;
         }
     }

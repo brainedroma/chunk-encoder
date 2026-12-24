@@ -23,17 +23,17 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@fb72c7dba8678c49f2203198a77b99871dcab9f6 # rust 1.100.0 (branch 1.100.0)
 
       - name: Cache Rust build dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Cache downloaded ffmpeg
         id: ffmpeg-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           # Both binaries must be cached: caching only ffmpeg.exe left cache-hit runs
           # without ffprobe.exe, and every ffprobe-dependent test then failed. The key
@@ -73,17 +73,17 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@fb72c7dba8678c49f2203198a77b99871dcab9f6 # rust 1.100.0 (branch 1.100.0)
 
       - name: Cache Rust build dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Cache downloaded ffmpeg
         id: ffmpeg-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             vendor/ffmpeg.exe
@@ -101,14 +101,14 @@ jobs:
           Copy-Item (Get-ChildItem -Recurse "$env:RUNNER_TEMP\ff" -Filter ffprobe.exe | Select-Object -First 1).FullName vendor/ffprobe.exe -Force
 
       - name: Install manual generator deps
-        run: python -m pip install --quiet fpdf2==2.9.0
+        run: "python -m pip install --quiet --only-binary=:all: fpdf2==2.9.0"
 
       - name: Package windows zip
         shell: pwsh
         run: pwsh -NoProfile -File package.ps1 -Platform windows -NoBump
 
       - name: Upload windows zip
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: chunk-encoder-windows
           path: dist/chunk-encoder-v*-windows.zip
@@ -123,17 +123,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@fb72c7dba8678c49f2203198a77b99871dcab9f6 # rust 1.100.0 (branch 1.100.0)
 
       - name: Cache Rust build dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Cache downloaded ffmpeg
         id: ffmpeg-cache-linux
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             vendor/ffmpeg
@@ -144,7 +144,9 @@ jobs:
         if: steps.ffmpeg-cache-linux.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          curl -sSL -o "$RUNNER_TEMP/ffmpeg.tar.xz" "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${FFMPEG_RELEASE_TAG}/${FFMPEG_ASSET_LINUX}"
+          url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${FFMPEG_RELEASE_TAG}/${FFMPEG_ASSET_LINUX}"
+          case "$url" in https://*) ;; *) echo "non-https ffmpeg url: $url" >&2; exit 1 ;; esac
+          curl -sSL -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$url"
           mkdir -p "$RUNNER_TEMP/ff"
           tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ff"
           cp "$(find "$RUNNER_TEMP/ff" -maxdepth 3 -type f -name ffmpeg | head -1)" vendor/ffmpeg
@@ -152,13 +154,13 @@ jobs:
           chmod +x vendor/ffmpeg vendor/ffprobe
 
       - name: Install manual generator deps
-        run: python -m pip install --quiet fpdf2==2.9.0
+        run: "python -m pip install --quiet --only-binary=:all: fpdf2==2.9.0"
 
       - name: Package linux zip
         run: pwsh -NoProfile -File package.ps1 -Platform linux -NoBump
 
       - name: Upload linux zip
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: chunk-encoder-linux
           path: dist/chunk-encoder-v*-linux.zip
@@ -175,18 +177,18 @@ jobs:
       # so the artifact downloads below must happen after it or dist/ is wiped
       # before the publish step ever sees it (the silent glob failures).
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Explicit per-artifact downloads: download-artifact v8 with pattern +
       # merge-multiple did NOT flatten into dist/ (release globs matched nothing),
       # while a named download always puts the artifact contents at `path`.
       - name: Download windows zip
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: chunk-encoder-windows
           path: dist/win/
       - name: Download linux zip
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: chunk-encoder-linux
           path: dist/lin/
@@ -248,17 +250,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@fb72c7dba8678c49f2203198a77b99871dcab9f6 # rust 1.100.0 (branch 1.100.0)
 
       - name: Cache Rust build dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Cache downloaded ffmpeg
         id: ffmpeg-cache-linux
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           # Same trap as the Windows job: both binaries must be cached together, and the
           # key must carry the OS so the win64 and linux64 caches never cross over.
@@ -272,6 +274,7 @@ jobs:
         run: |
           set -euo pipefail
           url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${FFMPEG_RELEASE_TAG}/${FFMPEG_ASSET_LINUX}"
+          case "$url" in https://*) ;; *) echo "non-https ffmpeg url: $url" >&2; exit 1 ;; esac
           echo "Downloading $url"
           curl -sSL -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$url"
           mkdir -p "$RUNNER_TEMP/ff"
