@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/license-MIT-0a7ebb" alt="License">
   <img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-59636e" alt="Platform">
   <img src="https://img.shields.io/badge/codecs-AV1%20%C2%B7%20SVT--AV1%20%C2%B7%20VMAF-bc4c99" alt="Codecs">
-  <a href="https://sonarcloud.io/summary/new_code?id=brainedroma_chunk-encoder"><img src="https://sonarcloud.io/api/project_badges/quality_gate?project=brainedroma_chunk-encoder" alt="Quality Gate"></a>
+  <a href="https://sonarcloud.io/project/overview?id=brainedroma_chunk-encoder"><img alt="Scanned by SonarCloud" src="https://img.shields.io/badge/Scanned_by-SonarCloud-4b9fd5?style=flat-square&logo=sonarqubecloud&logoColor=white"></a>
 </p>
 
 ---
