@@ -121,7 +121,7 @@ the target are re-encoded lighter by the upward probe and promoted (`promoted �
 
 ## Download & quick start
 
-**[⬇ Download v1.0.0 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v1.0.0)** —
+**[⬇ Download v1.1.0 — Windows / Linux](https://github.com/brainedroma/chunk-encoder/releases/tag/v1.1.0)** —
 unpack and run: no installer, no dependencies. On Linux, `sh install-linux.sh` inside the
 extracted folder registers ChunkEncoder in the application menu with its icon;
 `sh uninstall-linux.sh` removes the entry and icon again.
