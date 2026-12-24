@@ -743,10 +743,16 @@ if __name__ == "__main__":
         raise SystemExit(f"output directory not found: {out_dir}")
     # Versioned output names, read dynamically from Cargo.toml (see read_version()).
     # Remove stale manuals from older releases so only the current version remains.
+    root = os.path.realpath(out_dir)
     for fn in os.listdir(out_dir):
         if fn.startswith("ChunkEncoder_Manual_v") and fn.endswith(".pdf") and f"_v{VERSION}_" not in fn:
+            target = os.path.realpath(os.path.join(out_dir, fn))
+            # Containment check: the argument is a free-form command-line path, so
+            # only remove entries that resolve inside out_dir itself.
+            if not target.startswith(root + os.sep):
+                continue
             try:
-                os.remove(os.path.join(out_dir, fn))
+                os.remove(target)
                 print("removed stale manual:", fn)
             except OSError:
                 pass

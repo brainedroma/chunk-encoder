@@ -38,7 +38,7 @@ make -j4 CC=x86_64-w64-mingw32-gcc CFLAGS="$BASE -DWIN32 -D_CRT_SECURE_NO_WARNIN
 rc=$?
 echo "WIN_BUILD_RC=$rc"
 tail -15 /tmp/ldecod_win.log
-if [ $rc -ne 0 ]; then
+if [[ $rc -ne 0 ]]; then
   # Fall back to a direct single-shot compile of all sources.
   x86_64-w64-mingw32-gcc $BASE -DWIN32 -Iinc -I../lcommon/inc -o ldecod.exe src/*.c ../lcommon/src/*.c -lwinmm -lws2_32 > /tmp/ldecod_win2.log 2>&1
   rc=$?
