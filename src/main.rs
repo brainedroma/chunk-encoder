@@ -5231,6 +5231,25 @@ mod tests {
     /// must not race with each other.
     static QUEUE_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Private queue_state.json for the persistence tests: orphan queue-worker saves
+    /// from finished tests keep hitting the shared default path instead.
+    struct QsPrivate(std::path::PathBuf);
+    impl QsPrivate {
+        fn new(tag: &str) -> Self {
+            // Project rule: test scratch lives under target/, never the system temp.
+            let p = embed::exe_dir().join(format!("chunk_enc_qs_{}_{}.json", std::process::id(), tag));
+            let _ = std::fs::remove_file(&p);
+            super::set_queue_state_path_override(Some(p.clone()));
+            QsPrivate(p)
+        }
+    }
+    impl Drop for QsPrivate {
+        fn drop(&mut self) {
+            super::set_queue_state_path_override(None);
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     #[test]
     fn encoder_summary_lines_render_green_and_muted_gray() {
         // The single "[ENCODERS] Not available on this system" summary line is informational:
@@ -5320,6 +5339,7 @@ mod tests {
     #[test]
     fn folder_sync_flags_mark_active_and_persist() {
         let _qs_guard = QUEUE_STATE_LOCK.lock().unwrap();
+        let _qsp = QsPrivate::new("folder_sync");
         let mut item = super::QueueItem {
             input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(),
             ..Default::default()
@@ -5334,7 +5354,7 @@ mod tests {
         assert!(loaded[0].folder_sync, "flag must persist");
         // Legacy per-section flags from older queue_state.json files keep it on.
         let _ = std::fs::write(
-            embed::exe_dir().join("queue_state.json"),
+            _qsp.0.clone(),
             "[{\"input_path\":\"b.mkv\",\"output_path\":\"b.mkv\",\"folder_sync_enc\":true}]",
         );
         let loaded = super::load_queue_state();
@@ -5415,6 +5435,7 @@ mod tests {
     #[test]
     fn queue_state_roundtrip_preserves_target_override() {
         let _qs_guard = QUEUE_STATE_LOCK.lock().unwrap();
+        let _qsp = QsPrivate::new("roundtrip");
         let items = vec![
             super::QueueItem {
                 input_path: "a.mkv".into(), output_path: "a.av1.mkv".into(), rel_subpath: None,
@@ -5466,7 +5487,7 @@ mod tests {
         assert_eq!(loaded[1].audio_codec_override, None);
         assert_eq!(loaded[1].stereo_3d_override, None);
         assert_eq!(loaded[1].track_selection, None);
-        let _ = std::fs::remove_file(crate::embed::exe_dir().join("queue_state.json"));
+        let _ = std::fs::remove_file(_qsp.0.clone());
     }
 
     #[test]
@@ -5557,6 +5578,7 @@ mod tests {
     #[test]
     fn bd_playlist_override_persists_and_absent_key_stays_none() {
         let _qs_guard = QUEUE_STATE_LOCK.lock().unwrap();
+        let _qsp = QsPrivate::new("bd_playlist");
         let mut item = super::QueueItem {
             input_path: "s/ep01.mkv".into(), output_path: "o1".into(),
             bd_playlist: Some(888),
@@ -6257,6 +6279,8 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
+        // Let the worker land its final state save before the test ends.
+        std::thread::sleep(std::time::Duration::from_millis(300));
         let q = app.queue.lock().unwrap();
         assert_eq!(q.len(), 2);
         for it in q.iter() {

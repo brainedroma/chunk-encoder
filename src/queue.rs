@@ -459,6 +459,25 @@ pub(crate) fn status_from_str(s: &str) -> QueueStatus {
     }
 }
 
+/// Test-only override for the queue-state path: when set, save/load use it instead of
+/// <exe_dir>/queue_state.json, so the persistence tests work on a private file while
+/// orphan queue-worker saves from finished tests keep hitting the shared default.
+static QUEUE_STATE_PATH_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+pub(crate) fn set_queue_state_path_override(p: Option<std::path::PathBuf>) {
+    if let Ok(mut g) = QUEUE_STATE_PATH_OVERRIDE.lock() {
+        *g = p;
+    }
+}
+
+fn queue_state_path() -> std::path::PathBuf {
+    QUEUE_STATE_PATH_OVERRIDE
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| embed::exe_dir().join("queue_state.json"))
+}
+
 /// Serialize the queue state next to the executable as `queue_state.json` so pending items
 /// survive a restart (Running items resume as Pending).
 pub(crate) fn save_queue_state(items: &[QueueItem]) {
@@ -500,7 +519,7 @@ pub(crate) fn save_queue_state(items: &[QueueItem]) {
             .collect::<Vec<_>>(),
     )
     .unwrap_or_default();
-    let qpath = embed::exe_dir().join("queue_state.json");
+    let qpath = queue_state_path();
     if let Err(e) = write_text_atomic(&qpath, &json) {
         eprintln!("queue save failed ({}): {e}", qpath.display());
     }
@@ -508,7 +527,7 @@ pub(crate) fn save_queue_state(items: &[QueueItem]) {
 
 /// Load the persisted queue (if any) and restore it as Pending items.
 pub(crate) fn load_queue_state() -> Vec<QueueItem> {
-    let path = embed::exe_dir().join("queue_state.json");
+    let path = queue_state_path();
     let data = match std::fs::read_to_string(&path) {
         Ok(d) => d,
         Err(_) => return Vec::new(),
